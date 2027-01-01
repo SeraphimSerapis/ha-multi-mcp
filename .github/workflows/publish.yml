@@ -1,0 +1,117 @@
+---
+name: Publish image
+
+# Publishes ghcr.io/seraphimserapis/ha-multi-mcp on main pushes, semver tags,
+# or the weekly base-image rebuild. Uses YYYY.MDD.<run> (no leading zero on M)
+# on main to match homelab Renovate version sorting, plus semver tags on v* releases.
+"on":
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Dockerfile.build"
+      - "install-blood.sh"
+      - "package.blood"
+      - "package.lock"
+      - "workspace.blood"
+      - ".github/workflows/publish.yml"
+  release:
+    types: [published]
+  schedule:
+    - cron: "23 2 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: publish-image
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify build & E2E before publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4
+
+      - name: Blood check, lint & unit tests
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
+        with:
+          context: .
+          file: Dockerfile.build
+          target: tests
+          pull: true
+          push: false
+          load: false
+          cache-from: type=gha,scope=ha-multi-mcp
+          cache-to: type=gha,mode=max,scope=ha-multi-mcp
+
+      - name: Build local runtime image for gate tests
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
+        with:
+          context: .
+          file: Dockerfile.build
+          target: runtime
+          push: false
+          load: true
+          tags: ha-multi-mcp:gate
+          cache-from: type=gha,scope=ha-multi-mcp
+
+      - name: Run container E2E gate
+        run: |
+          set -euo pipefail
+          ./tests/spike_smoke.sh ha-multi-mcp:gate
+          ./tests/e2e_mock_ha.sh ha-multi-mcp:gate
+
+  publish:
+    name: Publish to GHCR
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6
+        with:
+          images: ghcr.io/seraphimserapis/ha-multi-mcp
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value={{date 'YYYY.MDD' tz='Europe/Berlin'}}.${{ github.run_number }},enable={{is_default_branch}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
+        with:
+          context: .
+          file: Dockerfile.build
+          target: runtime
+          pull: true
+          push: true
+          platforms: linux/amd64
+          provenance: true
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=ha-multi-mcp
+          cache-to: type=gha,mode=min,scope=ha-multi-mcp

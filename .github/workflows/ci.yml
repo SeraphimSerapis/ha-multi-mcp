@@ -1,0 +1,99 @@
+---
+name: CI
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  blood-and-e2e:
+    name: Blood lint, unit tests & container E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4
+
+      - name: Blood check, lint & unit tests
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
+        with:
+          context: .
+          file: Dockerfile.build
+          target: tests
+          push: false
+          load: false
+          cache-from: type=gha,scope=ha-multi-mcp
+          cache-to: type=gha,mode=max,scope=ha-multi-mcp
+
+      - name: Build local runtime image for E2E
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
+        with:
+          context: .
+          file: Dockerfile.build
+          target: runtime
+          push: false
+          load: true
+          tags: ha-multi-mcp:ci
+          cache-from: type=gha,scope=ha-multi-mcp
+
+      - name: Run container smoke, protocol matrix & mock-HA E2E suites
+        run: |
+          set -euo pipefail
+          ./tests/spike_smoke.sh ha-multi-mcp:ci
+          ./tests/harness_matrix.sh ha-multi-mcp:ci
+          ./tests/e2e_mock_ha.sh ha-multi-mcp:ci
+
+      - name: Check shell script syntax
+        run: |
+          set -euo pipefail
+          sh -n install-blood.sh \
+            benchmarks/run_live_ro.sh \
+            benchmarks/run_live_multi_ro.sh \
+            tests/spike_smoke.sh \
+            tests/harness_matrix.sh \
+            tests/e2e_mock_ha.sh
+
+  python-bridge:
+    name: Companion component (ruff, mypy, pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: true
+
+      - name: Install HA 2026.12 test environment
+        run: |
+          set -euo pipefail
+          uv venv .venv
+          uv pip install --python .venv/bin/python \
+            "homeassistant==2026.12.4" \
+            "aiohasupervisor==0.12.0" \
+            "pytest>=8.0" \
+            "ruff>=0.9" \
+            "mypy>=1.14"
+
+      - name: Lint, typecheck & test companion bridge
+        run: |
+          set -euo pipefail
+          .venv/bin/ruff check .
+          .venv/bin/mypy --strict \
+            custom_components/ha_multi_bridge \
+            tests/ha_multi_bridge \
+            benchmarks/probe_ha_mcp.py
+          .venv/bin/pytest -q tests/ha_multi_bridge
