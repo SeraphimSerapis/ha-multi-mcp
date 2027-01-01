@@ -1,0 +1,257 @@
+namespace hamulti
+
+// Structured JSON tool response envelope and strict output size guard:
+// guarantees every serialized tool result is valid JSON and strictly <= HARD_TOOL_OUTPUT_BYTES
+// even under worst-case JSON quote/backslash escaping expansion.
+
+pub const MAX_TOOL_OUTPUT_BYTES: u64 = 24_576u64
+pub const HARD_TOOL_OUTPUT_BYTES: u64 = 32_768u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ToolError {
+    pub code: str
+    pub message: str
+    pub hint: Option<str> = .None
+    pub retry_safe: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct ToolEnvelope {
+    pub ok: bool
+    pub site: Option<str> = .None
+    pub data: std.json.Value = std.json.Value.Null
+    pub warnings: Vec<str> = []
+    pub truncated: bool = false
+    pub cursor: Option<str> = .None
+    pub error: Option<ToolError> = .None
+}
+
+pub fn to_json_value<T: std.Json>(val: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(val)) ?? std.json.Value.Null
+}
+
+pub fn ok_envelope(site: Option<str>, move data: std.json.Value) -> ToolEnvelope {
+    ToolEnvelope {
+        ok: true,
+        site: site.clone(),
+        data: move data,
+    }
+}
+
+pub fn err_envelope(site: Option<str>, move err: ToolError) -> ToolEnvelope {
+    ToolEnvelope {
+        ok: false,
+        site: site.clone(),
+        data: std.json.Value.Null,
+        error: .Some(move err),
+    }
+}
+
+// Parse an opaque offset cursor of the form "o:<non-negative-int>".
+// Returns .Err on malformed non-empty cursor so callers never loop silently at offset 0.
+pub fn parse_offset_cursor_checked(cursor: Option<str>) -> Result<u64, str> {
+    let raw = match cursor {
+        .Some(c) => c,
+        .None => return .Ok(0u64),
+    }
+    if raw.trim().is_empty() { return .Ok(0u64) }
+    let rest = std.text.strip_prefix(raw.trim(), "o:") ?? return .Err("Malformed pagination cursor '${raw}'")
+    let n = std.json.decode<u64>(rest) ?? return .Err("Malformed pagination cursor '${raw}'")
+    .Ok(n)
+}
+
+pub fn format_offset_cursor(offset: u64) -> str {
+    "o:${offset}"
+}
+
+pub struct PageResult {
+    pub items: Vec<std.json.Value>
+    pub truncated: bool
+    pub next_cursor: Option<str>
+    pub total: u64
+}
+
+// Paginate a list of JSON values by both item count and encoded byte budget.
+pub fn paginate_values(
+    items: [std.json.Value],
+    cursor: Option<str>,
+    max_items: u64,
+    max_bytes: u64,
+) -> PageResult {
+    let total = items.len()
+    let start = match parse_offset_cursor_checked(cursor) {
+        .Ok(n) => n,
+        .Err(_) => total,
+    }
+    if start >= total {
+        return PageResult { items: [], truncated: false, next_cursor: .None, total }
+    }
+    let cap_items = if max_items == 0u64 { 50u64 } else { max_items }
+    let cap_bytes = if max_bytes == 0u64 { 18_000u64 } else { max_bytes }
+    let out: Vec<std.json.Value> = []
+    let used: u64 = 2u64
+    let idx = start
+    while idx < total && out.len() < cap_items {
+        let encoded_len = items[idx].encode().len() + 1u64
+        if !out.is_empty() && used + encoded_len > cap_bytes {
+            break
+        }
+        out.push(items[idx].clone())
+        used += encoded_len
+        idx += 1u64
+    }
+    let has_more = idx < total
+    let next_cursor: Option<str> = if has_more { .Some(format_offset_cursor(idx)) } else { .None }
+    PageResult { items: move out, truncated: has_more, next_cursor, total }
+}
+
+pub fn slice_utf8_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0u64 && (std.text.byte(s, end) & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+// Encode a ToolEnvelope into an mcp.Tool.Result, strictly enforcing HARD_TOOL_OUTPUT_BYTES
+// even under 6x JSON escaping expansion.
+pub fn envelope_to_tool_result(move env: ToolEnvelope) -> mcp.Tool.Result {
+    // Always scrub credentials/URLs/tokens from ToolError fields even below MAX_TOOL_OUTPUT_BYTES.
+    if env.error is .Some(e) {
+        env.error = .Some(ToolError {
+            code: e.code.clone(),
+            message: redact_error_message(e.message),
+            hint: match e.hint {
+                .Some(h) => .Some(redact_error_message(h)),
+                .None => .None,
+            },
+            retry_safe: e.retry_safe,
+        })
+    }
+    let encoded = std.json.encode(env)
+    if encoded.len() <= MAX_TOOL_OUTPUT_BYTES {
+        if !env.ok {
+            return mcp.Tool.Result {
+                content: [mcp.Content.Text { text: move encoded }],
+                status: .Error,
+            }
+        }
+        return mcp.Tool.Result.text(move encoded)
+    }
+
+    let data_json = env.data.encode()
+    let cap_msg = if env.cursor.is_some() {
+        "Output exceeded ${MAX_TOOL_OUTPUT_BYTES} byte cap (original ${encoded.len()} bytes); narrow filters, project fewer fields, or continue with cursor."
+    } else {
+        "Output exceeded ${MAX_TOOL_OUTPUT_BYTES} byte cap (original ${encoded.len()} bytes); narrow filters or project fewer fields."
+    }
+
+    // Cap existing warnings so metadata itself cannot blow past HARD_TOOL_OUTPUT_BYTES.
+    let warnings: Vec<str> = []
+    let w_cap = if env.warnings.len() < 4u64 { env.warnings.len() } else { 4u64 }
+    for i in 0..w_cap {
+        warnings.push(slice_utf8_prefix(env.warnings[i], 256u64))
+    }
+    warnings.push(move cap_msg)
+
+    let safe_err: Option<ToolError> = match env.error {
+        .Some(e) => .Some(ToolError {
+            code: slice_utf8_prefix(e.code, 64u64),
+            message: slice_utf8_prefix(redact_error_message(e.message), 2_048u64),
+            hint: match e.hint {
+                .Some(h) => .Some(slice_utf8_prefix(redact_error_message(h), 512u64)),
+                .None => .None,
+            },
+            retry_safe: e.retry_safe,
+        }),
+        .None => .None,
+    }
+    let safe_cursor: Option<str> = match env.cursor {
+        .Some(c) => .Some(slice_utf8_prefix(c, 256u64)),
+        .None => .None,
+    }
+
+    // Iteratively shrink preview budget until FINAL escaped JSON fits strictly inside HARD_TOOL_OUTPUT_BYTES.
+    let budget: u64 = 12_000u64
+    let final_out = ""
+    for _ in 0..8 {
+        let preview = slice_utf8_prefix(data_json, budget)
+        let obj = std.json.object()
+        obj.push("truncated_preview", std.json.Value.Str { value: move preview })
+        obj.push("original_bytes", std.json.Value.from_u64(encoded.len()))
+        let capped = ToolEnvelope {
+            ok: env.ok,
+            site: env.site.clone(),
+            data: obj.finish(),
+            warnings: warnings.clone(),
+            truncated: true,
+            cursor: safe_cursor.clone(),
+            error: safe_err.clone(),
+        }
+        let candidate = std.json.encode(capped)
+        if candidate.len() <= HARD_TOOL_OUTPUT_BYTES {
+            final_out = move candidate
+            break
+        }
+        budget = budget / 2u64
+    }
+    if final_out.is_empty() {
+        // Worst-case fallback with empty preview & bounded error/cursor guarantees <= HARD_TOOL_OUTPUT_BYTES.
+        let minimal = ToolEnvelope {
+            ok: env.ok,
+            site: env.site.clone(),
+            data: std.json.Value.Null,
+            warnings: ["Output exceeded hard 32 KiB limit; narrow filters or return smaller slices."],
+            truncated: true,
+            cursor: move safe_cursor,
+            error: move safe_err,
+        }
+        final_out = std.json.encode(minimal)
+    }
+
+    if !env.ok {
+        return mcp.Tool.Result {
+            content: [mcp.Content.Text { text: move final_out }],
+            status: .Error,
+        }
+    }
+    mcp.Tool.Result.text(move final_out)
+}
+
+test "envelope caps quote-heavy escaping payloads strictly under HARD_TOOL_OUTPUT_BYTES" {
+    let quotes = std.bytes.Bytes.with_capacity(40_000u64)
+    for _ in 0..4_000u64 {
+        quotes.push_str("\"\\\"\\\\\"\\\"\\\\")
+    }
+    let raw = quotes.into_str_lossy()
+    let env = ok_envelope(.Some("home"), std.json.Value.Str { value: move raw })
+    let res = envelope_to_tool_result(move env)
+    assert !res.is_error()
+    match res.content[0] {
+        mcp.Content.Text { text } => {
+            assert text.len() <= HARD_TOOL_OUTPUT_BYTES
+            let parsed = std.json.Value.parse(text)?
+            assert (parsed.get_view("truncated") ?? fail std.NotFound {}).as_bool() == .Some(true)
+            assert (parsed.get_view("ok") ?? fail std.NotFound {}).as_bool() == .Some(true)
+            // Must NOT suggest cursor when cursor is null.
+            assert !text.contains("continue with cursor")
+        }
+        _ => assert false,
+    }
+    assert parse_offset_cursor_checked(.Some("bad")).is_err()
+    assert parse_offset_cursor_checked(.Some("o:42")) == .Ok(42u64)
+}
+
+test "paginate_values slices cleanly with offset cursors and byte limits" {
+    let vals: Vec<std.json.Value> = []
+    for i in 0..10u64 {
+        vals.push(std.json.Value.Str { value: "entity_item_${i}_padding_text" })
+    }
+    let p1 = paginate_values(vals.view_of(), .None, 4u64, 10_000u64)
+    assert p1.items.len() == 4u64 && p1.truncated && p1.next_cursor == .Some("o:4") && p1.total == 10u64
+    let p2 = paginate_values(vals.view_of(), p1.next_cursor, 4u64, 10_000u64)
+    assert p2.items.len() == 4u64 && p2.truncated && p2.next_cursor == .Some("o:8")
+    let p3 = paginate_values(vals.view_of(), p2.next_cursor, 4u64, 10_000u64)
+    assert p3.items.len() == 2u64 && !p3.truncated && p3.next_cursor.is_none()
+}

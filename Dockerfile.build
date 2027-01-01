@@ -1,0 +1,34 @@
+# syntax=docker/dockerfile:1
+# Matching Debian 13 (trixie) builder -> distroless/cc-debian13 runtime (matching glibc, pinned digests).
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS toolchain
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates clang curl git libc6-dev lld \
+    && rm -rf /var/lib/apt/lists/*
+COPY install-blood.sh /tmp/install-blood.sh
+RUN sh /tmp/install-blood.sh /opt/blood
+ENV PATH="/opt/blood:${PATH}" BLOOD_CPU=generic
+WORKDIR /build
+
+FROM toolchain AS lockgen
+COPY package.blood workspace.blood ./
+RUN blood pkg update
+
+FROM scratch AS lockfile
+COPY --from=lockgen /build/package.lock /package.lock
+
+FROM toolchain AS deps
+COPY package.blood package.lock workspace.blood ./
+RUN blood pkg fetch
+
+FROM deps AS build
+COPY src ./src
+RUN blood --frozen build --release -o /ha-multi-mcp
+
+FROM build AS tests
+RUN --network=none blood --frozen check && blood --frozen lint && blood --frozen test
+
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
+COPY --from=build /ha-multi-mcp /ha-multi-mcp
+EXPOSE 8765
+USER nonroot:nonroot
+ENTRYPOINT ["/ha-multi-mcp"]

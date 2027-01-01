@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "default_site": "home",
+  "sites": [
+    {
+      "name": "home",
+      "url": "http://homeassistant.local:8123",
+      "token_env": "HA_HOME_TOKEN",
+      "policy": "full_edit",
+      "exclude_domains": [],
+      "exclude_entities": []
+    },
+    {
+      "name": "cabin",
+      "url": "http://ha-cabin.local:8123",
+      "token_env": "HA_CABIN_TOKEN",
+      "policy": "read_only",
+      "exclude_domains": ["camera"],
+      "exclude_entities": []
+    }
+  ]
+}

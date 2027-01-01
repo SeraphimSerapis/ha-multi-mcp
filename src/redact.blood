@@ -1,0 +1,640 @@
+namespace hamulti
+
+// Unified credential and secret redaction layer.
+// Applied to ALL state attributes, registry entries, traces, logs, events, and diagnostics
+// BEFORE any value is exposed to Lua or serialized into tool responses.
+
+pub const REDACTED_MARKER: str = "[REDACTED]"
+pub const DEPTH_LIMIT_MARKER: str = "[DEPTH_LIMIT]"
+
+priv fn normalize_key(key: str) -> str {
+    let s1 = std.text.replace(std.text.ascii_lower_str(key.trim()), "-", "_")
+    let s2 = std.text.replace(s1, ".", "_")
+    std.text.replace(s2, " ", "_")
+}
+
+pub fn is_sensitive_key(key: str) -> bool {
+    let norm = normalize_key(key)
+    if norm.is_empty() { return false }
+    if norm.ends_with("_token") || norm.ends_with("_tokens") || norm.ends_with("token")
+        || norm.ends_with("_password") || norm.ends_with("password") || norm.ends_with("passwd")
+        || norm.ends_with("_secret") || norm.ends_with("_secrets") || norm.ends_with("secret")
+        || norm.ends_with("_api_key") || norm.ends_with("_apikey") || norm.ends_with("apikey")
+        || norm.ends_with("_private_key") || norm.ends_with("privatekey")
+        || norm.ends_with("_passphrase") || norm.ends_with("_credential") || norm.ends_with("_credentials")
+        || norm.ends_with("_pin") || norm.ends_with("_pin_code") || norm.ends_with("pincode")
+        || norm.ends_with("alarm_code") || norm.ends_with("alarmcode")
+        || norm.starts_with("api_key_") || norm.starts_with("secret_") || norm.starts_with("token_") {
+        return true
+    }
+    match norm {
+        "token" | "tokens" | "secret" | "secrets" | "password" | "passwd" | "passphrase"
+        | "authorization" | "proxy_authorization" | "proxyauthorization"
+        | "cookie" | "cookies" | "set_cookie" | "setcookie"
+        | "api_key" | "x_api_key" | "xapikey"
+        | "private_key" | "access_key" | "accesskey" | "secret_key" | "secretkey"
+        | "webhook_id" | "webhookid" | "auth_sig" | "authsig" | "signature"
+        | "credentials" | "pin" | "pin_code" => true,
+        _ => false,
+    }
+}
+
+priv fn segment_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        // Base64url + optional padding '='
+        if !std.text.is_ascii_alnum(b) && b != 95u8 && b != 45u8 && b != 61u8 { break }
+        i += 1u64
+    }
+    i
+}
+
+// Detect compact JWTs (eyJ...header.payload.sig) without decoding.
+priv fn looks_like_jwt(text: str) -> bool {
+    if text.len() < 20u64 { return false }
+    let cursor: u64 = 0u64
+    while cursor < text.len() {
+        let begin = text.find_from("eyJ", cursor) ?? break
+        cursor = segment_end(text, begin + 3u64)
+        if cursor >= text.len() || std.text.byte(text, cursor) != 46u8 { continue }
+        let payload = segment_end(text, cursor + 1u64)
+        if payload == cursor + 1u64 || payload >= text.len() || std.text.byte(text, payload) != 46u8 { continue }
+        if segment_end(text, payload + 1u64) > payload + 1u64 { return true }
+    }
+    false
+}
+
+// Detect contiguous 32-char or 64-char hex tokens (e.g., HA webhook IDs, API hashes, UUIDv4 hex).
+priv fn looks_like_hex_token(text: str, run_len: u64) -> bool {
+    let start: u64 = 0u64
+    while start + run_len <= text.len() {
+        let end = start + run_len
+        while end > start && std.text.is_ascii_hexdigit(std.text.byte(text, end - 1u64)) {
+            end -= 1u64
+        }
+        if end == start { return true }
+        start = end
+    }
+    false
+}
+
+// Boundary-aware token prefix match so benign words like "task-list", "desk-lamp",
+// "kiosk-mode", or "disk-usage" never false-positive on "sk-".
+priv fn is_token_tail_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 95u8 || b == 45u8
+}
+
+priv fn contains_bounded_token_prefix(text: str, prefix: str, min_tail: u64) -> bool {
+    if text.len() < prefix.len() + min_tail { return false }
+    let cursor: u64 = 0u64
+    while cursor + prefix.len() + min_tail <= text.len() {
+        let pos = text.find_from(prefix, cursor) ?? return false
+        let boundary_ok = if pos == 0u64 {
+            true
+        } else {
+            let prev = std.text.byte(text, pos - 1u64)
+            !std.text.is_ascii_alnum(prev) && prev != 95u8 && prev != 45u8
+        }
+        if boundary_ok {
+            let tail_start = pos + prefix.len()
+            let tail_end = tail_start
+            while tail_end < text.len() && is_token_tail_byte(std.text.byte(text, tail_end)) {
+                tail_end += 1u64
+            }
+            if tail_end - tail_start >= min_tail {
+                return true
+            }
+        }
+        cursor = pos + 1u64
+    }
+    false
+}
+
+priv fn has_known_token_prefix(text: str) -> bool {
+    contains_bounded_token_prefix(text, "ghp_", 8u64)
+        || contains_bounded_token_prefix(text, "gho_", 8u64)
+        || contains_bounded_token_prefix(text, "github_pat_", 8u64)
+        || contains_bounded_token_prefix(text, "sk-proj-", 8u64)
+        || contains_bounded_token_prefix(text, "sk-ant-", 8u64)
+        || contains_bounded_token_prefix(text, "sk-live-", 8u64)
+        || contains_bounded_token_prefix(text, "sk-test-", 8u64)
+        || contains_bounded_token_prefix(text, "sk-", 16u64)
+        || contains_bounded_token_prefix(text, "xoxb-", 8u64)
+        || contains_bounded_token_prefix(text, "xoxp-", 8u64)
+        || contains_bounded_token_prefix(text, "AIza", 12u64)
+        || contains_bounded_token_prefix(text, "AKIA", 12u64)
+        || contains_bounded_token_prefix(text, "ASIA", 12u64)
+}
+
+priv fn is_plain_numeric_or_timestamp(value: str) -> bool {
+    if value.is_empty() || !std.text.is_ascii_digit(std.text.byte(value, 0u64)) { return false }
+    for i in 1..value.len() {
+        let b = std.text.byte(value, i)
+        if std.text.is_ascii_digit(b) { continue }
+        if b != 43u8 && b != 45u8 && b != 46u8 && b != 58u8 && b != 84u8 && b != 90u8 && b != 32u8 {
+            return false
+        }
+    }
+    true
+}
+
+// Allow strictly single-identifier HA YAML indirect tags (`!secret foo_bar` / `!env_var FOO_BAR`)
+// after `:` so reading configuration.yaml does not redact the entire file while still catching inline leaks.
+priv fn is_safe_indirect_rhs(rhs_line: str) -> bool {
+    let trimmed = rhs_line.trim()
+    let rest = if trimmed.starts_with("!secret ") {
+        trimmed[8..trimmed.len()].trim()
+    } else if trimmed.starts_with("!env_var ") {
+        trimmed[9..trimmed.len()].trim()
+    } else {
+        return false
+    }
+    if rest.is_empty() || rest.len() > 64u64 { return false }
+    for j in 0..rest.len() {
+        let b = std.text.byte(rest, j)
+        let ok = std.text.is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn contains_credential_assignment(lower: str) -> bool {
+    for i in 0..lower.len() {
+        let sep = std.text.byte(lower, i)
+        if sep != 58u8 && sep != 61u8 { continue } // : or =
+        let end = i
+        while end > 0u64 {
+            let b = std.text.byte(lower, end - 1u64)
+            if b != 32u8 && b != 9u8 && b != 34u8 && b != 39u8 && b != 92u8 { break }
+            end -= 1u64
+        }
+        if end < 3u64 { continue }
+        let start = end
+        while start > 0u64 {
+            let b = std.text.byte(lower, start - 1u64)
+            if !std.text.is_ascii_alnum(b) && b != 95u8 && b != 45u8 && b != 46u8 { break }
+            start -= 1u64
+        }
+        if end - start < 3u64 { continue }
+        let key = lower[start..end].clone()
+        // Strip trailing digits so token1= / api_key2= are still caught.
+        let base_end = key.len()
+        while base_end > 0u64 && std.text.is_ascii_digit(std.text.byte(key, base_end - 1u64)) {
+            base_end -= 1u64
+        }
+        let base_key = if base_end > 0u64 { key[0..base_end].clone() } else { key.clone() }
+        if is_sensitive_key(base_key) {
+            if sep == 58u8 {
+                let line_end = lower.find_from("\n", i + 1u64) ?? lower.len()
+                let rhs = lower[(i + 1u64)..line_end]
+                if is_safe_indirect_rhs(rhs) { continue }
+            }
+            return true
+        }
+    }
+    false
+}
+
+// Detect exact RFC/CAS `sha256:<64 hex>` content digests (used for optimistic-concurrency revisions).
+priv fn is_sha256_digest(value: str) -> bool {
+    if value.len() != 71u64 || !value.starts_with("sha256:") { return false }
+    for i in 7..71u64 {
+        if !std.text.is_ascii_hexdigit(std.text.byte(value, i)) { return false }
+    }
+    true
+}
+
+// Detect actual URL userinfo (`scheme://user[:pass]@host`) or bare `user:pass@host` tokens
+// without false-positiving on ordinary email addresses or YAML lines containing `:` and `@`.
+priv fn has_embedded_userinfo(lower: str) -> bool {
+    let cursor: u64 = 0u64
+    while cursor < lower.len() {
+        let pos = lower.find_from("://", cursor) ?? break
+        let auth_start = pos + 3u64
+        let auth_end = auth_start
+        while auth_end < lower.len() {
+            let b = std.text.byte(lower, auth_end)
+            if b <= 32u8 || b == 47u8 || b == 63u8 || b == 35u8 || b == 34u8 || b == 39u8 {
+                break
+            }
+            auth_end += 1u64
+        }
+        if auth_end > auth_start && lower[auth_start..auth_end].contains("@") {
+            return true
+        }
+        cursor = auth_start
+    }
+    // Check whitespace/quote-free tokens containing `user:pass@host` (non-empty on both sides of `:`).
+    let at_cur: u64 = 0u64
+    while at_cur < lower.len() {
+        let at_pos = lower.find_from("@", at_cur) ?? break
+        let left = at_pos
+        while left > 0u64 {
+            let b = std.text.byte(lower, left - 1u64)
+            if b <= 32u8 || b == 47u8 || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 44u8 {
+                break
+            }
+            left -= 1u64
+        }
+        let user_part = lower[left..at_pos]
+        if user_part.contains(":") {
+            let colon = user_part.find(":") ?? 0u64
+            if colon > 0u64 && (colon + 1u64) < user_part.len() {
+                return true
+            }
+        }
+        at_cur = at_pos + 1u64
+    }
+    false
+}
+
+pub fn is_sensitive_value(value: str) -> bool {
+    if value.len() < 7u64 { return false }
+    if is_plain_numeric_or_timestamp(value) { return false }
+    if is_sha256_digest(value) { return false }
+    if looks_like_jwt(value) { return true }
+    if has_known_token_prefix(value) { return true }
+    if looks_like_hex_token(value, 64u64) { return true }
+    if !value.contains("/") && !value.contains(" ") && !value.contains("=")
+        && !value.contains(":") && !value.contains("\t") && !value.contains("?")
+        && !value.contains("@") && !value.contains("%") {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(value)
+    if lower.contains("bearer ") || lower.contains("bearer\t")
+        || lower.contains("basic ") || lower.contains("basic\t")
+        || lower.contains("digest ")
+        || lower.contains("/api/webhook/") || lower.contains("/api/hassio_ingress/")
+        || lower.contains("authorization:") || lower.contains("cookie:")
+        || lower.contains("private key") {
+        return true
+    }
+    if lower.contains("@") && has_embedded_userinfo(lower) {
+        return true
+    }
+    // Check both raw '=' and percent-encoded '%3d' query parameters including short key names.
+    let decoded_eq = std.text.replace(std.text.replace(lower, "%3d", "="), "%3f", "?")
+    if decoded_eq.contains("token=") || decoded_eq.contains("authsig=") || decoded_eq.contains("auth_sig=")
+        || decoded_eq.contains("api_key=") || decoded_eq.contains("apikey=") || decoded_eq.contains("api-key=")
+        || decoded_eq.contains("password=") || decoded_eq.contains("passwd=") || decoded_eq.contains("pwd=")
+        || decoded_eq.contains("pass=") || decoded_eq.contains("access_key=") || decoded_eq.contains("client_secret=")
+        || decoded_eq.contains("signature=") || decoded_eq.contains("?key=") || decoded_eq.contains("&key=")
+        || decoded_eq.contains("?sig=") || decoded_eq.contains("&sig=")
+        || decoded_eq.contains("?auth=") || decoded_eq.contains("&auth=")
+        || decoded_eq.contains("?session=") || decoded_eq.contains("&session=")
+        || decoded_eq.contains("?sid=") || decoded_eq.contains("&sid=") {
+        return true
+    }
+    contains_credential_assignment(decoded_eq)
+}
+
+// Strip userinfo from URLs for safe metadata display (e.g., SiteInfoSummary).
+pub fn sanitize_url_for_display(url: str) -> str {
+    let scheme_end = url.find("://") ?? return url.clone()
+    let after = scheme_end + 3u64
+    let rest = url[after..url.len()]
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash]
+    if authority.contains("@") {
+        let at = authority.find("@") ?? 0u64
+        let host_part = authority[(at + 1u64)..authority.len()]
+        let tail = rest[slash..rest.len()]
+        return "${url[0..after]}[REDACTED]@${host_part}${tail}"
+    }
+    url.clone()
+}
+
+// Recursively redact a JSON value tree (keys and string values) before Lua exposure.
+pub fn redact_json_value(v: std.json.Value, depth: u64 = 0u64) -> std.json.Value {
+    if depth > 24u64 {
+        return std.json.Value.Str { value: DEPTH_LIMIT_MARKER }
+    }
+    match v {
+        .Null => std.json.Value.Null,
+        .Bool { value } => std.json.Value.Bool { value },
+        .Number { .. } => v.clone(),
+        .Str { value } => {
+            if is_sensitive_value(value) {
+                std.json.Value.Str { value: REDACTED_MARKER }
+            } else {
+                std.json.Value.Str { value: value.clone() }
+            }
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(redact_json_value(items.get(i), depth + 1u64))
+            }
+            to_json_value(out)
+        }
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if is_sensitive_key(k) {
+                    obj.push(k, std.json.Value.Str { value: REDACTED_MARKER })
+                } else {
+                    obj.push(k, redact_json_value(values.get(i), depth + 1u64))
+                }
+            }
+            obj.finish()
+        }
+    }
+}
+
+// Line-by-line log redactor handling multi-line PEM and PGP private key blocks.
+pub fn redact_log_text(text: str) -> str {
+    let out = ""
+    let start: u64 = 0u64
+    let closing = ""
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let line = text[start..end].clone()
+        let lower = std.text.ascii_lower_str(line)
+        let hidden = !closing.is_empty()
+        let cursor: u64 = 0u64
+        while cursor < lower.len() {
+            if !closing.is_empty() {
+                let finish = lower.find_from(closing, cursor) ?? break
+                cursor = finish + closing.len()
+                closing = ""
+                continue
+            }
+            let marker = "-----begin "
+            let begin = lower.find_from(marker, cursor) ?? break
+            cursor = begin + marker.len()
+            let stop = lower.find_from("-----", cursor) ?? break
+            let label = lower[cursor..stop].clone()
+            if label.contains("private key") {
+                closing = "-----end ${label}-----"
+                hidden = true
+                cursor = stop + 5u64
+            }
+        }
+        let sensitive = hidden || is_sensitive_value(line)
+            || lower.contains("password") || lower.contains("passwd") || lower.contains("passphrase")
+            || lower.contains("api_key") || lower.contains("api-key") || lower.contains("apikey")
+            || lower.contains("access_token") || lower.contains("refresh_token") || lower.contains("token")
+            || lower.contains("client_secret") || lower.contains("secret") || lower.contains("private_key")
+            || lower.contains("webhook_id") || lower.contains("authorization") || lower.contains("cookie")
+        out.push(if sensitive { REDACTED_MARKER } else { line })
+        if end < text.len() { out.push("\n") }
+        start = end + 1u64
+    }
+    move out
+}
+
+// Targeted error-message redactor: delegates to redact_yaml_content so PEM/PGP blocks,
+// multi-line YAML secret/flow continuations, credentialed URLs, JWTs, known token prefixes,
+// and credential assignments are scrubbed without wiping benign mentions of "token"/"secret".
+pub fn redact_error_message(text: str) -> str {
+    redact_yaml_content(text)
+}
+
+// YAML-aware line-by-line redactor: preserves safe HA `!secret <name>` and `!env_var <name>`
+// tag references while redacting inline plaintext secrets, multi-line block scalars / lists
+// under sensitive keys, tokens, and PEM/PGP private key blocks.
+priv fn is_safe_ha_secret_tag_line(line: str) -> bool {
+    let colon = line.find(":") ?? return false
+    let rhs = line[(colon + 1u64)..line.len()].clone()
+    is_safe_indirect_rhs(std.text.ascii_lower_str(rhs))
+}
+
+priv fn yaml_line_indent(line: str) -> u64 {
+    let n: u64 = 0u64
+    while n < line.len() {
+        let b = std.text.byte(line, n)
+        if b == 32u8 || b == 9u8 { n += 1u64 } else { break }
+    }
+    n
+}
+
+priv fn yaml_sensitive_block_parent_indent(line: str) -> Option<u64> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") { return .None }
+    let colon = line.find(":") ?? return .None
+    let lhs = line[0..colon].trim()
+    let key_raw = if lhs.starts_with("- ") { lhs[2..lhs.len()].trim() } else { lhs }
+    let key_clean = key_raw.trim()
+    if key_clean.len() < 3u64 { return .None }
+    let lower_key = std.text.ascii_lower_str(key_clean)
+    // Strip surrounding quotes if present.
+    let stripped = if (lower_key.starts_with("\"") && lower_key.ends_with("\""))
+        || (lower_key.starts_with("'") && lower_key.ends_with("'")) {
+        if lower_key.len() > 2u64 { lower_key[1..(lower_key.len() - 1u64)].clone() } else { lower_key }
+    } else {
+        lower_key
+    }
+    let base_end = stripped.len()
+    while base_end > 0u64 && std.text.is_ascii_digit(std.text.byte(stripped, base_end - 1u64)) {
+        base_end -= 1u64
+    }
+    let base_key = if base_end > 0u64 { stripped[0..base_end].clone() } else { stripped }
+    if !is_sensitive_key(base_key) { return .None }
+    let rhs = line[(colon + 1u64)..line.len()].trim()
+    let lower_rhs = std.text.ascii_lower_str(rhs)
+    if is_safe_indirect_rhs(lower_rhs) { return .None }
+    // Any non-indirect sensitive YAML key (empty, block scalar, flow collection `[`/`{`,
+    // or wrapped plain scalar) opens an indented continuation scope until dedent.
+    .Some(yaml_line_indent(line))
+}
+
+priv fn yaml_line_starts_block_scalar(line: str) -> bool {
+    let colon = line.find(":") ?? return false
+    let rhs = line[(colon + 1u64)..line.len()].trim()
+    rhs.starts_with("|") || rhs.starts_with(">")
+}
+
+priv fn update_yaml_flow_depth(line: str, cur: u64) -> u64 {
+    let depth = cur
+    let in_sq = false
+    let in_dq = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = std.text.byte(line, i)
+        if escaped { escaped = false; continue }
+        if in_dq {
+            if b == 92u8 { escaped = true } else if b == 34u8 { in_dq = false }
+            continue
+        }
+        if in_sq {
+            if b == 39u8 { in_sq = false }
+            continue
+        }
+        if b == 35u8 { break } // # comment
+        if b == 34u8 { in_dq = true; continue }
+        if b == 39u8 { in_sq = true; continue }
+        if b == 91u8 || b == 123u8 { depth += 1u64 } // [ or {
+        else if (b == 93u8 || b == 125u8) && depth > 0u64 { depth -= 1u64 } // ] or }
+    }
+    depth
+}
+
+pub fn redact_yaml_content(text: str) -> str {
+    let out = ""
+    let start: u64 = 0u64
+    let closing = ""
+    let block_parent_indent: Option<u64> = .None
+    let in_block_scalar = false
+    let flow_depth: u64 = 0u64
+    while start < text.len() {
+        let end = text.find_from("\n", start) ?? text.len()
+        let line = text[start..end].clone()
+        let lower = std.text.ascii_lower_str(line)
+        let trimmed = line.trim()
+        let hidden = !closing.is_empty()
+
+        // Track open flow collections (`[`/`{`) AND indented block/sequence continuations under sensitive YAML keys.
+        if flow_depth > 0u64 {
+            hidden = true
+            flow_depth = update_yaml_flow_depth(line, flow_depth)
+            if flow_depth == 0u64 {
+                block_parent_indent = .None
+                in_block_scalar = false
+            }
+        } else if block_parent_indent is .Some(pind) {
+            if !trimmed.is_empty() {
+                let ind = yaml_line_indent(line)
+                let same_level_seq = ind == pind && (trimmed == "-" || trimmed.starts_with("- "))
+                if ind > pind || same_level_seq {
+                    hidden = true
+                    if !in_block_scalar {
+                        flow_depth = update_yaml_flow_depth(line, flow_depth)
+                    }
+                } else {
+                    block_parent_indent = .None
+                    in_block_scalar = false
+                }
+            }
+        }
+
+        let cursor: u64 = 0u64
+        while cursor < lower.len() {
+            if !closing.is_empty() {
+                let finish = lower.find_from(closing, cursor) ?? break
+                cursor = finish + closing.len()
+                closing = ""
+                continue
+            }
+            let marker = "-----begin "
+            let begin = lower.find_from(marker, cursor) ?? break
+            cursor = begin + marker.len()
+            let stop = lower.find_from("-----", cursor) ?? break
+            let label = lower[cursor..stop].clone()
+            if label.contains("private key") {
+                closing = "-----end ${label}-----"
+                hidden = true
+                cursor = stop + 5u64
+            }
+        }
+        let sensitive = if hidden {
+            true
+        } else if is_safe_ha_secret_tag_line(line) {
+            false
+        } else {
+            if yaml_sensitive_block_parent_indent(line) is .Some(pind) {
+                block_parent_indent = .Some(pind)
+                in_block_scalar = yaml_line_starts_block_scalar(line)
+                flow_depth = if in_block_scalar { 0u64 } else { update_yaml_flow_depth(line, 0u64) }
+                true
+            } else {
+                is_sensitive_value(line)
+            }
+        }
+        out.push(if sensitive { REDACTED_MARKER } else { line })
+        if end < text.len() { out.push("\n") }
+        start = end + 1u64
+    }
+    move out
+}
+
+// Fail-closed check rejecting echoed "[REDACTED]" or "[DEPTH_LIMIT]" markers in keys OR values.
+pub fn json_contains_redacted_marker(v: std.json.Value, depth: u64 = 0u64) -> bool {
+    if depth > 24u64 { return true } // Fail closed past max depth!
+    match v {
+        .Str { value } => value.contains(REDACTED_MARKER) || value.contains(DEPTH_LIMIT_MARKER),
+        .List { items } => {
+            for i in 0..items.len() {
+                if json_contains_redacted_marker(items.get(i), depth + 1u64) { return true }
+            }
+            false
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if k.contains(REDACTED_MARKER) || k.contains(DEPTH_LIMIT_MARKER) { return true }
+                if json_contains_redacted_marker(values.get(i), depth + 1u64) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+test "canary: redaction catches JWTs, Basic/PGP/encoded params, camelCase keys, and fail-closed markers" {
+    let jwt_canary = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJjYW5hcnkxMjMifQ.c2lnbmF0dXJlX2NhbmFyeQ=="
+    let hex64_canary = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let ha_device_id = "11223344556677889900aabbccddeeff"
+    let rev_digest = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let raw_json = "{\"entity_id\":\"camera.front\",\"device_id\":\"${ha_device_id}\",\"revision\":\"${rev_digest}\",\"state\":\"idle\",\"attributes\":{\"friendly_name\":\"Front Door\",\"wifiPassword\":\"CANARY_WIFI\",\"access_token\":\"CANARY_ACCESS_TOK\",\"webhook_id\":\"${ha_device_id}\",\"api_token\":\"${rev_digest}\",\"entity_picture\":\"/api/camera_proxy/camera.front?key=CANARY_SHORT_KEY\",\"redir\":\"https://x/y%3Ftoken%3DCANARY_ENC\",\"basic\":\"Basic CANARY_BASIC_B64\",\"gh\":\"ghp_CANARY_GITHUB_PAT\",\"jwt\":\"${jwt_canary}\",\"hex64\":\"${hex64_canary}\",\"db_url\":\"postgres://admin:CANARY_DB_PASS@10.0.0.1/ha\",\"email\":\"alice@example.com\",\"temp_c\":21.5}}"
+
+    let doc = std.json.Value.parse(raw_json)?
+    let clean = redact_json_value(doc)
+    let encoded = clean.encode()
+
+    assert !encoded.contains("CANARY_WIFI")
+    assert !encoded.contains("CANARY_ACCESS_TOK")
+    assert !encoded.contains("CANARY_SHORT_KEY")
+    assert !encoded.contains("CANARY_ENC")
+    assert !encoded.contains("CANARY_BASIC_B64")
+    assert !encoded.contains("CANARY_GITHUB_PAT")
+    assert !encoded.contains("c2lnbmF0dXJlX2NhbmFyeQ")
+    assert !encoded.contains(hex64_canary)
+    assert !encoded.contains("CANARY_DB_PASS")
+    assert encoded.contains("\"device_id\":\"${ha_device_id}\"")
+    assert encoded.contains("\"revision\":\"${rev_digest}\"")
+    assert encoded.contains("\"webhook_id\":\"[REDACTED]\"")
+    assert encoded.contains("\"api_token\":\"[REDACTED]\"")
+    assert encoded.contains("Front Door")
+    assert encoded.contains("alice@example.com")
+    assert encoded.contains("21.5")
+    assert json_contains_redacted_marker(clean)
+    assert json_contains_redacted_marker(std.json.Value.parse(r#"{"[REDACTED]":"x"}"#)?)
+    assert json_contains_redacted_marker(std.json.Value.Str { value: "[DEPTH_LIMIT]" })
+
+    let pgp_log = "2026-12-31 INFO Boot\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nCANARY_PGP_LINE\n-----END PGP PRIVATE KEY BLOCK-----\n2026-12-31 INFO Done"
+    let clean_log = redact_log_text(pgp_log)
+    assert !clean_log.contains("CANARY_PGP_LINE")
+    assert clean_log.contains("Boot") && clean_log.contains("Done")
+    assert sanitize_url_for_display("http://admin:secret@192.0.2.10:8123/api") == "http://[REDACTED]@192.0.2.10:8123/api"
+
+    let yaml_sample = "homeassistant:\n  name: Home\n  # Docs: https://home-assistant.io\n  recipient: alice@example.com\n  label: desk-lamp\n  api_token: !secret ha_api_tok\n  bad_token: ghp_REAL_SECRET_123456\n  password: >-\n    MULTILINE[SECRET_LINE\n  api_key: [\n\"UNINDENTED_FLOW_SECRET\",\n    \"FLOW_SECRET_LINE\"\n  ]\n  client_secret:\n    [\n\"DELAYED_FLOW_SECRET\",\n    ]\n  api_tokens:\n  - \"SEQ_SECRET_LINE\"\n  safe_after: visible_ok\n"
+    let clean_yaml = redact_yaml_content(yaml_sample)
+    assert clean_yaml.contains("api_token: !secret ha_api_tok")
+    assert clean_yaml.contains("recipient: alice@example.com")
+    assert clean_yaml.contains("label: desk-lamp")
+    assert clean_yaml.contains("safe_after: visible_ok")
+    assert !clean_yaml.contains("ghp_REAL_SECRET_123456")
+    assert !clean_yaml.contains("MULTILINE[SECRET_LINE")
+    assert !clean_yaml.contains("UNINDENTED_FLOW_SECRET")
+    assert !clean_yaml.contains("FLOW_SECRET_LINE")
+    assert !clean_yaml.contains("DELAYED_FLOW_SECRET")
+    assert !clean_yaml.contains("SEQ_SECRET_LINE")
+    assert clean_yaml.contains("name: Home")
+    // Second-pass JSON value redaction must preserve clean YAML containing emails, URLs, "desk-lamp", and `!secret <id>`.
+    assert !is_sensitive_value(clean_yaml)
+    assert !is_sensitive_value("desk-lamp")
+    assert !is_sensitive_value("task-list")
+    assert !is_sensitive_value("kiosk-mode")
+    assert is_sensitive_value("sk-proj-RealOpenAiKey1234567890")
+    assert !is_sensitive_value("Meeting 14:30 @ Office")
+    assert is_sensitive_value("admin:secret@10.0.0.1")
+    assert is_sensitive_value("homeassistant:\n  api_token: !secret ha_api_tok extra_leak\n")
+    // Targeted error redaction preserves benign mentions of "token"/"secret" while scrubbing real & multi-line YAML leaks.
+    assert redact_error_message("No HA access token configured") == "No HA access token configured"
+    assert redact_error_message("secrets.yaml is blocked") == "secrets.yaml is blocked"
+    assert !redact_error_message("upstream failed: http://admin:CANARY@10.0.0.1/api").contains("CANARY")
+    assert !redact_error_message("bad config:\npassword: |\n  CANARY_ERR_LINE\nnext: ok").contains("CANARY_ERR_LINE")
+    assert !redact_error_message("bad flow:\napi_key: [\n\"CANARY_FLOW_ERR\"\n]\nnext: ok").contains("CANARY_FLOW_ERR")
+}

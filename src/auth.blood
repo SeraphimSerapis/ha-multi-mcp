@@ -1,0 +1,151 @@
+namespace hamulti
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ServerMode {
+    ReadOnly
+    ReadWrite
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum AuthProfile {
+    Ro
+    RwOnly
+    Full
+}
+
+pub struct AuthConfig {
+    pub mode: ServerMode
+    pub ro_token: str
+    pub rw_token: str
+    pub allowed_hosts: Vec<str>
+}
+
+pub const MIN_BEARER_TOKEN_BYTES: u64 = 16u64
+
+pub fn parse_server_mode(raw: str) -> Option<ServerMode> {
+    if raw == "ro" { return .Some(.ReadOnly) }
+    if raw == "rw" { return .Some(.ReadWrite) }
+    .None
+}
+
+// Fixed-length constant-time comparison over SHA-256 digests so token length is never leaked via timing.
+pub fn ct_str_eq(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    let ha = std.crypto.sha256(std.bytes.of_str(a).view_of())
+    let hb = std.crypto.sha256(std.bytes.of_str(b).view_of())
+    std.crypto.ct_eq(ha, hb)
+}
+
+// Validate bearer token configuration at boot: require >= 16 bytes, no whitespace, and distinct RO/RW tokens.
+pub fn validate_bearer_config(ro_token: str, rw_token: str) -> Result<(), str> {
+    if ro_token.is_empty() && rw_token.is_empty() {
+        return .Err("At least one bearer token (HA_MULTI_RO_BEARER_TOKEN or HA_MULTI_RW_BEARER_TOKEN) must be configured")
+    }
+    if !ro_token.is_empty() && (ro_token.trim().len() < MIN_BEARER_TOKEN_BYTES || ro_token.trim() != ro_token) {
+        return .Err("HA_MULTI_RO_BEARER_TOKEN must be at least 16 non-whitespace characters")
+    }
+    if !rw_token.is_empty() && (rw_token.trim().len() < MIN_BEARER_TOKEN_BYTES || rw_token.trim() != rw_token) {
+        return .Err("HA_MULTI_RW_BEARER_TOKEN must be at least 16 non-whitespace characters")
+    }
+    if !ro_token.is_empty() && !rw_token.is_empty() && ct_str_eq(ro_token, rw_token) {
+        return .Err("HA_MULTI_RO_BEARER_TOKEN and HA_MULTI_RW_BEARER_TOKEN must be distinct")
+    }
+    .Ok(())
+}
+
+// Route + bearer -> effective profile, intersected with server mode ceiling.
+// route_kind: 1 = /mcp/ro, 2 = /mcp/rw, 3 = /mcp (direct)
+pub fn authorize_request(cfg: AuthConfig, route_kind: u32, bearer: str) -> Option<AuthProfile> {
+    if bearer.is_empty() { return .None }
+    let is_ro = !cfg.ro_token.is_empty() && ct_str_eq(bearer, cfg.ro_token)
+    let is_rw = !cfg.rw_token.is_empty() && ct_str_eq(bearer, cfg.rw_token)
+    if !is_ro && !is_rw { return .None }
+
+    if route_kind == 1u32 {
+        // /mcp/ro accepts RO token (or RW token downgraded to RO).
+        return .Some(.Ro)
+    }
+    if cfg.mode == .ReadOnly {
+        // Process-wide RO ceiling refuses RW routes even with RW bearer.
+        if route_kind == 3u32 && (is_ro || is_rw) { return .Some(.Ro) }
+        return .None
+    }
+    if route_kind == 2u32 {
+        // /mcp/rw requires RW bearer and exposes only mutating tools (ha_control, ha_edit).
+        if is_rw { return .Some(.RwOnly) }
+        return .None
+    }
+    if route_kind == 3u32 {
+        // /mcp direct path: RW bearer gets all 4 tools; RO bearer gets RO tools.
+        if is_rw { return .Some(.Full) }
+        return .Some(.Ro)
+    }
+    .None
+}
+
+// Stable non-secret principal label persisted in journal / doc handles (never stores raw bearer token).
+pub fn principal_label_for_profile(profile: AuthProfile) -> str {
+    match profile {
+        .Ro => "profile:ro",
+        .RwOnly => "profile:rw",
+        .Full => "profile:full",
+    }
+}
+
+pub fn tool_allowed_for_profile(profile: AuthProfile, tool_name: str) -> bool {
+    match profile {
+        .Ro => tool_name == "ha_sdk" || tool_name == "ha_read",
+        .RwOnly => tool_name == "ha_control" || tool_name == "ha_edit",
+        .Full => tool_name == "ha_sdk" || tool_name == "ha_read" || tool_name == "ha_control" || tool_name == "ha_edit",
+    }
+}
+
+pub fn parse_allowed_hosts(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed.clone())
+        }
+    }
+    move out
+}
+
+test "auth enforces mode ceiling, distinct tokens, route separation, and tool matrix" {
+    let rw_cfg = AuthConfig {
+        mode: .ReadWrite,
+        ro_token: "ro-secret-token-value-1234567890",
+        rw_token: "rw-secret-token-value-0987654321",
+        allowed_hosts: ["localhost"],
+    }
+    assert validate_bearer_config(rw_cfg.ro_token, rw_cfg.rw_token) is .Ok(())
+    assert validate_bearer_config(rw_cfg.ro_token, rw_cfg.ro_token) is .Err(_)
+    assert validate_bearer_config("short", "") is .Err(_)
+
+    assert authorize_request(rw_cfg, 1u32, rw_cfg.ro_token) == .Some(.Ro)
+    assert authorize_request(rw_cfg, 2u32, rw_cfg.ro_token).is_none()
+    assert authorize_request(rw_cfg, 2u32, rw_cfg.rw_token) == .Some(.RwOnly)
+    assert authorize_request(rw_cfg, 3u32, rw_cfg.rw_token) == .Some(.Full)
+    assert authorize_request(rw_cfg, 3u32, rw_cfg.ro_token) == .Some(.Ro)
+    assert authorize_request(rw_cfg, 1u32, "wrong").is_none()
+
+    let ro_cfg = AuthConfig {
+        mode: .ReadOnly,
+        ro_token: rw_cfg.ro_token.clone(),
+        rw_token: rw_cfg.rw_token.clone(),
+        allowed_hosts: ["localhost"],
+    }
+    assert authorize_request(ro_cfg, 2u32, ro_cfg.rw_token).is_none()
+    assert authorize_request(ro_cfg, 3u32, ro_cfg.rw_token) == .Some(.Ro)
+
+    assert tool_allowed_for_profile(.Ro, "ha_sdk")
+    assert tool_allowed_for_profile(.Ro, "ha_read")
+    assert !tool_allowed_for_profile(.Ro, "ha_control")
+    assert !tool_allowed_for_profile(.Ro, "ha_edit")
+    assert !tool_allowed_for_profile(.RwOnly, "ha_read")
+    assert tool_allowed_for_profile(.RwOnly, "ha_control")
+    assert tool_allowed_for_profile(.RwOnly, "ha_edit")
+    assert tool_allowed_for_profile(.Full, "ha_edit")
+}

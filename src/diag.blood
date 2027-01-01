@@ -1,0 +1,721 @@
+namespace hamulti
+
+// Slice 3: Bounded, redacted Home Assistant diagnostic queries:
+// - Automation & script traces (list, compact summary, single-step expansion)
+// - Redacted Core error log, system_log/list, and ha_multi_bridge Supervisor logs
+// - Byte/sample-bounded history with exact full-window summary stats (min, max, mean, transitions)
+// - Long-term recorder statistics, repairs/issues, config validation, search/related,
+//   and deep pre-rename reference scan across automations, scripts, scenes, and dashboards.
+
+priv fn pad2(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+pub fn format_iso_utc_from_epoch_secs(epoch_secs: i64) -> str {
+    // Civil date from Unix epoch days (Howard Hinnant algorithm, exact for 1970..2099+).
+    let secs = if epoch_secs < 0i64 { 0i64 } else { epoch_secs }
+    let days = secs / 86_400i64
+    let rem = secs % 86_400i64
+    let hour = rem / 3_600i64
+    let minute = (rem % 3_600i64) / 60i64
+    let second = rem % 60i64
+
+    let z = days + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+
+    "${year}-${pad2(m)}-${pad2(d)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}Z"
+}
+
+pub fn now_iso_utc() -> str needs { std.sys.Clock } {
+    format_iso_utc_from_epoch_secs(std.sys.Clock.wall().ns / 1_000_000_000i64)
+}
+
+priv fn rpc_to_result(res: HaRpcResult) -> Result<std.json.Value, str> {
+    match res {
+        .Ok(v) => .Ok(redact_json_value(v)),
+        .HaError { code, message } => .Err("HA error (${code}): ${message}"),
+        .AuthInvalid(msg) => .Err("HA_AUTH_INVALID: ${msg}"),
+        .TransportError(msg) => .Err(msg.clone()),
+    }
+}
+
+priv fn check_and_resolve_trace_target(
+    mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    raw_domain: str,
+    item_id: Option<str>,
+) -> Result<(str, Option<str>), str> {
+    let dom = std.text.ascii_lower_str(if raw_domain.trim().is_empty() { "automation" } else { raw_domain.trim() })
+    if dom != "automation" && dom != "script" {
+        return .Err("Trace domain must be 'automation' or 'script'")
+    }
+    std.sync.Shared.with_mutex<SiteMirror, Result<(str, Option<str>), str>>(mirror_slot) { m =>
+        if is_domain_excluded(m.config.exclusions, dom) {
+            return .Err("Domain '${dom}' is excluded on this site")
+        }
+        match item_id {
+            .Some(iid) => {
+                let t = iid.trim()
+                if t.is_empty() { return .Ok((dom.clone(), .None)) }
+                if is_config_object_excluded(m, dom, t) {
+                    return .Err("Trace target '${t}' not found on this site")
+                }
+                let resolved = resolve_config_id_from_mirror(m, dom, t)
+                if is_config_object_excluded(m, dom, resolved) {
+                    return .Err("Trace target '${t}' not found on this site")
+                }
+                .Ok((dom.clone(), .Some(move resolved)))
+            }
+            .None => .Ok((dom.clone(), .None)),
+        }
+    }
+}
+
+pub fn diag_traces_list(
+    ep: HaEndpoint,
+    mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    domain: str,
+    item_id: Option<str>,
+    limit: u64,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let (dom, resolved_iid) = check_and_resolve_trace_target(mirror_slot, domain, item_id)?
+    let payload = match resolved_iid {
+        .Some(iid) => "{\"type\":\"trace/list\",\"domain\":${std.json.encode(dom)},\"item_id\":${std.json.encode(iid)}}",
+        .None => "{\"type\":\"trace/list\",\"domain\":${std.json.encode(dom)}}",
+    }
+    let raw = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
+    let cap = if limit == 0u64 { 10u64 } else if limit > 30u64 { 30u64 } else { limit }
+    let rows: Vec<std.json.Value> = []
+    if raw is .List { items } {
+        std.sync.Shared.with_mutex<SiteMirror, ()>(mirror_slot) { m =>
+            for i in 0..items.len() {
+                if rows.len() >= cap { break }
+                let r = items.get(i)
+                if json_str_field(r, "item_id") is .Some(rid) {
+                    if is_config_object_excluded(m, dom, rid) { continue }
+                }
+                let row = std.json.object()
+                if json_str_field(r, "run_id") is .Some(v) { row.push("run_id", std.json.Value.Str { value: move v }) }
+                if json_str_field(r, "item_id") is .Some(v) { row.push("item_id", std.json.Value.Str { value: move v }) }
+                if json_str_field(r, "state") is .Some(v) { row.push("state", std.json.Value.Str { value: move v }) }
+                if json_str_field(r, "script_execution") is .Some(v) { row.push("script_execution", std.json.Value.Str { value: move v }) }
+                if json_str_field(r, "trigger") is .Some(v) { row.push("trigger", std.json.Value.Str { value: move v }) }
+                if json_str_field(r, "last_step") is .Some(v) { row.push("last_step", std.json.Value.Str { value: move v }) }
+                if json_str_field(r, "error") is .Some(v) { row.push("error", std.json.Value.Str { value: move v }) }
+                if r.get_view("timestamp") is .Some(ts) { row.push("timestamp", ts.to_owned()) }
+                rows.push(row.finish())
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("domain", std.json.Value.Str { value: dom.clone() })
+    out.push("runs", to_json_value(rows))
+    .Ok(out.finish())
+}
+
+pub struct TraceLookup {
+    pub domain: str
+    pub item_id: str
+    pub run_id: str
+}
+
+pub fn diag_traces_summary(
+    ep: HaEndpoint,
+    mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    lk: TraceLookup,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let (dom, resolved_opt) = check_and_resolve_trace_target(mirror_slot, lk.domain, .Some(lk.item_id.clone()))?
+    let resolved_id = resolved_opt ?? lk.item_id.clone()
+    let payload = "{\"type\":\"trace/get\",\"domain\":${std.json.encode(dom)},\"item_id\":${std.json.encode(resolved_id)},\"run_id\":${std.json.encode(lk.run_id)}}"
+    let raw = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
+
+    let steps: Vec<std.json.Value> = []
+    if raw.get_view("trace") is .Some(tr) {
+        if tr is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let path = keys.get(i).clone()
+                let step_list = values.get(i)
+                let srow = std.json.object()
+                srow.push("path", std.json.Value.Str { value: move path })
+                if step_list is .List { items } {
+                    srow.push("executions", std.json.Value.from_u64(items.len()))
+                    if items.len() > 0u64 {
+                        let last = items.get(items.len() - 1u64)
+                        if json_str_field(last, "timestamp") is .Some(ts) { srow.push("timestamp", std.json.Value.Str { value: move ts }) }
+                        if json_str_field(last, "error") is .Some(err) { srow.push("error", std.json.Value.Str { value: move err }) }
+                        if last.get_view("result") is .Some(resv) {
+                            // Keep compact result summary (boolean condition result, choice, or capped JSON).
+                            let res_enc = resv.encode()
+                            if res_enc.len() <= 512u64 {
+                                srow.push("result", resv.to_owned())
+                            } else {
+                                srow.push("result_truncated", std.json.Value.Bool { value: true })
+                            }
+                        }
+                    }
+                }
+                steps.push(srow.finish())
+            }
+        }
+    }
+
+    let out = std.json.object()
+    out.push("domain", std.json.Value.Str { value: dom.clone() })
+    out.push("item_id", std.json.Value.Str { value: move resolved_id })
+    out.push("run_id", std.json.Value.Str { value: lk.run_id.clone() })
+    if json_str_field(raw, "state") is .Some(v) { out.push("state", std.json.Value.Str { value: move v }) }
+    if json_str_field(raw, "script_execution") is .Some(v) { out.push("script_execution", std.json.Value.Str { value: move v }) }
+    if json_str_field(raw, "trigger") is .Some(v) { out.push("trigger", std.json.Value.Str { value: move v }) }
+    if json_str_field(raw, "last_step") is .Some(v) { out.push("last_step", std.json.Value.Str { value: move v }) }
+    if json_str_field(raw, "error") is .Some(v) { out.push("error", std.json.Value.Str { value: move v }) }
+    if raw.get_view("timestamp") is .Some(ts) { out.push("timestamp", ts.to_owned()) }
+    out.push("steps", to_json_value(steps))
+    out.push("hint", std.json.Value.Str { value: "Inspect full details of any step with ha.traces.step{site, domain, item_id, run_id, path}." })
+    .Ok(out.finish())
+}
+
+pub fn diag_traces_step(
+    ep: HaEndpoint,
+    mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    lk: TraceLookup,
+    step_path: str,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let (dom, resolved_opt) = check_and_resolve_trace_target(mirror_slot, lk.domain, .Some(lk.item_id.clone()))?
+    let resolved_id = resolved_opt ?? lk.item_id.clone()
+    let payload = "{\"type\":\"trace/get\",\"domain\":${std.json.encode(dom)},\"item_id\":${std.json.encode(resolved_id)},\"run_id\":${std.json.encode(lk.run_id)}}"
+    let raw = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
+    let tr = raw.get_view("trace") ?? return .Err("Trace payload missing 'trace' map")
+    let step_val = tr.get_view(step_path) ?? return .Err("Step path '${step_path}' not found in trace")
+    let out = std.json.object()
+    out.push("domain", std.json.Value.Str { value: dom.clone() })
+    out.push("item_id", std.json.Value.Str { value: move resolved_id })
+    out.push("run_id", std.json.Value.Str { value: lk.run_id.clone() })
+    out.push("path", std.json.Value.Str { value: step_path.clone() })
+    out.push("step", step_val.to_owned())
+    .Ok(out.finish())
+}
+
+pub struct LogFilter {
+    pub level: str = ""
+    pub search: str = ""
+    pub limit: u64 = 50u64
+}
+
+pub fn diag_logs_core(ep: HaEndpoint, f: LogFilter) -> Result<std.json.Value, str> needs { http.Client } {
+    let raw = match ha_rest_get(ep, "/api/error_log", 1_048_576u64) {
+        .Ok(t) => move t,
+        .Err(m) => {
+            if m.contains("HTTP 404") {
+                return .Err("HA /api/error_log returned HTTP 404 (disabled on modern HA OS/Supervised installs). Use ha.logs.system{} or ha.logs.supervisor{service='core'} instead.")
+            }
+            return .Err(move m)
+        }
+    }
+    let safe = redact_log_text(raw)
+    let lvl = std.text.ascii_upper_str(f.level.trim())
+    let needle = std.text.ascii_lower_str(f.search.trim())
+    let cap = if f.limit == 0u64 { 50u64 } else if f.limit > 200u64 { 200u64 } else { f.limit }
+
+    let matched: Vec<str> = []
+    for line in safe.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if !lvl.is_empty() && !t.contains(lvl) { continue }
+        if !needle.is_empty() && !std.text.ascii_lower_str(t).contains(needle) { continue }
+        matched.push(t.clone())
+    }
+    let total = matched.len()
+    let start = if total > cap { total - cap } else { 0u64 }
+    let tail: Vec<str> = []
+    for i in start..total {
+        tail.push(matched[i].clone())
+    }
+    let out = std.json.object()
+    out.push("total_matched", std.json.Value.from_u64(total))
+    out.push("returned", std.json.Value.from_u64(tail.len()))
+    out.push("truncated", std.json.Value.Bool { value: total > cap })
+    out.push("lines", to_json_value(tail))
+    .Ok(out.finish())
+}
+
+pub fn diag_logs_system(
+    ep: HaEndpoint,
+    limit: u64,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let raw = rpc_to_result(ha_ws_call(ep, r#"{"type":"system_log/list"}"#, 10_000u64))?
+    let cap = if limit == 0u64 { 30u64 } else if limit > 100u64 { 100u64 } else { limit }
+    let rows: Vec<std.json.Value> = []
+    let total: u64 = 0u64
+    if raw is .List { items } {
+        total = items.len()
+        let take = if total < cap { total } else { cap }
+        for i in 0..take {
+            let entry = items.get(i)
+            // Apply stateful multi-line redact_log_text over system_log `message` arrays (catches multi-line PEM/PGP blocks).
+            if entry is .Object { keys, values } {
+                let obj = std.json.object()
+                for j in 0..keys.len() {
+                    let k = keys.get(j)
+                    let v = values.get(j)
+                    if k == "message" {
+                        if v is .List { items: msgs } {
+                            let joined = ""
+                            for m in 0..msgs.len() {
+                                if m > 0u64 { joined.push("\n") }
+                                joined.push(msgs.get(m).as_str() ?? "")
+                            }
+                            let clean = redact_log_text(joined)
+                            let safe_msgs: Vec<str> = []
+                            if msgs.len() > 0u64 {
+                                for ln in clean.split("\n") { safe_msgs.push(ln.clone()) }
+                            }
+                            obj.push("message", to_json_value(safe_msgs))
+                            continue
+                        }
+                        if v is .Str { value: msg_str } {
+                            obj.push("message", .Str { value: redact_log_text(msg_str) })
+                            continue
+                        }
+                    } else if k == "exception" {
+                        if v is .Str { value: exc_str } {
+                            obj.push("exception", .Str { value: redact_log_text(exc_str) })
+                            continue
+                        }
+                    }
+                    obj.push(k, v)
+                }
+                rows.push(obj.finish())
+            } else {
+                rows.push(entry.clone())
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("total", std.json.Value.from_u64(total))
+    out.push("entries", to_json_value(rows))
+    .Ok(out.finish())
+}
+
+pub fn diag_logs_supervisor(
+    ep: HaEndpoint,
+    service: str,
+    lines: u64,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let svc = if service.trim().is_empty() { "core" } else { service.trim() }
+    let n = if lines == 0u64 { 100u64 } else if lines > 500u64 { 500u64 } else { lines }
+    let payload = "{\"type\":\"ha_multi_bridge/supervisor_logs\",\"service\":${std.json.encode(svc)},\"lines\":${n}}"
+    match ha_ws_call(ep, payload, 12_000u64) {
+        .Ok(v) => {
+            // Apply stateful multi-line redact_log_text over returned log lines (catches PEM/PGP blocks across lines).
+            if v is .Object { keys, values } {
+                let obj = std.json.object()
+                for i in 0..keys.len() {
+                    let k = keys.get(i)
+                    let val = values.get(i)
+                    if k == "lines" {
+                        if val is .List { items } {
+                            let joined = ""
+                            for j in 0..items.len() {
+                                if j > 0u64 { joined.push("\n") }
+                                joined.push(items.get(j).as_str() ?? "")
+                            }
+                            let clean = redact_log_text(joined)
+                            let safe_lines: Vec<str> = []
+                            if items.len() > 0u64 {
+                                for ln in clean.split("\n") { safe_lines.push(ln.clone()) }
+                            }
+                            obj.push("lines", to_json_value(safe_lines))
+                            continue
+                        }
+                    }
+                    obj.push(k, redact_json_value(val))
+                }
+                return .Ok(obj.finish())
+            }
+            .Ok(redact_json_value(v))
+        }
+        .HaError { code, message } => {
+            if code == "unknown_command" {
+                return .Err("Supervisor journal logs require the optional ha_multi_bridge custom component installed on this Home Assistant site.")
+            }
+            .Err("HA bridge error (${code}): ${message}")
+        }
+        .AuthInvalid(msg) => .Err("HA_AUTH_INVALID: ${msg}"),
+        .TransportError(msg) => .Err(move msg),
+    }
+}
+
+// Compute exact full-window summary statistics + uniformly downsampled series for one entity.
+pub fn summarize_history_series(entity_id: str, raw_series: std.json.Value, max_samples: u64) -> std.json.Value {
+    let cap = if max_samples == 0u64 { 100u64 } else if max_samples > 500u64 { 500u64 } else { max_samples }
+    let states: Vec<str> = []
+    let timestamps: Vec<str> = []
+
+    if raw_series is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let s = json_str_field(row, "state") ?? ""
+            let ts = json_str_field(row, "last_changed") ?? (json_str_field(row, "last_updated") ?? "")
+            states.push(move s)
+            timestamps.push(move ts)
+        }
+    }
+
+    let total = states.len()
+    let transitions: u64 = 0u64
+    let numeric_count: u64 = 0u64
+    let num_sum: f64 = 0.0
+    let num_min: f64 = 0.0
+    let num_max: f64 = 0.0
+    let prev_state = ""
+
+    for i in 0..total {
+        let s = states[i]
+        if i > 0u64 && s != prev_state {
+            transitions += 1u64
+        }
+        prev_state = s.clone()
+        let num_opt: Option<f64> = try { .Some(std.json.decode<f64>(s.trim())?) } catch { std.json.Bad { .. } => .None }
+        if num_opt is .Some(v) {
+            if std.f64.is_finite(v) {
+                if numeric_count == 0u64 {
+                    num_min = v
+                    num_max = v
+                } else {
+                    if v < num_min { num_min = v }
+                    if v > num_max { num_max = v }
+                }
+                num_sum += v
+                numeric_count += 1u64
+            }
+        }
+    }
+
+    let sampled: Vec<std.json.Value> = []
+    let step = if total > cap && cap > 0u64 { (total + cap - 1u64) / cap } else { 1u64 }
+    let idx: u64 = 0u64
+    while idx < total && sampled.len() < cap {
+        let pt = std.json.object()
+        pt.push("t", std.json.Value.Str { value: timestamps[idx].clone() })
+        pt.push("s", std.json.Value.Str { value: states[idx].clone() })
+        sampled.push(pt.finish())
+        idx += step
+    }
+
+    let out = std.json.object()
+    out.push("entity_id", std.json.Value.Str { value: entity_id.clone() })
+    out.push("total_points", std.json.Value.from_u64(total))
+    out.push("transitions", std.json.Value.from_u64(transitions))
+    if total > 0u64 {
+        out.push("first_state", std.json.Value.Str { value: states[0].clone() })
+        out.push("last_state", std.json.Value.Str { value: states[total - 1u64].clone() })
+    }
+    if numeric_count > 0u64 {
+        out.push("numeric_points", std.json.Value.from_u64(numeric_count))
+        out.push("min", std.json.Value.from_f64(num_min))
+        out.push("max", std.json.Value.from_f64(num_max))
+        out.push("mean", std.json.Value.from_f64(num_sum / numeric_count.to_f64()))
+    }
+    out.push("downsampled", std.json.Value.Bool { value: total > cap })
+    out.push("samples", to_json_value(sampled))
+    out.finish()
+}
+
+pub fn diag_history_get(
+    ep: HaEndpoint,
+    exclusions: SiteExclusionRules,
+    entity_ids: [str],
+    hours: u64,
+    max_samples: u64,
+) -> Result<std.json.Value, str> needs { http.Client, std.sys.Clock } {
+    let hrs = if hours == 0u64 { 24u64 } else if hours > 168u64 { 168u64 } else { hours }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let start_iso = format_iso_utc_from_epoch_secs(now_s - (hrs.to_i64() * 3_600i64))
+    let allowed: Vec<str> = []
+    for i in 0..entity_ids.len() {
+        let eid = std.text.ascii_lower_str(entity_ids[i].trim())
+        if is_valid_entity_id(eid) && !is_entity_excluded(exclusions, eid) {
+            allowed.push(move eid)
+        }
+    }
+    if allowed.is_empty() {
+        let empty_list: Vec<std.json.Value> = []
+        let out = std.json.object()
+        out.push("start_time", std.json.Value.Str { value: move start_iso })
+        out.push("hours", std.json.Value.from_u64(hrs))
+        out.push("series", to_json_value(empty_list))
+        return .Ok(out.finish())
+    }
+    let filter_csv = ""
+    for i in 0..allowed.len() {
+        if i > 0u64 { filter_csv.push(",") }
+        filter_csv.push(allowed[i])
+    }
+    let path = "/api/history/period/${start_iso}?filter_entity_id=${filter_csv}&minimal_response&no_attributes"
+    let raw_txt = ha_rest_get(ep, path, 2_097_152u64)?
+    let doc = std.json.Value.parse(raw_txt) ?? return .Err("Malformed JSON from HA history API")
+
+    let summaries: Vec<std.json.Value> = []
+    if doc is .List { items } {
+        for i in 0..items.len() {
+            let series = items.get(i)
+            let eid = if series.at_view(0u64) is .Some(first) {
+                json_str_field(first, "entity_id") ?? (if i < allowed.len() { allowed[i].clone() } else { "unknown" })
+            } else {
+                if i < allowed.len() { allowed[i].clone() } else { "unknown" }
+            }
+            if is_entity_excluded(exclusions, eid) { continue }
+            summaries.push(summarize_history_series(eid, series, max_samples))
+        }
+    }
+    let out = std.json.object()
+    out.push("start_time", std.json.Value.Str { value: move start_iso })
+    out.push("hours", std.json.Value.from_u64(hrs))
+    out.push("series", to_json_value(summaries))
+    .Ok(out.finish())
+}
+
+pub fn diag_stats_get(
+    ep: HaEndpoint,
+    exclusions: SiteExclusionRules,
+    entity_ids: [str],
+    period: str,
+    hours: u64,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let allowed: Vec<str> = []
+    for i in 0..entity_ids.len() {
+        let eid = entity_ids[i].trim()
+        if !eid.is_empty() && !is_entity_excluded(exclusions, eid) {
+            allowed.push(eid.clone())
+        }
+    }
+    if allowed.is_empty() {
+        return .Ok(std.json.object().finish())
+    }
+    let hrs = if hours == 0u64 { 24u64 } else if hours > 720u64 { 720u64 } else { hours }
+    let per = match period.trim() {
+        "5minute" | "hour" | "day" | "week" | "month" => period.trim().clone(),
+        _ => "hour",
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let start_iso = format_iso_utc_from_epoch_secs(now_s - (hrs.to_i64() * 3_600i64))
+    let payload = "{\"type\":\"recorder/statistics_during_period\",\"start_time\":${std.json.encode(start_iso)},\"statistic_ids\":${std.json.encode(allowed)},\"period\":${std.json.encode(per)}}"
+    rpc_to_result(ha_ws_call(ep, payload, 12_000u64))
+}
+
+pub fn diag_repairs_list(
+    ep: HaEndpoint,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    rpc_to_result(ha_ws_call(ep, r#"{"type":"repairs/list_issues"}"#, 10_000u64))
+}
+
+pub fn diag_config_check(ep: HaEndpoint) -> Result<std.json.Value, str> needs { http.Client } {
+    let raw = ha_rest_post(ep, "/api/config/core/check_config", "{}", 262_144u64)?
+    let doc = std.json.Value.parse(raw) ?? return .Err("Malformed JSON from HA check_config")
+    .Ok(redact_json_value(doc))
+}
+
+priv fn is_related_item_excluded(mirror: SiteMirror, key_type: str, item_id: str) -> bool {
+    let kt = std.text.ascii_lower_str(key_type.trim())
+    match kt {
+        "entity" => is_entity_excluded(mirror.config.exclusions, item_id),
+        "automation" | "script" | "scene" | "group" => is_config_object_excluded(mirror, kt, item_id),
+        _ => false,
+    }
+}
+
+pub fn diag_related(
+    ep: HaEndpoint,
+    mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    item_type: str,
+    item_id: str,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let norm_type = std.text.ascii_lower_str(item_type.trim())
+    let blocked = std.sync.Shared.with_mutex<SiteMirror, bool>(mirror_slot) { m =>
+        is_related_item_excluded(m, norm_type, item_id)
+    }
+    if blocked {
+        return .Ok(std.json.object().finish())
+    }
+    let payload = "{\"type\":\"search/related\",\"item_type\":${std.json.encode(norm_type)},\"item_id\":${std.json.encode(item_id)}}"
+    let raw = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
+    // Filter excluded items out of entity, automation, script, scene, and group lists.
+    if raw is .Object { keys, values } {
+        return std.sync.Shared.with_mutex<SiteMirror, Result<std.json.Value, str>>(mirror_slot) { m =>
+            let obj = std.json.object()
+            for i in 0..keys.len() {
+                let k = keys.get(i).clone()
+                let v = values.get(i)
+                let lk = std.text.ascii_lower_str(k)
+                if lk == "entity" || lk == "automation" || lk == "script" || lk == "scene" || lk == "group" {
+                    let kept: Vec<str> = []
+                    if v is .List { items } {
+                        for j in 0..items.len() {
+                            if items.get(j).as_str() is .Some(rid) {
+                                if !is_related_item_excluded(m, lk, rid) { kept.push(move rid) }
+                            }
+                        }
+                    }
+                    obj.push(k, to_json_value(kept))
+                } else {
+                    obj.push(k, v)
+                }
+            }
+            .Ok(obj.finish())
+        }
+    }
+    .Ok(move raw)
+}
+
+// Check if `text` contains `target` as a complete entity_id token (not a prefix of a longer id).
+pub fn contains_exact_entity_token(text: str, target: str) -> bool {
+    if target.is_empty() || text.len() < target.len() { return false }
+    let cursor: u64 = 0u64
+    while cursor < text.len() {
+        let pos = text.find_from(target, cursor) ?? return false
+        let before_ok = if pos == 0u64 {
+            true
+        } else {
+            let b = std.text.byte(text, pos - 1u64)
+            !std.text.is_ascii_alnum(b) && b != 95u8 && b != 46u8
+        }
+        let end = pos + target.len()
+        let after_ok = if end >= text.len() {
+            true
+        } else {
+            let b = std.text.byte(text, end)
+            !std.text.is_ascii_alnum(b) && b != 95u8 && b != 46u8
+        }
+        if before_ok && after_ok { return true }
+        cursor = pos + 1u64
+    }
+    false
+}
+
+priv fn remaining_budget_ms(start_ns: u64, budget_ns: u64, cap_ms: u64) -> u64 needs { std.sys.Clock } {
+    let elapsed = std.sys.Clock.now() - start_ns
+    if elapsed >= budget_ns { return 0u64 }
+    let ms = (budget_ns - elapsed) / 1_000_000u64
+    if ms > cap_ms { cap_ms } else { ms }
+}
+
+// Full pre-rename reference scan combining HA `search/related` with exact-token dashboard scanning
+// under a bounded 20s cumulative wall budget.
+pub fn diag_references(
+    ep: HaEndpoint,
+    mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    entity_id: str,
+) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let excluded = std.sync.Shared.with_mutex<SiteMirror, bool>(mirror_slot) { m =>
+        is_entity_excluded(m.config.exclusions, entity_id)
+    }
+    if excluded {
+        let empty = std.json.object()
+        empty.push("entity_id", std.json.Value.Str { value: entity_id.clone() })
+        empty.push("related", std.json.object().finish())
+        let empty_dash: Vec<str> = []
+        empty.push("dashboards", to_json_value(empty_dash))
+        return .Ok(empty.finish())
+    }
+    let start_ns = std.sys.Clock.now()
+    let budget_ns: u64 = 20_000_000_000u64
+    let related = diag_related(ep, mirror_slot, "entity", entity_id)?
+    let matching_dashboards: Vec<str> = []
+    let dashboards_truncated = false
+
+    // Check default Lovelace dashboard.
+    let t1 = remaining_budget_ms(start_ns, budget_ns, 6_000u64)
+    if t1 > 500u64 {
+        match ha_ws_call(ep, r#"{"type":"lovelace/config"}"#, t1) {
+            .Ok(cfg) => {
+                if contains_exact_entity_token(cfg.encode(), entity_id) {
+                    matching_dashboards.push("default")
+                }
+            }
+            .AuthInvalid(msg) => return .Err("HA_AUTH_INVALID: ${msg}"),
+            _ => (),
+        }
+    } else {
+        dashboards_truncated = true
+    }
+    // Check storage-mode dashboards within remaining wall budget.
+    let t2 = remaining_budget_ms(start_ns, budget_ns, 6_000u64)
+    if t2 > 500u64 {
+        match ha_ws_call(ep, r#"{"type":"lovelace/dashboards/list"}"#, t2) {
+            .Ok(dlist) => {
+                if dlist is .List { items } {
+                    let cap = if items.len() < 32u64 { items.len() } else { 32u64 }
+                    for i in 0..cap {
+                        let ti = remaining_budget_ms(start_ns, budget_ns, 6_000u64)
+                        if ti < 500u64 {
+                            dashboards_truncated = true
+                            break
+                        }
+                        let row = items.get(i)
+                        let mode = json_str_field(row, "mode") ?? ""
+                        if mode != "storage" { continue }
+                        let upath = json_str_field(row, "url_path") ?? continue
+                        let q = "{\"type\":\"lovelace/config\",\"url_path\":${std.json.encode(upath)}}"
+                        match ha_ws_call(ep, q, ti) {
+                            .Ok(dcfg) => {
+                                if contains_exact_entity_token(dcfg.encode(), entity_id) {
+                                    matching_dashboards.push(move upath)
+                                }
+                            }
+                            .AuthInvalid(msg) => return .Err("HA_AUTH_INVALID: ${msg}"),
+                            _ => (),
+                        }
+                    }
+                }
+            }
+            .AuthInvalid(msg) => return .Err("HA_AUTH_INVALID: ${msg}"),
+            _ => (),
+        }
+    } else {
+        dashboards_truncated = true
+    }
+
+    let out = std.json.object()
+    out.push("entity_id", std.json.Value.Str { value: entity_id.clone() })
+    out.push("related", related)
+    out.push("dashboards", to_json_value(matching_dashboards))
+    if dashboards_truncated {
+        out.push("dashboards_truncated", std.json.Value.Bool { value: true })
+    }
+    .Ok(out.finish())
+}
+
+test "diag computes exact history stats, ISO timestamps, and exact entity token boundaries" {
+    assert format_iso_utc_from_epoch_secs(0i64) == "1970-01-01T00:00:00Z"
+    assert format_iso_utc_from_epoch_secs(1_767_225_600i64) == "2026-01-01T00:00:00Z"
+
+    let series = std.json.Value.parse(
+        r#"[
+            {"state":"10.0","last_changed":"2026-12-31T00:00:00Z"},
+            {"state":"20.0","last_changed":"2026-12-31T01:00:00Z"},
+            {"state":"20.0","last_changed":"2026-12-31T02:00:00Z"},
+            {"state":"30.0","last_changed":"2026-12-31T03:00:00Z"},
+            {"state":"unavailable","last_changed":"2026-12-31T04:00:00Z"}
+        ]"#
+    )?
+    let summary = summarize_history_series("sensor.test_power", series, 2u64)
+    let enc = summary.encode()
+    assert enc.contains("\"total_points\":5")
+    assert enc.contains("\"transitions\":3")
+    assert enc.contains("\"min\":10")
+    assert enc.contains("\"max\":30")
+    assert enc.contains("\"mean\":20")
+    assert enc.contains("\"downsampled\":true")
+
+    // Exact entity token match MUST NOT false-positive on suffix-extended entity IDs.
+    assert contains_exact_entity_token(r#"{"entity":"light.kitchen"}"#, "light.kitchen")
+    assert !contains_exact_entity_token(r#"{"entity":"light.kitchen_strip"}"#, "light.kitchen")
+    assert !contains_exact_entity_token(r#"{"entity":"my_light.kitchen"}"#, "light.kitchen")
+}

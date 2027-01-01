@@ -1,0 +1,824 @@
+namespace hamulti
+
+// Multi-site Home Assistant Code Mode MCP server in Blood v0.0.28:
+// - Data-driven N-site config from mounted `/config/sites.json` (or `HA_MULTI_SITES_CONFIG`)
+//   with `HA_*` `token_env` indirection and dynamic MCP tool schema enums.
+// - Hardened dual-era MCP HTTP (`2026-07-28` + `2025-11-25`) + SEP-3415 `io.modelcontextprotocol/events`
+//   (`events/list`, `events/poll`, `events/stream` SSE, webhook `events/subscribe` -> -32026).
+// - Per-profile split MCP server mutexes released around tool execution (zero cross-request blocking!).
+// - Per-site isolated subscribe-before-fetch WebSocket mirrors (1..N sites) running on real `std.sys.Net`
+//   outside `ForcePollNet` so outbound `WsConn` sockets poll cleanly inside Docker seccomp.
+// - Full `ha_sdk`, `ha_read`, `ha_control`, and `ha_edit` engines wired end-to-end.
+
+@derive(std.Json)
+priv struct SdkArgs {
+    pub query: str
+}
+
+@derive(std.Json)
+priv struct ReadArgs {
+    pub site: Option<str> = .None
+    pub code: str
+}
+
+@derive(std.Json)
+priv struct MutateArgs {
+    pub site: str
+    pub operation_id: str
+    pub code: str
+}
+
+priv struct SharedApp {
+    auth: AuthConfig
+    site_names: Vec<str>
+    default_site: Option<str>
+    data_dir: str
+    ro_server: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>
+    rw_server: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>
+    full_server: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>
+    mirror_slots: Vec<std.sync.Shared<std.sync.Mutex<SiteMirror>>>
+    journal: std.sync.Shared<std.sync.Mutex<JournalStore>>
+    event_bus: std.sync.Shared<std.sync.Mutex<EventBus>>
+    events_catalog: mcp.events.Catalog
+    last_evict_ns: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn build_mcp_server(
+    profile: AuthProfile,
+    hosts: Vec<str>,
+    site_names: [str],
+    session_ttl_secs: u64,
+) -> mcp.http.Server fails { mcp.Error, mcp.http.Error, mcp.events.Error } {
+    let cat = catalog_for_profile(profile, site_names)?
+    let scfg = mcp.Session.Config.new(SERVER_NAME.clone(), SERVER_VERSION.clone())
+    scfg.unhandled_requests = .Forward
+    let mappings: Vec<mcp.http.NameMapping> = []
+    // Expose SEP-3415 read event streams only on read-capable profiles (.Ro, .Full), never .RwOnly.
+    if profile != .RwOnly {
+        let ev_cap = mcp.events.server_capability(false)?
+        let ext_obj = std.json.object()
+        let ev_cap_val = std.json.Value.parse(ev_cap.as_str()) ?? std.json.object().finish()
+        ext_obj.push(mcp.events.EXTENSION_ID, ev_cap_val)
+        scfg.extensions = .Some(mcp.JsonObject.from_value(ext_obj.finish())?)
+
+        let raw_maps = mcp.events.name_header_mappings()
+        for i in 0..raw_maps.len() {
+            let (m, pk) = raw_maps[i]
+            mappings.push(mcp.http.NameMapping { method: m.clone(), param_key: pk.clone() })
+        }
+    }
+
+    let ttl_ns = session_ttl_secs * 1_000_000_000u64
+    let hcfg = mcp.http.Server.Config {
+        session: move scfg,
+        origin: .AllowList { origins: [] },
+        allowed_hosts: hosts.clone(),
+        require_standard_headers: .Strict,
+        era: .Dual,
+        extra_name_mappings: move mappings,
+        max_message_bytes: 1_048_576u64,
+        max_headers: 64u64,
+        max_header_bytes: 16_384u64,
+        max_sessions: 64u64,
+        session_ttl_ns: ttl_ns,
+        max_streams: 64u64,
+        max_listen_streams_per_session: 4u64,
+        max_stream_buffer_bytes: 1_048_576u64,
+    }
+    mcp.http.Server.new(move hcfg, move cat)?
+}
+
+priv fn route_kind_of(route_id: u32) -> u32 {
+    if route_id >= 10u32 && route_id <= 12u32 { return 1u32 } // /mcp/ro
+    if route_id >= 20u32 && route_id <= 22u32 { return 2u32 } // /mcp/rw
+    if route_id >= 30u32 && route_id <= 32u32 { return 3u32 } // /mcp
+    0u32
+}
+
+priv fn clone_pool(app: SharedApp) -> SitePool {
+    let slots: Vec<std.sync.Shared<std.sync.Mutex<SiteMirror>>> = []
+    for i in 0..app.mirror_slots.len() {
+        slots.push(app.mirror_slots[i].share())
+    }
+    SitePool { names: app.site_names.clone(), slots: move slots }
+}
+
+priv fn release_mirror_vec(move slots: Vec<std.sync.Shared<std.sync.Mutex<SiteMirror>>>) {
+    std.Vec.drain_with<std.sync.Shared<std.sync.Mutex<SiteMirror>>>(move slots) { move s =>
+        std.sync.Shared.release_mutex<SiteMirror>(move s)
+    }
+}
+
+priv fn release_pool(move pool: SitePool) {
+    let slots = pool.slots
+    release_mirror_vec(move slots)
+}
+
+priv fn release_shared_app(move app: SharedApp) {
+    std.sync.Shared.release_mutex<mcp.http.Server>(move app.ro_server)
+    std.sync.Shared.release_mutex<mcp.http.Server>(move app.rw_server)
+    std.sync.Shared.release_mutex<mcp.http.Server>(move app.full_server)
+    release_mirror_vec(move app.mirror_slots)
+    std.sync.Shared.release_mutex<JournalStore>(move app.journal)
+    std.sync.Shared.release_mutex<EventBus>(move app.event_bus)
+    std.sync.Shared.release<std.sync.Atomic<u64>>(move app.last_evict_ns)
+}
+
+priv fn snapshot_site_summaries(app: SharedApp) -> Vec<SiteInfoSummary> {
+    let out: Vec<SiteInfoSummary> = []
+    for i in 0..app.mirror_slots.len() {
+        let s = app.mirror_slots[i].share()
+        defer std.sync.Shared.release_mutex(move s)
+        out.push(std.sync.Shared.with_mutex<SiteMirror, SiteInfoSummary>(s) { m => site_info_summary(m) })
+    }
+    move out
+}
+
+priv fn snapshot_mirror_for_site(app: SharedApp, site_name: str) -> Option<SiteMirror> {
+    for i in 0..app.site_names.len() {
+        if app.site_names[i] == site_name {
+            let s = app.mirror_slots[i].share()
+            defer std.sync.Shared.release_mutex(move s)
+            return .Some(std.sync.Shared.with_mutex<SiteMirror, SiteMirror>(s) { m =>
+                // Snapshot config + areas/floors/labels/devices/entities + live states so device-inherited
+                // area_id and floor_id target expansion works accurately in ha_control and ha_edit.
+                let snap = SiteMirror { config: clone_site_config(m.config) }
+                snap.registry.mirror_status = m.registry.mirror_status.clone()
+                let akeys = m.registry.areas.keys()
+                for j in 0..akeys.len() {
+                    if m.registry.areas.lookup_str(akeys[j]) is .Some(a) { let _ = snap.registry.areas.put(a.area_id.clone(), move a) }
+                }
+                let fkeys = m.registry.floors.keys()
+                for j in 0..fkeys.len() {
+                    if m.registry.floors.lookup_str(fkeys[j]) is .Some(fl) { let _ = snap.registry.floors.put(fl.floor_id.clone(), move fl) }
+                }
+                let lkeys = m.registry.labels.keys()
+                for j in 0..lkeys.len() {
+                    if m.registry.labels.lookup_str(lkeys[j]) is .Some(lb) { let _ = snap.registry.labels.put(lb.label_id.clone(), move lb) }
+                }
+                let dkeys = m.registry.devices.keys()
+                for j in 0..dkeys.len() {
+                    if m.registry.devices.lookup_str(dkeys[j]) is .Some(dv) { let _ = snap.registry.devices.put(dv.id.clone(), move dv) }
+                }
+                let ekeys = m.registry.entities.keys()
+                for j in 0..ekeys.len() {
+                    if m.registry.entities.lookup_str(ekeys[j]) is .Some(e) { let _ = snap.registry.entities.put(e.entity_id.clone(), move e) }
+                }
+                let skeys = m.live.states.keys()
+                for j in 0..skeys.len() {
+                    if m.live.states.lookup_str(skeys[j]) is .Some(st) { let _ = snap.live.states.put(st.entity_id.clone(), move st) }
+                }
+                rebuild_search_index(mut snap)
+                move snap
+            })
+        }
+    }
+    .None
+}
+
+priv fn random_sip_seed() -> Result<[u8; 16], str> needs { std.sys.Random } {
+    let rbytes = try { std.sys.Random.bytes(16u64)? } catch {
+        std.os.Errno { .. } => return .Err("OS CSPRNG unavailable for Lua hash seed"),
+    }
+    if rbytes.len() != 16u64 {
+        return .Err("Short CSPRNG read for Lua hash seed")
+    }
+    let seed: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { seed[i] = rbytes[i] }
+    .Ok(seed)
+}
+
+priv fn handle_tool_call(
+    app: SharedApp,
+    profile: AuthProfile,
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if !tool_allowed_for_profile(profile, call.name) {
+        return envelope_to_tool_result(err_envelope(.None, ToolError {
+            code: "FORBIDDEN_TOOL",
+            message: "Tool '${call.name}' is not permitted for this credential profile.",
+            retry_safe: .Some(false),
+        }))
+    }
+    if call.name == "ha_sdk" {
+        let args = try { call.decode<SdkArgs>()? } catch {
+            std.json.Bad { .. } => {
+                return envelope_to_tool_result(err_envelope(.None, ToolError {
+                    code: "INVALID_ARGUMENTS",
+                    message: "ha_sdk requires JSON object {\"query\": \"...\"}.",
+                    retry_safe: .Some(false),
+                }))
+            }
+        }
+        let summaries = snapshot_site_summaries(app)
+        return envelope_to_tool_result(run_sdk_query(args.query, summaries.view_of()))
+    }
+    if call.name == "ha_read" {
+        let args = try { call.decode<ReadArgs>()? } catch {
+            std.json.Bad { .. } => {
+                return envelope_to_tool_result(err_envelope(.None, ToolError {
+                    code: "INVALID_ARGUMENTS",
+                    message: "ha_read requires {\"code\": \"...\", \"site\"?: \"<site>\"|\"all\"}.",
+                    retry_safe: .Some(false),
+                }))
+            }
+        }
+        if args.code.trim().is_empty() {
+            return envelope_to_tool_result(err_envelope(args.site, ToolError {
+                code: "EMPTY_CODE",
+                message: "Lua code must not be empty.",
+                retry_safe: .Some(false),
+            }))
+        }
+        let seed = match random_sip_seed() {
+            .Ok(s) => s,
+            .Err(m) => return envelope_to_tool_result(err_envelope(args.site, ToolError { code: "RNG_ERROR", message: move m, retry_safe: .Some(false) })),
+        }
+        let pool = clone_pool(app)
+        defer release_pool(move pool)
+        let res_env = execute_ha_read_lua(
+            pool,
+            app.event_bus,
+            ReadExecRequest {
+                outer_site: args.site,
+                default_site: app.default_site.clone(),
+                code: args.code,
+                sip_seed: seed,
+            },
+        )
+        return envelope_to_tool_result(move res_env)
+    }
+    if call.name == "ha_control" || call.name == "ha_edit" {
+        let args = try { call.decode<MutateArgs>()? } catch {
+            std.json.Bad { .. } => {
+                return envelope_to_tool_result(err_envelope(.None, ToolError {
+                    code: "INVALID_ARGUMENTS",
+                    message: "${call.name} requires {\"site\", \"operation_id\", \"code\"}.",
+                    retry_safe: .Some(false),
+                }))
+            }
+        }
+        if args.operation_id.trim().is_empty() || args.code.trim().is_empty() {
+            return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
+                code: "INVALID_ARGUMENTS",
+                message: "operation_id and code must be non-empty.",
+                retry_safe: .Some(false),
+            }))
+        }
+        let snap = snapshot_mirror_for_site(app, args.site) ?? {
+            return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
+                code: "UNKNOWN_SITE",
+                message: "Unknown site '${args.site}'. Query ha_sdk 'sites' for configured sites.",
+                retry_safe: .Some(false),
+            }))
+        }
+        let action: ActionKind = if call.name == "ha_control" { .Control } else { .Edit }
+        if decide_access(AccessQuery {
+            mode: app.auth.mode,
+            profile,
+            site_policy: snap.config.policy,
+            action,
+            entity_excluded: false,
+            svc_denied: false,
+        }) == .Deny {
+            return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
+                code: "POLICY_DENIED",
+                message: "Site '${args.site}' policy ('${site_policy_label(snap.config.policy)}') does not permit ${call.name}.",
+                retry_safe: .Some(false),
+            }))
+        }
+        if snap.registry.mirror_status == "auth_invalid" {
+            return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
+                code: "SITE_AUTH_INVALID",
+                message: "Site '${args.site}' authentication was rejected by Home Assistant (auth_invalid); mutations halted to prevent HA IP ban.",
+                retry_safe: .Some(false),
+            }))
+        }
+        if call.name == "ha_edit" && json_contains_redacted_marker(std.json.Value.Str { value: args.code.clone() }) {
+            return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
+                code: "REDACTED_ECHO_BLOCKED",
+                message: "Refusing ha_edit script containing literal '[REDACTED]' placeholder.",
+                retry_safe: .Some(false),
+            }))
+        }
+        let seed = match random_sip_seed() {
+            .Ok(s) => s,
+            .Err(m) => return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError { code: "RNG_ERROR", message: move m, retry_safe: .Some(false) })),
+        }
+        let exec_req = ControlExecRequest {
+            principal: principal_label_for_profile(profile),
+            site: args.site.clone(),
+            operation_id: args.operation_id.clone(),
+            code: args.code.clone(),
+            data_dir: app.data_dir.clone(),
+            sip_seed: seed,
+        }
+        let env = if call.name == "ha_control" {
+            execute_ha_control(exec_req, move snap, app.journal)
+        } else {
+            execute_ha_edit(exec_req, move snap, app.journal)
+        }
+        // Latch auth_invalid onto the live site mirror ONLY on explicit HA_AUTH_INVALID sentinel errors
+        // (never on arbitrary success payloads or user-supplied entity IDs containing "auth_invalid").
+        let saw_auth_err = match env.error {
+            .Some(e) => is_auth_invalid_error_text(e.message),
+            .None => {
+                // For ha_control step errors, inspect only step `.error` fields.
+                let hit = false
+                if !env.ok {
+                    if env.data.get_view("steps") is .Some(.List { items }) {
+                        for si in 0..items.len() {
+                            if json_str_field(items.get(si), "error") is .Some(se) {
+                                if is_auth_invalid_error_text(se) { hit = true; break }
+                            }
+                        }
+                    }
+                }
+                hit
+            }
+        }
+        if saw_auth_err {
+            for i in 0..app.site_names.len() {
+                if app.site_names[i] == args.site {
+                    let s = app.mirror_slots[i].share()
+                    defer std.sync.Shared.release_mutex(move s)
+                    latch_site_auth_invalid(s, "Authentication rejected by Home Assistant during ${call.name} (auth_invalid)")
+                    break
+                }
+            }
+        }
+        return envelope_to_tool_result(move env)
+    }
+    envelope_to_tool_result(err_envelope(.None, ToolError {
+        code: "UNKNOWN_TOOL",
+        message: "Unknown tool '${call.name}'.",
+        retry_safe: .Some(false),
+    }))
+}
+
+priv fn extract_event_arg_str(args_opt: Option<mcp.JsonObject>, key: str) -> Option<str> {
+    let obj = args_opt ?? return .None
+    let v = std.json.Value.parse(obj.as_str()) ?? return .None
+    json_str_field(v, key)
+}
+
+priv fn handle_events_request(
+    mut srv: mcp.http.Server,
+    stream_id: u64,
+    raw_req: mcp.RawRequest,
+    app: SharedApp,
+) {
+    let parsed_opt = mcp.events.parse_request(raw_req)
+    match parsed_opt {
+        .None => {
+            let _ = srv.reply_error(stream_id, jsonrpc.RpcError { code: -32601i32, message: "Method not found" })
+        }
+        .Some(.Err(rpc_err)) => {
+            let _ = srv.reply_error(stream_id, move rpc_err)
+        }
+        .Some(.Ok(.List { cursor })) => {
+            let ok = srv.with_session<bool>(stream_id) { mut sess, cid =>
+                try { let _ = mcp.events.reply_list(mut sess, cid, app.events_catalog, cursor)?; true } catch { mcp.events.Error { .. } => false }
+            }
+            if ok != .Some(true) {
+                let _ = srv.reply_error(stream_id, jsonrpc.RpcError { code: -32603i32, message: "Failed to frame events/list reply" })
+            }
+        }
+        .Some(.Ok(.Poll { params })) => {
+            let site_f = extract_event_arg_str(params.arguments, "site")
+            let dom_f = extract_event_arg_str(params.arguments, "domain")
+            let poll_res = std.sync.Shared.with_mutex<EventBus, mcp.events.PollResult>(app.event_bus) { bus =>
+                poll_bus_events(bus, PollFilterArgs {
+                    event_name: params.name.clone(),
+                    site: move site_f,
+                    domain: move dom_f,
+                    cursor: params.cursor.clone(),
+                    max_events: params.max_events ?? 50u64,
+                })
+            }
+            let ok = srv.with_session<bool>(stream_id) { mut sess, cid =>
+                try { let _ = mcp.events.reply_poll(mut sess, cid, poll_res)?; true } catch { mcp.events.Error { .. } => false }
+            }
+            if ok != .Some(true) {
+                let _ = srv.reply_error(stream_id, jsonrpc.RpcError { code: -32603i32, message: "Failed to frame events/poll reply" })
+            }
+        }
+        .Some(.Ok(.Stream { params })) => {
+            // Emit SEP-3415 stream Active + any pending occurrences + Heartbeat + clean stream end.
+            let site_f = extract_event_arg_str(params.arguments, "site")
+            let dom_f = extract_event_arg_str(params.arguments, "domain")
+            let poll_res = std.sync.Shared.with_mutex<EventBus, mcp.events.PollResult>(app.event_bus) { bus =>
+                poll_bus_events(bus, PollFilterArgs {
+                    event_name: params.name.clone(),
+                    site: move site_f,
+                    domain: move dom_f,
+                    cursor: params.cursor.clone(),
+                    max_events: 50u64,
+                })
+            }
+            let raw_hb = params.heartbeat_ms ?? 15_000u64
+            let hb_ms = if raw_hb < 1_000u64 { 1_000u64 } else if raw_hb > 60_000u64 { 60_000u64 } else { raw_hb }
+            let req_id_opt = srv.request_id(stream_id)
+            let sub_id = match req_id_opt {
+                .Some(rid) => mcp.events.SubscriptionId.from_rpc_id(rid) ?? mcp.events.SubscriptionId.Str { value: "stream-${stream_id}" },
+                .None => mcp.events.SubscriptionId.Str { value: "stream-${stream_id}" },
+            }
+            let ok = srv.with_session<bool>(stream_id) { mut sess, cid =>
+                let _ = mcp.events.emit_stream(mut sess, cid, mcp.events.StreamMessage.Active {
+                    subscription_id: sub_id.clone(),
+                    cursor: poll_res.cursor.clone(),
+                    truncated: poll_res.truncated,
+                    heartbeat_ms: hb_ms,
+                })
+                for i in 0..poll_res.events.len() {
+                    let _ = mcp.events.emit_stream(mut sess, cid, mcp.events.StreamMessage.Event {
+                        subscription_id: sub_id.clone(),
+                        occurrence: poll_res.events[i].clone(),
+                    })
+                }
+                let _ = mcp.events.emit_stream(mut sess, cid, mcp.events.StreamMessage.Heartbeat {
+                    subscription_id: sub_id.clone(),
+                    cursor: poll_res.cursor.clone(),
+                })
+                try { let _ = mcp.events.reply_stream_end(mut sess, cid, sub_id.clone())?; true } catch { mcp.events.Error { .. } => false }
+            }
+            if ok != .Some(true) {
+                let _ = srv.reply_error(stream_id, jsonrpc.RpcError { code: -32603i32, message: "Failed to frame events/stream reply" })
+            }
+        }
+        .Some(.Ok(.Subscribe { .. })) | .Some(.Ok(.Unsubscribe { .. })) => {
+            let _ = srv.reply_error(stream_id, jsonrpc.RpcError {
+                code: mcp.events.ERROR_UNSUPPORTED,
+                message: "Webhook delivery (events/subscribe) is disabled in v1; use events/poll or events/stream.",
+            })
+        }
+    }
+}
+
+// Lock-split MCP dispatch: acquires the profile's server mutex ONLY for fast HTTP/JSON-RPC
+// parsing and reply framing — RELEASES the lock during Lua execution and HA network I/O!
+priv fn dispatch_mcp_unlocked(
+    srv_slot: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>,
+    profile: AuthProfile,
+    req: http.Request,
+    app: SharedApp,
+) -> http.Response needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    // Phase 1: short lock — parse HTTP/MCP request and handle fast non-tool methods inline.
+    let phase1 = std.sync.Shared.with_mutex<mcp.http.Server, Result<(mcp.http.Response, Option<mcp.Tool.Call>, Option<u64>), http.Response>>(srv_slot) { mut srv =>
+        try {
+            let outcome = srv.handle_http(req)?
+            let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+            match move event {
+                .Some(.CallTool { call }) => .Ok((move response, .Some(move call), stream_id)),
+                .Some(.Request { request }) => {
+                    if stream_id is .Some(sid) {
+                        if profile == .RwOnly {
+                            let _ = srv.reply_error(sid, jsonrpc.RpcError {
+                                code: mcp.events.ERROR_FORBIDDEN,
+                                message: "Events read methods are forbidden on /mcp/rw (RwOnly); use /mcp/ro or /mcp.",
+                            })
+                        } else {
+                            handle_events_request(mut srv, sid, request, app)
+                        }
+                    }
+                    .Err(srv.finish_http_response(move response))
+                }
+                _ => .Err(srv.finish_http_response(move response)),
+            }
+        } catch {
+            mcp.http.Error { kind: .BodyTooLarge, .. } => .Err(http.Response.status(413u16)),
+            mcp.http.Error { .. } => .Err(http.Response.status(400u16)),
+            std.os.Errno { .. } => .Err(http.Response.status(500u16)),
+        }
+    }
+
+    match move phase1 {
+        .Err(ready_resp) => move ready_resp,
+        .Ok((pending_resp, call_opt, stream_id_opt)) => {
+            // Phase 2: UNLOCKED — run Lua VM / HA WS / HA REST completely concurrently across workers!
+            let tool_res = match move call_opt {
+                .Some(call) => handle_tool_call(app, profile, call),
+                .None => mcp.Tool.Result.error("Missing tool call"),
+            }
+            // Phase 3: short lock — attach tool result and finalize HTTP response.
+            std.sync.Shared.with_mutex<mcp.http.Server, http.Response>(srv_slot) { mut srv =>
+                if stream_id_opt is .Some(sid) {
+                    let _ = srv.reply_tool(sid, move tool_res)
+                }
+                srv.finish_http_response(move pending_resp)
+            }
+        }
+    }
+}
+
+priv layer McpWorker(app: SharedApp): http.WorkerHandler
+    needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rk = route_kind_of(meta.route_id)
+        if rk == 0u32 {
+            return http.Outcome.Reply(http.Response.status(404u16))
+        }
+        if validate_http_request_headers(req) is .Some(herr) {
+            match move herr {
+                .ForbiddenOrigin(reason) => {
+                    return http.Outcome.Reply(
+                        http.Response.text(403u16, "{\"error\":\"${reason}\"}")
+                            .with_content_type("application/json")
+                    )
+                }
+                .BadRequest(reason) => {
+                    return http.Outcome.Reply(
+                        http.Response.text(400u16, "{\"error\":\"${reason}\"}")
+                            .with_content_type("application/json")
+                    )
+                }
+            }
+        }
+        let host_hdr = req.header("host") ?? ""
+        if !host_matches_allowlist(host_hdr, app.auth.allowed_hosts.view_of()) {
+            return http.Outcome.Reply(
+                http.Response.text(403u16, "{\"error\":\"Host header is not in HA_MULTI_ALLOWED_HOSTS\"}")
+                    .with_content_type("application/json")
+            )
+        }
+        let bearer = req.bearer() ?? return http.Outcome.Reply(
+            http.Response.status(401u16).with_header("WWW-Authenticate", "Bearer")
+        )
+        let profile = authorize_request(app.auth, rk, bearer) ?? return http.Outcome.Reply(http.Response.status(403u16))
+
+        let reply = match profile {
+            .Ro => dispatch_mcp_unlocked(app.ro_server, .Ro, req, app),
+            .RwOnly => dispatch_mcp_unlocked(app.rw_server, .RwOnly, req, app),
+            .Full => dispatch_mcp_unlocked(app.full_server, .Full, req, app),
+        }
+        http.Outcome.Reply(move reply)
+    }
+}
+
+priv layer ServerTicker(app: SharedApp): http.Ticker {
+    fn on_tick(now_ns: u64) -> http.TickAction {
+        let prev = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(app.last_evict_ns) { a => a.load(.Acquire) }
+        if now_ns >= prev + 1_000_000_000u64 {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(app.last_evict_ns) { a => a.store(now_ns, .Release) }
+            std.sync.Shared.with_mutex<mcp.http.Server, ()>(app.ro_server) { mut s => let _ = s.evict_expired(now_ns) }
+            std.sync.Shared.with_mutex<mcp.http.Server, ()>(app.rw_server) { mut s => let _ = s.evict_expired(now_ns) }
+            std.sync.Shared.with_mutex<mcp.http.Server, ()>(app.full_server) { mut s => let _ = s.evict_expired(now_ns) }
+        }
+        .Continue
+    }
+}
+
+// Keep Poll reactor explicitly ONLY on the inbound HTTP listener (Docker default seccomp blocks io_uring).
+// Outbound WebSocket mirrors and HTTP clients run on real `std.sys.Net.Live` so `native_fd` works!
+priv layer ForcePollNet: std.sys.Net needs { std.sys.Net } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}
+
+priv layer HttpExchange: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/healthz", 1u32, http.BodyPlan.Discard)?
+        let worker_plan = http.BodyPlan.Worker { max_bytes: .Some(1_048_576u64) }
+        b.add_with_plan(.Post, "/mcp/ro", 10u32, worker_plan)?
+        b.add_with_plan(.Get, "/mcp/ro", 11u32, worker_plan)?
+        b.add_with_plan(.Delete, "/mcp/ro", 12u32, worker_plan)?
+        b.add_with_plan(.Post, "/mcp/rw", 20u32, worker_plan)?
+        b.add_with_plan(.Get, "/mcp/rw", 21u32, worker_plan)?
+        b.add_with_plan(.Delete, "/mcp/rw", 22u32, worker_plan)?
+        b.add_with_plan(.Post, "/mcp", 30u32, worker_plan)?
+        b.add_with_plan(.Get, "/mcp", 31u32, worker_plan)?
+        b.add_with_plan(.Delete, "/mcp", 32u32, worker_plan)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(ans) {
+            return http.Outcome.Reply(move ans)
+        }
+        if meta.route_id == 1u32 {
+            return http.Outcome.Reply(
+                http.Response.text(200u16, "{\"status\":\"ok\",\"server\":\"ha-multi-mcp\",\"version\":\"${SERVER_VERSION}\"}")
+                    .with_content_type("application/json")
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
+        http.Outcome.Reply(http.Response.status(503u16).with_header("Retry-After", "2"))
+    }
+}
+
+priv fn parse_u64_clamped(raw: str, default_val: u64, min_val: u64, max_val: u64) -> u64 {
+    let n = std.json.decode<u64>(raw) ?? return default_val
+    if n < min_val { return min_val }
+    if n > max_val { return max_val }
+    n
+}
+
+priv fn parse_port(raw: str) -> u16 {
+    parse_u64_clamped(raw, 8765u64, 1u64, 65535u64).to_u16()
+}
+
+priv fn run_healthcheck(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), port),
+            .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }),
+        )?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")?
+        let buf = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(fd, mut buf, 512u64)?
+        let text = std.bytes.to_str(buf.view_of()) ?? return false
+        text.starts_with("HTTP/1.1 200")
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn trigger_runtime_trap(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let store = load_journal(dir)?
+    let key = IntentKey { principal: "profile:rw", site: "home", operation_id: "trap-op-1" }
+    let _ = begin_intent(dir, mut store, key, "plan-hash-1")?
+    let max_val: u64 = std.u64.MAX
+    let one: u64 = if dir.len() > 0u64 { 1u64 } else { 0u64 }
+    let _ = max_val + one
+}
+
+priv fn verify_trap_recovery(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let (store, recovered) = recover_journal_on_boot(dir)?
+    if recovered != 1u64 { return false }
+    let key1 = IntentKey { principal: "profile:rw", site: "home", operation_id: "trap-op-1" }
+    let (res, rec) = begin_intent(dir, mut store, key1, "plan-hash-1")?
+    if res != .ReplayUnknown { return false }
+    let unknown_ok = match rec {
+        .Some(r) => r.status == .OutcomeUnknown && !r.retry_safe,
+        .None => false,
+    }
+    if !unknown_ok { return false }
+    let key2 = IntentKey { principal: "profile:rw", site: "home", operation_id: "trap-op-2" }
+    let (res2, _) = begin_intent(dir, mut store, key2, "plan-hash-2")?
+    if res2 != .Proceed { return false }
+    finish_intent(dir, mut store, key2, IntentOutcome { status: .Confirmed, retry_safe: false, summary: "verified" })?
+}
+
+// Recursively fork one persistent WS mirror worker per configured site (1..N sites).
+priv fn run_all_mirrors(
+    idx: u64,
+    slots: [std.sync.Shared<std.sync.Mutex<SiteMirror>>],
+    event_bus: std.sync.Shared<std.sync.Mutex<EventBus>>,
+    stop: std.sync.Shared<std.sync.Atomic<u32>>,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if idx >= slots.len() { return }
+    let my_slot = slots[idx].share()
+    defer std.sync.Shared.release_mutex(move my_slot)
+    scope {
+        let t = fork { run_site_mirror_loop(my_slot, event_bus, stop) }
+        defer {
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+        }
+        run_all_mirrors(idx + 1u64, slots, event_bus, stop)
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.Error, mcp.events.Error, http.WorkerLimitExceeded } {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let port = parse_port(std.sys.Env.var("HA_MULTI_PORT") ?? "8765")
+        if std.sys.Env.arg(0u64) is .Some(cmd) {
+            if cmd == "healthcheck" {
+                if run_healthcheck(port) { return }
+                fail std.sys.io(.Invalid, "healthcheck failed")
+            }
+            if cmd == "spike-trap-test" {
+                if std.sys.Env.var("HA_MULTI_ALLOW_SPIKE_SUBCMDS") != .Some("1") {
+                    fail std.sys.io(.Invalid, "spike-trap-test requires HA_MULTI_ALLOW_SPIKE_SUBCMDS=1")
+                }
+                let dir = std.sys.Env.arg(1u64) ?? "/data"
+                trigger_runtime_trap(dir)?
+                return
+            }
+            if cmd == "spike-check-journal" {
+                if std.sys.Env.var("HA_MULTI_ALLOW_SPIKE_SUBCMDS") != .Some("1") {
+                    fail std.sys.io(.Invalid, "spike-check-journal requires HA_MULTI_ALLOW_SPIKE_SUBCMDS=1")
+                }
+                let dir = std.sys.Env.arg(1u64) ?? "/data"
+                if verify_trap_recovery(dir)? { return }
+                fail std.sys.io(.Invalid, "journal recovery verification failed")
+            }
+        }
+
+        // Fail closed when HA_MULTI_MODE is unset or invalid.
+        let mode_raw = std.sys.Env.var("HA_MULTI_MODE") ?? ""
+        let mode = parse_server_mode(mode_raw) ?? fail std.sys.io(.Invalid, "HA_MULTI_MODE must be explicitly set to 'ro' or 'rw'")
+        let ro_token = std.sys.Env.var("HA_MULTI_RO_BEARER_TOKEN") ?? ""
+        let rw_token = std.sys.Env.var("HA_MULTI_RW_BEARER_TOKEN") ?? ""
+        match validate_bearer_config(ro_token, rw_token) {
+            .Ok(()) => (),
+            .Err(msg) => fail std.sys.io(.Invalid, msg),
+        }
+        let hosts = parse_allowed_hosts(
+            std.sys.Env.var("HA_MULTI_ALLOWED_HOSTS") ?? "ha-multi-mcp,ha-multi-mcp:8765,localhost,localhost:8765,127.0.0.1,127.0.0.1:8765"
+        )
+        let session_ttl_secs = parse_u64_clamped(std.sys.Env.var("HA_MULTI_SESSION_TTL_SECS") ?? "900", 900u64, 1u64, 86_400u64)
+        let max_in_flight = parse_u64_clamped(std.sys.Env.var("HA_MULTI_MAX_IN_FLIGHT") ?? "16", 16u64, 1u64, 64u64)
+        let data_dir = std.sys.Env.var("HA_MULTI_DATA_DIR") ?? "/data"
+        let (journal_val, _recovered_on_boot) = recover_journal_on_boot(data_dir)?
+
+        let loaded = load_sites_config()?
+        let ro_srv = build_mcp_server(.Ro, hosts, loaded.site_names.view_of(), session_ttl_secs)?
+        let rw_srv = build_mcp_server(.RwOnly, hosts, loaded.site_names.view_of(), session_ttl_secs)?
+        let full_srv = build_mcp_server(.Full, hosts, loaded.site_names.view_of(), session_ttl_secs)?
+        let ev_catalog = build_events_catalog()?
+
+        let boot_seed_vec = try { std.sys.Random.bytes(8u64)? } catch {
+            std.os.Errno { .. } => fail std.sys.io(.Invalid, "OS CSPRNG unavailable for boot_id"),
+        }
+        let boot_seed: [u8; 8] = [0u8; 8]
+        for i in 0..8u64 { if i < boot_seed_vec.len() { boot_seed[i] = boot_seed_vec[i] } }
+
+        let ro_shared = std.sync.Shared.new_mutex<mcp.http.Server>(move ro_srv)
+        let rw_shared = std.sync.Shared.new_mutex<mcp.http.Server>(move rw_srv)
+        let full_shared = std.sync.Shared.new_mutex<mcp.http.Server>(move full_srv)
+        let journal_shared = std.sync.Shared.new_mutex<JournalStore>(move journal_val)
+        let bus_shared = std.sync.Shared.new_mutex<EventBus>(new_event_bus(boot_seed))
+        let last_evict = std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64))
+        let stop_flag = std.sync.Shared.new<std.sync.Atomic<u32>>(std.sync.Atomic.new<u32>(0u32))
+
+        defer std.sync.Shared.release_mutex(move ro_shared)
+        defer std.sync.Shared.release_mutex(move rw_shared)
+        defer std.sync.Shared.release_mutex(move full_shared)
+        defer std.sync.Shared.release_mutex(move journal_shared)
+        defer std.sync.Shared.release_mutex(move bus_shared)
+        defer std.sync.Shared.release(move last_evict)
+        defer std.sync.Shared.release(move stop_flag)
+
+        let mirror_slots: Vec<std.sync.Shared<std.sync.Mutex<SiteMirror>>> = []
+        for i in 0..loaded.sites.len() {
+            mirror_slots.push(std.sync.Shared.new_mutex<SiteMirror>(SiteMirror {
+                config: clone_site_config(loaded.sites[i]),
+            }))
+        }
+        let mirror_slots_for_app: Vec<std.sync.Shared<std.sync.Mutex<SiteMirror>>> = []
+        for i in 0..mirror_slots.len() {
+            mirror_slots_for_app.push(mirror_slots[i].share())
+        }
+        defer release_mirror_vec(move mirror_slots)
+
+        let app = SharedApp {
+            auth: AuthConfig { mode, ro_token, rw_token, allowed_hosts: hosts },
+            site_names: loaded.site_names,
+            default_site: loaded.default_site,
+            data_dir,
+            ro_server: ro_shared.share(),
+            rw_server: rw_shared.share(),
+            full_server: full_shared.share(),
+            mirror_slots: move mirror_slots_for_app,
+            journal: journal_shared.share(),
+            event_bus: bus_shared.share(),
+            events_catalog: move ev_catalog,
+            last_evict_ns: last_evict.share(),
+        }
+        defer release_shared_app(move app)
+
+        let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer { signals.close() ?? () }
+
+        let wcfg = http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight, retry_after_secs: .Some(2u64) },
+            workers: 4u64,
+            max_response_bytes: 2_097_152u64,
+        }
+        let pool = http.WorkerPool.new(wcfg)?
+        defer pool.release()
+
+        provide { HttpExchange, McpWorker(app), ServerTicker(app), http.SseHub.None, http.PipeLane.None } {
+            scope {
+                // WorkerPool and site WebSocket mirrors run on real std.sys.Net.Live (native_fd enabled!).
+                let t_pool = fork { pool.run() }
+                let t_mirrors = fork { run_all_mirrors(0u64, mirror_slots.view_of(), bus_shared, stop_flag) }
+                defer {
+                    std.sync.Shared.with<std.sync.Atomic<u32>, ()>(stop_flag) { f => f.store(1u32, .Release) }
+                    pool.close()
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_pool)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_mirrors)
+                }
+                // ForcePollNet applies ONLY to the inbound HTTP listener (Docker default seccomp blocks io_uring).
+                provide { ForcePollNet, http.WorkerLane.FromPool(pool) } {
+                    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                        addr: http.ANY_ADDR,
+                        port,
+                        max_conns: 64u64,
+                        tick_ms: .Some(250u64),
+                        config: http.Config { max_body: 1_048_576u64, max_head: 16_384u64, max_headers: 64u64 },
+                        drain_ms: 2_000u64,
+                    })?
+                    defer handle.release()
+                    server.run_on_signals(signals)?
+                }
+            }
+        }
+    }
+}

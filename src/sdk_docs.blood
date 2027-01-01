@@ -1,0 +1,373 @@
+namespace hamulti
+
+// Compact, searchable multi-site Lua SDK documentation index backing `ha_sdk`.
+// Every documented namespace and signature matches the live wired Lua engines 1:1.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SiteInfoSummary {
+    pub name: str
+    pub url: str
+    pub policy: str
+    pub ha_version: str
+    pub mirror_status: str
+    pub bridge_available: bool
+    pub entity_count: u64 = 0u64
+    pub device_count: u64 = 0u64
+    pub state_count: u64 = 0u64
+    pub last_error: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SdkEntry {
+    pub name: str
+    pub tool: str
+    pub signature: str
+    pub summary: str
+    pub example: str
+}
+
+priv fn all_sdk_entries() -> Vec<SdkEntry> {
+    [
+        SdkEntry {
+            name: "ha.sites",
+            tool: "ha_read",
+            signature: "ha.sites() -> [{name, url, policy, mirror_status, ha_version, entity_count, device_count, state_count, bridge_available, last_error?}]",
+            summary: "List all configured Home Assistant sites with live mirror health, policy tier, and bridge status.",
+            example: "return ha.sites()",
+        },
+        SdkEntry {
+            name: "ha.overview",
+            tool: "ha_read",
+            signature: "ha.overview{site='<site>'|'all'} -> site_overview | {sites:[...]}",
+            summary: "Compact site summary: area names, domain counts, unavailable/unknown counts, and failing config entries.",
+            example: "return ha.overview{site='all'}",
+        },
+        SdkEntry {
+            name: "ha.find",
+            tool: "ha_read",
+            signature: "ha.find{site?, query?, domain?, area?, floor?, label?, device?, integration?, state?, include_disabled?, limit?, cursor?} -> {site, total, items, truncated, cursor?} | {sites:[...]}",
+            summary: "Staged native search (exact ID -> prefilter -> pkg/fuzzy score) across 10k+ entities in milliseconds.",
+            example: "return ha.find{site='home', query='kitchen light', domain='light', limit=10}",
+        },
+        SdkEntry {
+            name: "ha.get",
+            tool: "ha_read",
+            signature: "ha.get{site?, id, full?} -> entity_record | nil | [entity_record]",
+            summary: "Fetch entity state, redacted attributes, timestamps, effective area (with child-device inheritance), device, and labels.",
+            example: "return ha.get{site='home', id='sun.sun'}",
+        },
+        SdkEntry {
+            name: "ha.broken",
+            tool: "ha_read",
+            signature: "ha.broken{site?, group_by='integration'|'area'|'domain', limit?} -> {unavailable_total, unknown_total, grouped, failing_entries}",
+            summary: "List unavailable/unknown entities and unhealthy config entries grouped by integration, area, or domain.",
+            example: "return ha.broken{site='home', group_by='integration'}",
+        },
+        SdkEntry {
+            name: "ha.areas / floors / labels / devices / integrations",
+            tool: "ha_read",
+            signature: "ha.areas{site?, limit?} | ha.floors{site?, limit?} | ha.labels{site?, limit?} | ha.devices{site?, area?, limit?} | ha.integrations.list{site?, limit?}",
+            summary: "Inspect mirrored Home Assistant areas, floors, labels, devices, and integration config entries.",
+            example: "return ha.integrations.list{site='home', limit=50}",
+        },
+        SdkEntry {
+            name: "ha.check_service",
+            tool: "ha_read",
+            signature: "ha.check_service{domain, service} -> {domain, service, denied, non_idempotent}",
+            summary: "Check whether a Home Assistant service is allowed and whether it is classified as non-idempotent.",
+            example: "return ha.check_service{domain='light', service='turn_on'}",
+        },
+        SdkEntry {
+            name: "ha.traces",
+            tool: "ha_read",
+            signature: "ha.traces.list{site?, domain?, item_id?, limit?} | ha.traces.summary{site?, domain?, item_id, run_id} | ha.traces.step{site?, domain?, item_id, run_id, path}",
+            summary: "Bounded automation/script trace inspection: list runs, compact step summaries, or expand one step path.",
+            example: "return ha.traces.list{site='home', domain='automation', item_id='morning_lights', limit=5}",
+        },
+        SdkEntry {
+            name: "ha.logs",
+            tool: "ha_read",
+            signature: "ha.logs.get{site?, level?, search?, limit?} | ha.logs.system{site?, limit?} | ha.logs.supervisor{site?, service?, lines?}",
+            summary: "Redacted HA Core error log, system_log/list entries, and (via ha_multi_bridge) bounded Supervisor journal logs.",
+            example: "return ha.logs.get{site='home', level='ERROR', limit=30}",
+        },
+        SdkEntry {
+            name: "ha.history / ha.stats",
+            tool: "ha_read",
+            signature: "ha.history.get{site?, ids, hours?, max_samples?} | ha.stats.get{site?, ids, period?, hours?}",
+            summary: "Bounded recorder history with exact full-window stats (min, max, mean, transitions) and long-term statistics.",
+            example: "return ha.history.get{site='home', ids={'sensor.power_total'}, hours=24, max_samples=100}",
+        },
+        SdkEntry {
+            name: "ha.repairs / ha.config",
+            tool: "ha_read",
+            signature: "ha.repairs.list{site?} | ha.config.check{site?}",
+            summary: "List Home Assistant repair issues and run Core configuration validation.",
+            example: "return ha.repairs.list{site='home'}",
+        },
+        SdkEntry {
+            name: "ha.related / ha.references",
+            tool: "ha_read",
+            signature: "ha.related{site?, type='entity'|'device'|'area'|'automation'|'script', id} | ha.references{site?, entity_id}",
+            summary: "Find related items via HA search/related plus exact-token Lovelace dashboard reference scan before rename.",
+            example: "return ha.references{site='home', entity_id='light.kitchen_main'}",
+        },
+        SdkEntry {
+            name: "ha.events.recent",
+            tool: "ha_read",
+            signature: "ha.events.recent{site?, event_type?, since_cursor?, limit?} -> {boot_id, events, cursor, truncated, has_more}",
+            summary: "Inspect recent filtered HA events from the server ring buffer (also exposed via SEP-3415 events/list, events/poll, events/stream).",
+            example: "return ha.events.recent{site='home', event_type='ha.entity_unavailable', limit=20}",
+        },
+        SdkEntry {
+            name: "ha.automations / scripts / dashboards / scenes (read)",
+            tool: "ha_read",
+            signature: "ha.automations.get{site?, id} | ha.scripts.get{site?, id} | ha.dashboards.list{site?} | ha.dashboards.get{site?, url_path?} | ha.scenes.get{site?, id}",
+            summary: "Fetch current configuration JSON and SHA-256 `revision` token (`if_revision`) for lossless ha_edit patches (accepts config id or entity_id).",
+            example: "return ha.automations.get{site='home', id='bench_test_automation'}",
+        },
+        SdkEntry {
+            name: "ha.helpers / calendar / todo / energy (read)",
+            tool: "ha_read",
+            signature: "ha.helpers.list{site?, type} | ha.calendar.events{site?, entity_id, start?, end_time?} | ha.todo.items{site?, entity_id} | ha.energy.get_prefs{site?}",
+            summary: "Read-before-edit helpers for storage/config-flow helpers, calendar events, to-do lists, and energy preferences.",
+            example: "return ha.helpers.list{site='home', type='input_boolean'}",
+        },
+        SdkEntry {
+            name: "ha.yaml (read)",
+            tool: "ha_read",
+            signature: "ha.yaml.list{site?} | ha.yaml.read{site?, path}",
+            summary: "Read allowlisted `/config/*.yaml` files with SHA-256 `revision` via the optional `ha_multi_bridge` component.",
+            example: "return ha.yaml.read{site='home', path='configuration.yaml'}",
+        },
+        SdkEntry {
+            name: "ha.supervisor (read)",
+            tool: "ha_read",
+            signature: "ha.supervisor.addons.list{site?} | ha.supervisor.addons.info{site?, slug} | ha.supervisor.jobs.get{site?, id}",
+            summary: "Read allowlisted Supervisor add-on list, redacted add-on info, and async job status via Core `supervisor/api`.",
+            example: "return ha.supervisor.addons.list{site='home'}",
+        },
+        SdkEntry {
+            name: "ha.power / ha.call",
+            tool: "ha_control",
+            signature: "ha.power{id, power='on'|'off', wait?} | ha.call{service, data?, target?, wait?, expect_state?, timeout_ms?}",
+            summary: "Journaled single-site device control (outer site + operation_id). Expands areas/floors/labels/devices and confirms via WS waiter.",
+            example: "return ha.power{id='input_boolean.bench_test_toggle', power='on', wait=true}",
+        },
+        SdkEntry {
+            name: "ha.automations / ha.scripts / ha.scenes (edit)",
+            tool: "ha_edit",
+            signature: "ha.automations.patch{id, if_revision, ops={{op='replace', path='/conditions/0/state', expected='off', value='on'}}} | .create | .delete | .restore",
+            summary: "Lossless 0-based JSON Pointer patching with mandatory if_revision + expected old value, pre-edit validator, atomic backup, and reload verify.",
+            example: "return ha.automations.patch{id='bench_test_automation', if_revision=rev, ops={{op='replace', path='/conditions/0/state', expected='on', value='off'}}}",
+        },
+        SdkEntry {
+            name: "ha.dashboards (edit)",
+            tool: "ha_edit",
+            signature: "ha.dashboards.patch{url_path?, if_revision, ops={...}} | ha.dashboards.restore{url_path?, backup_id}",
+            summary: "Lossless Lovelace dashboard patching preserving untouched nulls, empty arrays (ha.array()), empty objects (ha.object()), and 64-bit ints.",
+            example: "return ha.dashboards.patch{url_path='bench-dash', if_revision=rev, ops={{op='replace', path='/views/0/cards/0/title', expected='Old', value='New'}}}",
+        },
+        SdkEntry {
+            name: "ha.helpers / ha.registries / calendar / todo / energy (edit)",
+            tool: "ha_edit",
+            signature: "ha.helpers.create|update|delete{type, ...} | ha.registries.update_entity|bulk_update{updates}|update_device{device_id,...}|area_create|area_update|area_delete|label_create|label_delete | ha.calendar.create|delete{entity_id,...} | ha.todo.add|update|remove{entity_id,...} | ha.energy.save_prefs{...}",
+            summary: "Manage storage helpers (create/update/delete) + config-flow helpers (create: utility_meter, threshold, plus template/group with menu_option), bulk registry edits, calendars, to-dos, and energy.",
+            example: "return ha.registries.update_entity{entity_id='light.desk', area_id='office', labels={'workspace'}}",
+        },
+        SdkEntry {
+            name: "ha.supervisor / ha.yaml (edit)",
+            tool: "ha_edit",
+            signature: "ha.supervisor.addons.start|stop|restart|update{slug} | .options{slug, options} | ha.yaml.patch{path, if_revision, edits={{old, new}}}",
+            summary: "Allowlisted Core `supervisor/api` add-on lifecycle/options and opt-in `ha_multi_bridge` YAML text patching with transactional config check/rollback.",
+            example: "return ha.supervisor.addons.restart{slug='core_mosquitto'}",
+        },
+    ]
+}
+
+priv const VALID_GUIDES_JSON: str = r#"["guide:automation","guide:dashboard","guide:debug","guide:control","guide:supervisor","guide:bridge","guide:events"]"#
+
+priv fn guide_text(topic: str) -> Option<str> {
+    match topic {
+        "guide:automation" | "guide:editing" => .Some(
+            "AUTOMATION & SCRIPT EDITING GUIDE:\n1. Call ha_read: `ha.automations.get{site='<site>', id='...'}` to get `revision` (`sha256:...`) and current JSON (note: in Lua empty JSON arrays `[]` appear as empty tables `{}`; use `ha.array()` when expecting/writing `[]`).\n2. Patch with ha_edit using 0-based JSON Pointer ops + mandatory `if_revision` + `expected` old value: `ha.automations.patch{id='...', if_revision=rev, ops={{op='replace', path='/conditions/0/state', expected='off', value='on'}}}`.\n3. Lossless helpers: use `ha.null` for JSON null, `ha.array()` for empty `[]`, `ha.object()` for empty `{}`. `op='add'` only creates new keys/elements; use `op='replace'` with `expected` to overwrite existing keys.\n4. Server validates entity_ids/areas/services, refuses `[REDACTED]` echoes, writes an atomic backup under `<data_dir>/backups/`, applies the patch, reloads the domain, and verifies read-back."
+        ),
+        "guide:dashboard" => .Some(
+            "DASHBOARD EDITING GUIDE:\n1. Discover custom dashboards via `ha.dashboards.list{site='<site>'}` and fetch config + `revision` via `ha.dashboards.get{site='<site>', url_path='...'}` (omit `url_path` or pass nil for the default Overview dashboard; `dashboards.get` returns `url_path=null` for default). Note: empty `[]` reads as `{}` in Lua; pass `ha.array()` when matching `[]`.\n2. Patch only target paths with 0-based JSON Pointer + `if_revision` + `expected` via `ha.dashboards.patch` (omit `url_path` for default Overview). Untouched sibling nulls, empty arrays, and 64-bit ints remain byte-for-byte intact.\n3. Roll back anytime with `ha.dashboards.restore{url_path=..., backup_id='...'}`."
+        ),
+        "guide:debug" => .Some(
+            "DEBUGGING PLAYBOOK:\n1. Broken entities/entries: `ha.broken{site='<site>', group_by='integration'}` and `ha.integrations.list{site='<site>'}`.\n2. Automation did not fire: `ha.traces.list{site='<site>', domain='automation', item_id='...'}` -> `ha.traces.summary{site='<site>', domain='automation', item_id='...', run_id='...'}` -> `ha.traces.step{..., path='condition/0'}`.\n3. Logs & repairs: `ha.logs.get{site='<site>', level='ERROR', limit=50}`, `ha.repairs.list{site='<site>'}`, and `ha.logs.supervisor{site='<site>', service='core', lines=100}`.\n4. Pre-rename impact: `ha.references{site='<site>', entity_id='...'}`."
+        ),
+        "guide:control" => .Some(
+            "DEVICE CONTROL GUIDE:\n1. Always pass outer `site` (any configured site name from `ha_sdk 'sites'`) and a unique `operation_id`.\n2. Prefer explicit `turn_on`/`turn_off` (`ha.power{id='...', power='on', wait=true}`) over `toggle`.\n3. Batch idempotent calls up to 8; non-idempotent calls (lock/cover/toggle/scene/script/automation/button) are capped to 1 per call and 1 target entity.\n4. Outcomes distinguish `confirmed`, `already_satisfied`, `accepted`, `timed_out`, `failed`, `outcome_unknown` (never auto-replayed), and `not_attempted`."
+        ),
+        "guide:supervisor" => .Some(
+            "SUPERVISOR ADD-ON GUIDE:\n1. Read add-on list/info via `ha_read` (`ha.supervisor.addons.list{site='<site>'}`) and journal logs via `ha.logs.supervisor{site='<site>', service='...'}` (requires optional `ha_multi_bridge`).\n2. Manage add-ons via `ha_edit` (`ha.supervisor.addons.start|stop|restart|update|options`). Only allowlisted `/addons/*` and `/jobs/*` paths are permitted; host/core reboot and raw backups are blocked."
+        ),
+        "guide:bridge" => .Some(
+            "HA_MULTI_BRIDGE COMPANION COMPONENT GUIDE:\n1. Optional Home Assistant custom component (`ha_multi_bridge`, admin-only WS commands).\n2. Provides `/config/*.yaml` allowlisted reads (`ha.yaml.list`, `ha.yaml.read`), opt-in raw text patching (`allow_file_edits=true`) with transactional HA config check and rollback (returns `rollback_conflict` without clobbering if modified externally during check), and bounded Supervisor journal logs.\n3. Blocks `.storage/*`, `secrets.yaml`, UI-owned `automations.yaml`/`scripts.yaml`/`scenes.yaml`, dangerous keys (`shell_command`, `command_line`, `python_script`, `rest_command`, `http`, `auth_providers`), and introducing/modifying `!secret`, `!env_var`, or `!include*` tags."
+        ),
+        "guide:events" => .Some(
+            "SEP-3415 MCP EVENTS GUIDE:\n1. Active real-time streams emitted by the site mirror: `ha.entity_unavailable`, `ha.repair_changed`, `ha.integration_fault`, `ha.site_connectivity` (plus reserved catalog types `ha.automation_failure`, `ha.state_threshold`).\n2. Read via MCP `events/list`, `events/poll`, or `events/stream` on `/mcp/ro` or `/mcp` (restart-safe `boot_id:seq` cursors returning `truncated: true` after restart; webhook `events/subscribe` returns -32026 in v1).\n3. Inside `ha_read`, inspect recent buffered occurrences anytime via `ha.events.recent{site='<site>', limit=20}`."
+        ),
+        _ => .None,
+    }
+}
+
+pub fn run_sdk_query(raw_query: str, sites: [SiteInfoSummary]) -> ToolEnvelope {
+    let q = raw_query.trim()
+    if q.is_empty() {
+        return err_envelope(.None, ToolError {
+            code: "INVALID_QUERY",
+            message: "Query must not be empty.",
+            hint: .Some("Pass 'sites', '*', 'guide:automation', 'guide:dashboard', 'guide:debug', or keywords like 'trace' or 'history'."),
+        })
+    }
+
+    let lower = std.text.ascii_lower_str(q)
+    if lower == "sites" {
+        let items: Vec<SiteInfoSummary> = []
+        for i in 0..sites.len() {
+            items.push(sites[i].clone())
+        }
+        let obj = std.json.object()
+        obj.push("sites", to_json_value(items))
+        obj.push("guides", std.json.Value.parse(VALID_GUIDES_JSON) ?? std.json.Value.Null)
+        return ok_envelope(.None, obj.finish())
+    }
+
+    if lower.starts_with("guide:") {
+        if guide_text(lower) is .Some(text) {
+            let obj = std.json.object()
+            obj.push("topic", std.json.Value.Str { value: move lower })
+            obj.push("guide", std.json.Value.Str { value: move text })
+            return ok_envelope(.None, obj.finish())
+        }
+        return err_envelope(.None, ToolError {
+            code: "UNKNOWN_GUIDE",
+            message: "Unknown guide topic '${q}'.",
+            hint: .Some("Valid guides: guide:automation, guide:dashboard, guide:debug, guide:control, guide:supervisor, guide:bridge, guide:events."),
+        })
+    }
+
+    let entries = all_sdk_entries()
+    if lower == "*" {
+        let list: Vec<std.json.Value> = []
+        for i in 0..entries.len() {
+            let row = std.json.object()
+            row.push("name", std.json.Value.Str { value: entries[i].name.clone() })
+            row.push("tool", std.json.Value.Str { value: entries[i].tool.clone() })
+            row.push("summary", std.json.Value.Str { value: entries[i].summary.clone() })
+            list.push(row.finish())
+        }
+        let page = paginate_values(list.view_of(), .None, 50u64, 18_000u64)
+        let obj = std.json.object()
+        obj.push("count", std.json.Value.from_u64(page.total))
+        obj.push("entries", to_json_value(page.items))
+        obj.push("guides", std.json.Value.parse(VALID_GUIDES_JSON) ?? std.json.Value.Null)
+        let env = ok_envelope(.None, obj.finish())
+        env.truncated = page.truncated
+        env.cursor = page.next_cursor
+        return move env
+    }
+
+    // Ranked search: exact/substring token hit + pkg/fuzzy matcher score.
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+    let scored_idx: Vec<u64> = []
+    let scored_val: Vec<i64> = []
+    let q_bytes = std.bytes.of_str(lower)
+
+    for i in 0..entries.len() {
+        let hay = "${entries[i].name} ${entries[i].tool} ${entries[i].signature} ${entries[i].summary}"
+        let hay_lower = std.text.ascii_lower_str(hay)
+        let bonus: i64 = 0i64
+        if hay_lower.contains(lower) {
+            bonus += 500i64
+        } else {
+            for tok in lower.split(" ") {
+                let t = tok.trim()
+                if !t.is_empty() && hay_lower.contains(t) {
+                    bonus += 150i64
+                }
+            }
+        }
+        let fscore = matcher.score_only(q_bytes.view_of(), std.bytes.of_str(hay).view_of())
+        let total_opt: Option<i64> = match fscore {
+            .Some(s) => .Some(s + bonus),
+            .None => if bonus > 0i64 { .Some(bonus) } else { .None },
+        }
+        if total_opt is .Some(sc) {
+            scored_idx.push(i)
+            scored_val.push(sc)
+        }
+    }
+
+    let limit = if scored_idx.len() < 8u64 { scored_idx.len() } else { 8u64 }
+    let matches: Vec<SdkEntry> = []
+    for k in 0..limit {
+        let best = k
+        for j in (k + 1u64)..scored_idx.len() {
+            if scored_val[j] > scored_val[best] {
+                best = j
+            }
+        }
+        if best != k {
+            let ti = scored_idx[k]
+            scored_idx[k] = scored_idx[best]
+            scored_idx[best] = ti
+            let tv = scored_val[k]
+            scored_val[k] = scored_val[best]
+            scored_val[best] = tv
+        }
+        matches.push(entries[scored_idx[k]].clone())
+    }
+
+    let obj = std.json.object()
+    obj.push("query", std.json.Value.Str { value: q.clone() })
+    obj.push("matches", to_json_value(matches))
+    if scored_idx.is_empty() {
+        obj.push("hint", std.json.Value.Str { value: "No exact match. Try query='*' for the full index or 'sites' for configured sites." })
+    }
+    ok_envelope(.None, obj.finish())
+}
+
+test "ha_sdk returns sites, guides, full index, fuzzy matches, and rejects unknown guide topics" {
+    let sites: Vec<SiteInfoSummary> = [
+        SiteInfoSummary {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            policy: "full_edit",
+            ha_version: "2026.12.4",
+            mirror_status: "ready",
+            bridge_available: false,
+        },
+        SiteInfoSummary {
+            name: "cabin",
+            url: "http://192.0.2.20:80",
+            policy: "read_only",
+            ha_version: "2026.12.4",
+            mirror_status: "ready",
+            bridge_available: false,
+        },
+    ]
+
+    let r_sites = run_sdk_query("sites", sites.view_of())
+    assert r_sites.ok
+    assert r_sites.data.encode().contains("home") && r_sites.data.encode().contains("cabin")
+
+    let r_guide = run_sdk_query("guide:automation", sites.view_of())
+    assert r_guide.ok && r_guide.data.encode().contains("if_revision")
+    assert !r_guide.data.encode().contains("berlin")
+
+    let r_bad_guide = run_sdk_query("guide:nonexistent", sites.view_of())
+    assert !r_bad_guide.ok && (r_bad_guide.error ?? fail std.NotFound {}).code == "UNKNOWN_GUIDE"
+
+    let r_all = run_sdk_query("*", sites.view_of())
+    assert r_all.ok && r_all.data.encode().contains("ha.traces")
+
+    let r_fuzzy = run_sdk_query("automation trace", sites.view_of())
+    assert r_fuzzy.ok && r_fuzzy.data.encode().contains("ha.traces")
+
+    let r_empty = run_sdk_query("   ", sites.view_of())
+    assert !r_empty.ok
+}

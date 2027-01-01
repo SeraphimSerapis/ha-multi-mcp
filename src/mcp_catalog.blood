@@ -1,0 +1,137 @@
+namespace hamulti
+
+// Four blast-radius-separated Code Mode tools (~650-800 tokens total across all 4)
+// with dynamically generated site enum schemas from loaded sites.json configuration.
+
+priv fn encode_site_enum(site_names: [str], include_all: bool) -> str {
+    let vals: Vec<str> = []
+    for i in 0..site_names.len() {
+        vals.push(site_names[i].clone())
+    }
+    if include_all {
+        vals.push("all")
+    }
+    std.json.encode(vals)
+}
+
+priv fn join_site_names(site_names: [str]) -> str {
+    let out = ""
+    for i in 0..site_names.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(site_names[i])
+    }
+    move out
+}
+
+priv fn tool_ha_sdk() -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"query":{"type":"string","maxLength":256}},"required":["query"],"additionalProperties":false}"#
+    )?
+    let t = mcp.Tool.new(
+        "ha_sdk",
+        "Search HA multi-site Lua SDK docs, signatures, and playbooks. Queries: 'sites' (live site health/policy), 'guide:automation|dashboard|debug', '*' (index), or task keywords.",
+        move schema,
+    )
+    t.with_annotations(mcp.Tool.Annotations {
+        title: .Some("Search HA Lua SDK"),
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    })
+}
+
+priv fn tool_ha_read(site_names: [str]) -> mcp.Tool fails { mcp.Error } {
+    let enum_json = encode_site_enum(site_names, true)
+    let sites_list = join_site_names(site_names)
+    let first = if !site_names.is_empty() { site_names[0].clone() } else { "home" }
+    let schema_str = "{\"type\":\"object\",\"properties\":{\"site\":{\"type\":\"string\",\"enum\":${enum_json}},\"code\":{\"type\":\"string\",\"maxLength\":8192}},\"required\":[\"code\"],\"additionalProperties\":false}"
+    let schema = mcp.Schema.parse(schema_str)?
+    let desc = "Read-only sandboxed Lua 5.1 across configured HA mirrors (${sites_list}; zero mutations; optional outer 'site' scopes queries). Common calls: ha.find{site='${first}',query='kitchen',domain='light'}, ha.get{site='${first}',id='sun.sun'}, ha.overview{site='all'}, ha.broken{site='${first}'}, ha.traces.list{site='${first}',domain='automation',item_id='...'}, ha.logs.get{site='${first}',level='ERROR',limit=50}, ha.history.get{site='${first}',ids={'sensor.x'}}, ha.related{site='${first}',type='entity',id='...'}, ha.events.recent{site='${first}'}. Use ha_sdk for full catalog."
+    let t = mcp.Tool.new("ha_read", move desc, move schema)
+    t.with_annotations(mcp.Tool.Annotations {
+        title: .Some("Read & Diagnose Home Assistant"),
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    })
+}
+
+priv fn tool_ha_control(site_names: [str]) -> mcp.Tool fails { mcp.Error } {
+    let enum_json = encode_site_enum(site_names, false)
+    let schema_str = "{\"type\":\"object\",\"properties\":{\"site\":{\"type\":\"string\",\"enum\":${enum_json}},\"operation_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"code\":{\"type\":\"string\",\"maxLength\":8192}},\"required\":[\"site\",\"operation_id\",\"code\"],\"additionalProperties\":false}"
+    let schema = mcp.Schema.parse(schema_str)?
+    let t = mcp.Tool.new(
+        "ha_control",
+        "Single-site device control (site bound outside Lua; journaled by operation_id). Common calls: ha.power{id='light.kitchen',power='on',wait=true}, ha.call{service='light.turn_on',data={entity_id='light.kitchen',brightness_pct=60},wait=true}, ha.call{service='climate.set_temperature',data={entity_id='climate.office',temperature=21}}. Prefer explicit turn_on/turn_off over toggle.",
+        move schema,
+    )
+    t.with_annotations(mcp.Tool.Annotations {
+        title: .Some("Control Home Assistant Devices"),
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(true),
+        idempotent_hint: .Some(false),
+        open_world_hint: .Some(false),
+    })
+}
+
+priv fn tool_ha_edit(site_names: [str]) -> mcp.Tool fails { mcp.Error } {
+    let enum_json = encode_site_enum(site_names, false)
+    let schema_str = "{\"type\":\"object\",\"properties\":{\"site\":{\"type\":\"string\",\"enum\":${enum_json}},\"operation_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"code\":{\"type\":\"string\",\"maxLength\":16384}},\"required\":[\"site\",\"operation_id\",\"code\"],\"additionalProperties\":false}"
+    let schema = mcp.Schema.parse(schema_str)?
+    let t = mcp.Tool.new(
+        "ha_edit",
+        "Single-site Home Assistant configuration authoring, lossless JSON Pointer patches (0-based), registry/helper updates, deletes, and allowlisted Supervisor add-on ops. Always pass if_revision from a prior ha_read plus expected old values. Search ha_sdk 'guide:automation' or 'guide:dashboard' first.",
+        move schema,
+    )
+    t.with_annotations(mcp.Tool.Annotations {
+        title: .Some("Edit Home Assistant Configuration"),
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(true),
+        idempotent_hint: .Some(false),
+        open_world_hint: .Some(false),
+    })
+}
+
+pub fn catalog_for_profile(profile: AuthProfile, site_names: [str]) -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = match profile {
+        .Ro => [tool_ha_sdk()?, tool_ha_read(site_names)?],
+        .RwOnly => [tool_ha_control(site_names)?, tool_ha_edit(site_names)?],
+        .Full => [tool_ha_sdk()?, tool_ha_read(site_names)?, tool_ha_control(site_names)?, tool_ha_edit(site_names)?],
+    }
+    mcp.Catalog.new(tools: move tools)?
+}
+
+test "tool catalogs build dynamically for N sites and stay compact" {
+    let sites3: Vec<str> = ["home", "cabin", "staging"]
+    let full = catalog_for_profile(.Full, sites3.view_of())?
+    let ro = catalog_for_profile(.Ro, sites3.view_of())?
+    let rw = catalog_for_profile(.RwOnly, sites3.view_of())?
+    let s_full = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), SERVER_VERSION.clone()), move full)?
+    let s_ro = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), SERVER_VERSION.clone()), move ro)?
+    let s_rw = mcp.Session.new(mcp.Session.Config.new(SERVER_NAME.clone(), SERVER_VERSION.clone()), move rw)?
+
+    let req_bytes = std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
+    let _ = s_full.feed(req_bytes.view_of())
+    let frames_full = s_full.take_outbound()
+    let f_full = frames_full.pop() ?? fail std.NotFound {}
+    let body = f_full.bytes.into_str_lossy()
+    assert body.contains("\"name\":\"ha_sdk\"") && body.contains("\"name\":\"ha_read\"") && body.contains("\"name\":\"ha_control\"") && body.contains("\"name\":\"ha_edit\"")
+    assert body.contains("\"staging\"")
+    assert body.len() < 4096u64
+
+    let _ = s_ro.feed(req_bytes.view_of())
+    let frames_ro = s_ro.take_outbound()
+    let f_ro = frames_ro.pop() ?? fail std.NotFound {}
+    let ro_body = f_ro.bytes.into_str_lossy()
+    assert ro_body.contains("\"name\":\"ha_sdk\"") && ro_body.contains("\"name\":\"ha_read\"")
+    assert !ro_body.contains("\"name\":\"ha_control\"") && !ro_body.contains("\"name\":\"ha_edit\"")
+
+    let _ = s_rw.feed(req_bytes.view_of())
+    let frames_rw = s_rw.take_outbound()
+    let f_rw = frames_rw.pop() ?? fail std.NotFound {}
+    let rw_body = f_rw.bytes.into_str_lossy()
+    assert rw_body.contains("\"name\":\"ha_control\"") && rw_body.contains("\"name\":\"ha_edit\"")
+    assert !rw_body.contains("\"name\":\"ha_sdk\"") && !rw_body.contains("\"name\":\"ha_read\"")
+}

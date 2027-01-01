@@ -1,0 +1,274 @@
+namespace hamulti
+
+// Per-site policy ceiling, entity/domain exclusion rules, canonical access decision,
+// and service denylist (formally verified in policy_verify.blood via pkg/verify).
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum SitePolicy {
+    ReadOnly
+    SafeControl
+    FullEdit
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ActionKind {
+    Read
+    Control
+    Edit
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum AccessDecision {
+    Allow
+    Deny
+}
+
+pub struct SiteExclusionRules {
+    pub excluded_domains: Vec<str> = []
+    pub excluded_entities: Vec<str> = []
+    pub excluded_prefixes: Vec<str> = []
+}
+
+pub fn parse_site_policy(raw: str) -> Option<SitePolicy> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    match s {
+        "read_only" | "ro" => .Some(.ReadOnly),
+        "safe_control" | "control" => .Some(.SafeControl),
+        "full_edit" | "rw" => .Some(.FullEdit),
+        _ => .None,
+    }
+}
+
+pub fn site_policy_label(p: SitePolicy) -> str {
+    match p {
+        .ReadOnly => "read_only",
+        .SafeControl => "safe_control",
+        .FullEdit => "full_edit",
+    }
+}
+
+pub fn validate_exclusion_lists(domains: [str], entities: [str]) -> Result<SiteExclusionRules, str> {
+    let excluded_domains: Vec<str> = []
+    for i in 0..domains.len() {
+        let t = std.text.ascii_lower_str(domains[i].trim())
+        if t.is_empty() { continue }
+        if t.contains(".") || t.contains("*") {
+            return .Err("exclude_domains entry '${domains[i]}' must be a plain domain name (no '.' or '*')")
+        }
+        excluded_domains.push(move t)
+    }
+    let excluded_entities: Vec<str> = []
+    let excluded_prefixes: Vec<str> = []
+    for i in 0..entities.len() {
+        let t = std.text.ascii_lower_str(entities[i].trim())
+        if t.is_empty() { continue }
+        if t.contains("*") {
+            if !t.ends_with("*") || t[0..(t.len() - 1u64)].contains("*") {
+                return .Err("exclude_entities glob '${entities[i]}' only supports a single trailing '*'")
+            }
+            excluded_prefixes.push(t[0..(t.len() - 1u64)].clone())
+        } else {
+            if entity_domain(t).is_empty() {
+                return .Err("exclude_entities entry '${entities[i]}' must be 'domain.object_id'")
+            }
+            excluded_entities.push(move t)
+        }
+    }
+    .Ok(SiteExclusionRules { excluded_domains, excluded_entities, excluded_prefixes })
+}
+
+pub fn parse_exclusion_rules(domains_csv: str, entities_csv: str) -> SiteExclusionRules fails { std.sys.IoError } {
+    let doms: Vec<str> = []
+    if !domains_csv.trim().is_empty() {
+        for part in domains_csv.split(",") {
+            let t = part.trim()
+            if !t.is_empty() { doms.push(t.clone()) }
+        }
+    }
+    let ents: Vec<str> = []
+    if !entities_csv.trim().is_empty() {
+        for part in entities_csv.split(",") {
+            let t = part.trim()
+            if !t.is_empty() { ents.push(t.clone()) }
+        }
+    }
+    match validate_exclusion_lists(doms.view_of(), ents.view_of()) {
+        .Ok(r) => move r,
+        .Err(msg) => fail std.sys.io(.Invalid, msg),
+    }
+}
+
+pub fn is_valid_entity_id(entity_id: str) -> bool {
+    let lower = std.text.ascii_lower_str(entity_id.trim())
+    if lower.len() < 3u64 || lower.len() > 255u64 { return false }
+    let dot = lower.find(".") ?? return false
+    if dot == 0u64 || dot + 1u64 >= lower.len() { return false }
+    // Ensure strictly one dot and only [a-z0-9_] in domain and object_id (blocks commas, whitespace, path chars).
+    for i in 0..lower.len() {
+        if i == dot { continue }
+        let b = std.text.byte(lower, i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+// Strict config object ID allowlist (automations, scripts, scenes): prevents REST path traversal.
+pub fn is_safe_config_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128u64 { return false }
+    for i in 0..id.len() {
+        let b = std.text.byte(id, i)
+        let ok = std.text.is_ascii_alnum(b) || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn entity_domain(entity_id: str) -> str {
+    let lower = std.text.ascii_lower_str(entity_id.trim())
+    if !is_valid_entity_id(lower) { return "" }
+    let dot = lower.find(".") ?? return ""
+    lower[0..dot].clone()
+}
+
+pub fn is_domain_excluded(rules: SiteExclusionRules, domain: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
+    if d.is_empty() { return true }
+    for i in 0..rules.excluded_domains.len() {
+        if rules.excluded_domains[i] == d { return true }
+    }
+    false
+}
+
+// Returns true if entity_id is malformed (not strict domain.object_id) or matches any exclusion rule.
+pub fn is_entity_excluded(rules: SiteExclusionRules, entity_id: str) -> bool {
+    let lower = std.text.ascii_lower_str(entity_id.trim())
+    if !is_valid_entity_id(lower) { return true }
+    let dom = entity_domain(lower)
+    if is_domain_excluded(rules, dom) { return true }
+    for i in 0..rules.excluded_entities.len() {
+        if rules.excluded_entities[i] == lower { return true }
+    }
+    for i in 0..rules.excluded_prefixes.len() {
+        if lower.starts_with(rules.excluded_prefixes[i]) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct AccessQuery {
+    pub mode: ServerMode
+    pub profile: AuthProfile
+    pub site_policy: SitePolicy
+    pub action: ActionKind
+    pub entity_excluded: bool = false
+    pub svc_denied: bool = false
+}
+
+// Canonical policy intersection: every layer (ServerMode, AuthProfile, SitePolicy,
+// entity exclusions, service denylist) can only narrow access, never widen it.
+pub fn decide_access(q: AccessQuery) -> AccessDecision {
+    if q.entity_excluded {
+        return .Deny
+    }
+    match q.action {
+        .Read => {
+            if q.profile == .RwOnly { return .Deny }
+            .Allow
+        }
+        .Control => {
+            if q.mode == .ReadOnly { return .Deny }
+            if q.profile == .Ro { return .Deny }
+            if q.site_policy == .ReadOnly { return .Deny }
+            if q.svc_denied { return .Deny }
+            .Allow
+        }
+        .Edit => {
+            if q.mode == .ReadOnly { return .Deny }
+            if q.profile == .Ro { return .Deny }
+            if q.site_policy != .FullEdit { return .Deny }
+            .Allow
+        }
+    }
+}
+
+// Explicit service denylist for ha_control (code exec, file write, firmware/OS/core mutations,
+// log wiping, recorder purge, and low-level broker/admin actions).
+pub fn is_control_service_denied(domain: str, service: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
+    let s = std.text.ascii_lower_str(service.trim())
+    if d.is_empty() || s.is_empty() { return true }
+    match d {
+        "hassio" | "shell_command" | "python_script" | "rest_command" | "command_line"
+        | "downloader" | "update" | "pyscript" | "appdaemon" | "nodered"
+        | "backup" | "logger" | "mqtt" | "conversation" | "assist_satellite" => return true,
+        _ => (),
+    }
+    if d == "homeassistant" {
+        match s {
+            "stop" | "restart" | "reload_all" | "reload_core_config"
+            | "reload_config_entry" | "reload_custom_templates" | "set_location" => return true,
+            _ => (),
+        }
+    }
+    if d == "recorder" && (s == "purge" || s == "purge_entities" || s == "disable") {
+        return true
+    }
+    if d == "system_log" && s == "clear" {
+        return true
+    }
+    false
+}
+
+pub fn is_non_idempotent_domain(domain: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
+    match d {
+        "lock" | "cover" | "alarm_control_panel" | "script" | "scene"
+        | "button" | "input_button" | "automation" | "siren" | "valve"
+        | "notify" | "remote" | "vacuum" => true,
+        _ => false,
+    }
+}
+
+// Non-idempotent services capped to 1 operation and 1 target entity per ha_control call.
+pub fn is_non_idempotent_service(domain: str, service: str) -> bool {
+    let s = std.text.ascii_lower_str(service.trim())
+    if s == "toggle" { return true }
+    is_non_idempotent_domain(domain)
+}
+
+test "policy rules enforce exclusions, malformed entity ids, expanded denylist, and idempotency" {
+    let rules = parse_exclusion_rules("camera,alarm_control_panel", "sensor.secret_code,device_tracker.alice_*")?
+    assert (try parse_exclusion_rules("camera.*", "")).is_err()
+    assert (try parse_exclusion_rules("", "sensor.*_pin")).is_err()
+    assert is_entity_excluded(rules, "camera.front_door")
+    assert is_entity_excluded(rules, "sensor.secret_code")
+    assert is_entity_excluded(rules, "device_tracker.alice_phone")
+    assert is_entity_excluded(rules, "dotless_entity")
+    assert is_entity_excluded(rules, ".leading_dot")
+    assert is_entity_excluded(rules, "trailing_dot.")
+    assert is_entity_excluded(rules, "light.ok,camera.front_door")
+    assert is_entity_excluded(rules, "light.a.b")
+    assert !is_entity_excluded(rules, "light.kitchen_main")
+    assert is_safe_config_id("night_lights-1")
+    assert !is_safe_config_id("../../api/states")
+    assert !is_safe_config_id("foo%2fbar")
+
+    assert is_control_service_denied("hassio", "addon_restart")
+    assert is_control_service_denied("shell_command", "wipe")
+    assert is_control_service_denied("downloader", "download_file")
+    assert is_control_service_denied("update", "install")
+    assert is_control_service_denied("backup", "create")
+    assert is_control_service_denied("system_log", "clear")
+    assert is_control_service_denied("recorder", "disable")
+    assert is_control_service_denied("mqtt", "publish")
+    assert is_control_service_denied("homeassistant", "set_location")
+    assert !is_control_service_denied("light", "turn_on")
+    assert !is_control_service_denied("input_boolean", "turn_on")
+
+    assert is_non_idempotent_service("light", "toggle")
+    assert is_non_idempotent_service("lock", "unlock")
+    assert is_non_idempotent_service("automation", "trigger")
+    assert is_non_idempotent_service("valve", "open_valve")
+    assert !is_non_idempotent_service("light", "turn_on")
+}

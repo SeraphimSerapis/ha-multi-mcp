@@ -1,0 +1,7 @@
+.git
+.blood
+.toolchain
+.pytest_cache
+__pycache__
+*.log
+benchmarks/results

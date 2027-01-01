@@ -1,0 +1,217 @@
+namespace hamulti
+
+// Exhaustive formal verification of auth + route + mode + site policy + exclusion +
+// service-denylist precedence via Blood's `pkg/verify` (`Proof.Proved`), covering ALL
+// combinations (no omitted pairs) plus positive-access reachability checks.
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct PolicyState {
+    mode: u8        // 0 = ReadOnly, 1 = ReadWrite
+    route_kind: u8  // 1 = /mcp/ro, 2 = /mcp/rw, 3 = /mcp
+    token_kind: u8  // 0 = RO token, 1 = RW token
+    site_pol: u8    // 0 = ReadOnly, 1 = SafeControl, 2 = FullEdit
+    action: u8      // 0 = Read, 1 = Control, 2 = Edit
+    excluded: bool
+    svc_denied: bool
+    has_profile: bool
+    profile_code: u8 // 0 = Ro, 1 = RwOnly, 2 = Full
+    tool_ok: bool
+    decision: AccessDecision
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct PolicyAction {
+    mode: u8
+    route_kind: u8
+    token_kind: u8
+    site_pol: u8
+    action: u8
+    excluded: bool
+    svc_denied: bool
+}
+
+priv fn mode_from(v: u8) -> ServerMode {
+    if v == 0u8 { .ReadOnly } else { .ReadWrite }
+}
+
+priv fn site_pol_from(v: u8) -> SitePolicy {
+    if v == 0u8 { return .ReadOnly }
+    if v == 1u8 { return .SafeControl }
+    .FullEdit
+}
+
+priv fn action_from(v: u8) -> ActionKind {
+    if v == 0u8 { return .Read }
+    if v == 1u8 { return .Control }
+    .Edit
+}
+
+priv fn tool_for_action(v: u8) -> str {
+    if v == 0u8 { return "ha_read" }
+    if v == 1u8 { return "ha_control" }
+    "ha_edit"
+}
+
+priv fn profile_code_of(p: AuthProfile) -> u8 {
+    match p {
+        .Ro => 0u8,
+        .RwOnly => 1u8,
+        .Full => 2u8,
+    }
+}
+
+@derive(Copy)
+priv struct PolicyModel {}
+
+impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
+    fn init(_m: PolicyModel, mut out: Vec<PolicyState>) {
+        out.push(PolicyState {
+            mode: 0u8,
+            route_kind: 1u8,
+            token_kind: 0u8,
+            site_pol: 0u8,
+            action: 0u8,
+            excluded: false,
+            svc_denied: false,
+            has_profile: true,
+            profile_code: 0u8,
+            tool_ok: true,
+            decision: .Allow,
+        })
+    }
+
+    fn actions(_m: PolicyModel, _s: PolicyState, mut out: Vec<PolicyAction>) {
+        // Complete Cartesian product:
+        // 2 modes x 3 routes x 2 tokens x 3 site_policies x 3 actions x 2 excluded x 2 svc_denied = 432 states.
+        for m in 0..2u8 {
+            for r in 1..4u8 {
+                for tk in 0..2u8 {
+                    for sp in 0..3u8 {
+                        for a in 0..3u8 {
+                            out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: false, svc_denied: false })
+                            out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: true, svc_denied: false })
+                            out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: false, svc_denied: true })
+                            out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: true, svc_denied: true })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(_m: PolicyModel, _s: PolicyState, a: PolicyAction) -> Option<PolicyState> {
+        let mode = mode_from(a.mode)
+        let cfg = AuthConfig {
+            mode,
+            ro_token: "ro-model-token-0123456789abcdef",
+            rw_token: "rw-model-token-fedcba9876543210",
+            allowed_hosts: ["localhost"],
+        }
+        let bearer = if a.token_kind == 0u8 { cfg.ro_token.clone() } else { cfg.rw_token.clone() }
+        let prof_opt = authorize_request(cfg, a.route_kind.to_u32(), bearer)
+        match prof_opt {
+            .None => .Some(PolicyState {
+                mode: a.mode,
+                route_kind: a.route_kind,
+                token_kind: a.token_kind,
+                site_pol: a.site_pol,
+                action: a.action,
+                excluded: a.excluded,
+                svc_denied: a.svc_denied,
+                has_profile: false,
+                profile_code: 255u8,
+                tool_ok: false,
+                decision: .Deny,
+            }),
+            .Some(prof) => {
+                let tool_ok = tool_allowed_for_profile(prof, tool_for_action(a.action))
+                let dec: AccessDecision = if !tool_ok {
+                    .Deny
+                } else {
+                    // Calls the exact production `decide_access` including `svc_denied`!
+                    decide_access(AccessQuery {
+                        mode,
+                        profile: prof,
+                        site_policy: site_pol_from(a.site_pol),
+                        action: action_from(a.action),
+                        entity_excluded: a.excluded,
+                        svc_denied: a.svc_denied,
+                    })
+                }
+                .Some(PolicyState {
+                    mode: a.mode,
+                    route_kind: a.route_kind,
+                    token_kind: a.token_kind,
+                    site_pol: a.site_pol,
+                    action: a.action,
+                    excluded: a.excluded,
+                    svc_denied: a.svc_denied,
+                    has_profile: true,
+                    profile_code: profile_code_of(prof),
+                    tool_ok,
+                    decision: dec,
+                })
+            }
+        }
+    }
+
+    fn check(_m: PolicyModel, s: PolicyState, mut broken: Vec<verify.FailureId>) {
+        let is_write = s.action == 1u8 || s.action == 2u8
+        // Invariant 1: ServerMode.ReadOnly never allows any write or /mcp/rw auth.
+        if s.mode == 0u8 && s.route_kind == 2u8 && s.has_profile {
+            broken.push(verify.FailureId.invariant("ro_mode_blocks_rw_route", .Custom("/mcp/rw authorized under ReadOnly mode")))
+        }
+        if s.mode == 0u8 && is_write && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("ro_mode_ceiling", .Custom("write allowed under ReadOnly server mode")))
+        }
+        // Invariant 2: RO bearer token or /mcp/ro route never allows any write.
+        if (s.token_kind == 0u8 || s.route_kind == 1u8) && is_write && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("ro_token_or_route_ceiling", .Custom("write allowed with RO token or /mcp/ro route")))
+        }
+        // Invariant 3: /mcp/rw route (RwOnly profile) never allows Read.
+        if s.route_kind == 2u8 && s.action == 0u8 && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("rw_route_no_read", .Custom("read allowed on /mcp/rw route")))
+        }
+        // Invariant 4: SitePolicy.ReadOnly never allows any write.
+        if s.site_pol == 0u8 && is_write && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("site_ro_ceiling", .Custom("write allowed on ReadOnly site")))
+        }
+        // Invariant 5: SitePolicy.SafeControl never allows Edit.
+        if s.site_pol == 1u8 && s.action == 2u8 && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("safe_control_no_edit", .Custom("edit allowed on SafeControl site")))
+        }
+        // Invariant 6: Excluded entities are never accessible for any action.
+        if s.excluded && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("excluded_entity_hidden", .Custom("excluded entity allowed")))
+        }
+        // Invariant 7: Denied services are never allowed for Control.
+        if s.action == 1u8 && s.svc_denied && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("denied_service_blocked", .Custom("denied service allowed")))
+        }
+    }
+}
+
+impl verify.Named<PolicyAction> for PolicyModel {
+    fn action_name(_m: PolicyModel, a: PolicyAction) -> str {
+        "m${a.mode}_r${a.route_kind}_t${a.token_kind}_sp${a.site_pol}_a${a.action}"
+    }
+}
+
+test "verify: full auth + route + policy + exclusion + service precedence exhaustively proved (432/432 states)" {
+    let spec = verify.spec<PolicyModel, PolicyState, PolicyAction>(PolicyModel {})
+    let explored = spec.try_explore(verify.ExploreOptions {
+        name: "ha_multi_full_access_matrix",
+        max_states: .Some(1024u64),
+        max_depth: .Some(3u64),
+        deadlock: false,
+    })
+    explored.verdict.assert_proved()
+    assert explored.space.is_exhausted()
+    // All 432 distinct combinations reached (init state is one of the 432 combinations).
+    assert explored.space.states_len() == 432u64
+
+    // Positive reachability guards (ensures an always-Deny bug cannot silently pass the proof!).
+    assert decide_access(AccessQuery { mode: .ReadOnly, profile: .Ro, site_policy: .ReadOnly, action: .Read }) == .Allow
+    assert decide_access(AccessQuery { mode: .ReadWrite, profile: .RwOnly, site_policy: .SafeControl, action: .Control }) == .Allow
+    assert decide_access(AccessQuery { mode: .ReadWrite, profile: .Full, site_policy: .FullEdit, action: .Edit }) == .Allow
+}

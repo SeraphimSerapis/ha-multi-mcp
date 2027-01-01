@@ -1,0 +1,1100 @@
+namespace hamulti
+
+// Split per-site Home Assistant mirror:
+// - RegistryStore (areas, floors, labels, devices, entities, config_entries)
+//   with HA 2026.8/2026.9 device and child-device `via_device_id` area inheritance.
+// - StateStore (live states updated incrementally via `subscribe_entities` a/c/r diffs
+//   including lc/lu timestamps).
+// - Pre-lowercased, pre-excluded SearchIndex powering overflow-safe staged native search.
+
+@derive(std.Json)
+pub struct AreaRecord {
+    pub area_id: str
+    pub name: str
+    pub floor_id: Option<str> = .None
+    pub aliases: Vec<str> = []
+    pub labels: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct FloorRecord {
+    pub floor_id: str
+    pub name: str
+    pub level: Option<i64> = .None
+    pub aliases: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct LabelRecord {
+    pub label_id: str
+    pub name: str
+    pub description: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct DeviceRecord {
+    pub id: str
+    pub name: str
+    pub area_id: Option<str> = .None
+    pub via_device_id: Option<str> = .None
+    pub manufacturer: Option<str> = .None
+    pub model: Option<str> = .None
+    pub disabled_by: Option<str> = .None
+    pub config_entries: Vec<str> = []
+    pub labels: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct EntityRegistryRecord {
+    pub entity_id: str
+    pub name: Option<str> = .None
+    pub original_name: Option<str> = .None
+    pub platform: str = ""
+    pub device_id: Option<str> = .None
+    pub area_id: Option<str> = .None
+    pub config_entry_id: Option<str> = .None
+    pub disabled_by: Option<str> = .None
+    pub hidden_by: Option<str> = .None
+    pub entity_category: Option<str> = .None
+    pub labels: Vec<str> = []
+    pub aliases: Vec<str> = []
+    pub unique_id: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ConfigEntryRecord {
+    pub entry_id: str
+    pub domain: str
+    pub title: str
+    pub state: str
+    pub disabled_by: Option<str> = .None
+    pub reason: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct StateRecord {
+    pub entity_id: str
+    pub state: str
+    pub last_changed: str = ""
+    pub last_updated: str = ""
+    pub friendly_name: str = ""
+    pub unit: Option<str> = .None
+    pub device_class: Option<str> = .None
+    pub attributes_redacted: std.json.Value = std.json.Value.Null
+}
+
+pub struct SearchRecord {
+    pub entity_id: str
+    pub entity_id_lower: str
+    pub domain: str
+    pub friendly_name: str
+    pub friendly_lower: str
+    pub area_id: str
+    pub area_id_lower: str
+    pub area_name: str
+    pub area_lower: str
+    pub floor_id: str
+    pub floor_id_lower: str
+    pub device_id: str
+    pub device_id_lower: str
+    pub device_name: str
+    pub device_name_lower: str
+    pub integration: str
+    pub integration_lower: str
+    pub labels_lower: Vec<str>
+    pub haystack: str
+    pub disabled: bool
+    pub hidden: bool
+}
+
+pub struct RegistryStore {
+    pub areas: std.Map<str, AreaRecord> = std.Map.new<str, AreaRecord>()
+    pub floors: std.Map<str, FloorRecord> = std.Map.new<str, FloorRecord>()
+    pub labels: std.Map<str, LabelRecord> = std.Map.new<str, LabelRecord>()
+    pub devices: std.Map<str, DeviceRecord> = std.Map.new<str, DeviceRecord>()
+    pub entities: std.Map<str, EntityRegistryRecord> = std.Map.new<str, EntityRegistryRecord>()
+    pub config_entries: Vec<ConfigEntryRecord> = []
+    pub search_index: Vec<SearchRecord> = []
+    pub ha_version: str = "unknown"
+    pub bridge_available: bool = false
+    pub mirror_status: str = "standby"
+    pub last_error: Option<str> = .None
+    pub last_sync_ms: i64 = 0i64
+}
+
+pub struct StateStore {
+    pub states: std.Map<str, StateRecord> = std.Map.new<str, StateRecord>()
+    pub last_event_ms: i64 = 0i64
+}
+
+pub struct SiteConfig {
+    pub name: str
+    pub url: str
+    pub token: str
+    pub policy: SitePolicy
+    pub exclusions: SiteExclusionRules
+}
+
+pub struct SiteMirror {
+    pub config: SiteConfig
+    pub registry: RegistryStore = RegistryStore {}
+    pub live: StateStore = StateStore {}
+}
+
+pub fn json_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    let v = obj.get_view(key) ?? return .None
+    v.as_str()
+}
+
+priv fn json_ts_field(obj: std.json.Value, key: str) -> Option<str> {
+    let v = obj.get_view(key) ?? return .None
+    if v.as_str() is .Some(s) { return .Some(move s) }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= 0.0 {
+            return .Some(format_iso_utc_from_epoch_secs(f.to_i64()))
+        }
+    }
+    .None
+}
+
+priv fn json_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = obj.get_view(key) ?? return move out
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(s) {
+                out.push(move s)
+            }
+        }
+    }
+    move out
+}
+
+// Resolve effective area_id for an entity following HA 2026.8/2026.9 inheritance:
+// entity.area_id -> device.area_id -> parent via_device_id chain (max depth 8, cycle-safe).
+pub fn resolve_effective_area(reg: RegistryStore, entity_id: str) -> Option<str> {
+    let ent = reg.entities.get_view_str(entity_id) ?? return .None
+    if ent.area_id is .Some(aid) {
+        if !aid.is_empty() { return .Some(aid.clone()) }
+    }
+    let cur_dev = ent.device_id.clone()
+    let visited: Vec<str> = []
+    for _ in 0..8u64 {
+        let did = cur_dev ?? break
+        if did.is_empty() { break }
+        let seen = for j in 0..visited.len() {
+            if visited[j] == did { break true }
+        } else {
+            false
+        }
+        if seen { break }
+        visited.push(did.clone())
+        let dev = reg.devices.get_view_str(did) ?? break
+        if dev.area_id is .Some(daid) {
+            if !daid.is_empty() { return .Some(daid.clone()) }
+        }
+        cur_dev = dev.via_device_id.clone()
+    }
+    .None
+}
+
+priv fn merge_redacted_attrs(base: std.json.Value, patch_add: std.json.Value, remove_keys: [str]) -> std.json.Value {
+    let out = std.json.object()
+    let skip: Vec<str> = []
+    for i in 0..remove_keys.len() {
+        skip.push(remove_keys[i].clone())
+    }
+    if patch_add is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            skip.push(keys.get(i).clone())
+        }
+    }
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let dropped = for j in 0..skip.len() {
+                if skip[j] == k { break true }
+            } else {
+                false
+            }
+            if !dropped {
+                out.push(k, values.get(i))
+            }
+        }
+    }
+    if patch_add is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if is_sensitive_key(k) {
+                out.push(k, std.json.Value.Str { value: REDACTED_MARKER })
+            } else {
+                out.push(k, redact_json_value(values.get(i)))
+            }
+        }
+    }
+    out.finish()
+}
+
+pub struct StateDiffSummary {
+    pub touched: u64 = 0u64
+    pub newly_unavailable: Vec<(str, str, str)> = [] // (entity_id, prev_state, new_state)
+    pub name_or_membership_changed: bool = false
+}
+
+// Apply a Home Assistant `subscribe_entities` event payload (`a` = add/initial, `c` = change, `r` = remove).
+// When `clear_on_initial` is true and `"a"` is present, replaces stale pre-reconnect states cleanly.
+pub fn apply_subscribe_entities_event(
+    mut store: StateStore,
+    exclusions: SiteExclusionRules,
+    ev: std.json.Value,
+    now_ms: i64,
+    clear_on_initial: bool = false,
+) -> StateDiffSummary {
+    let summary = StateDiffSummary {}
+    if ev.get_view("a") is .Some(added) {
+        if clear_on_initial {
+            store.states.clear()
+        }
+        summary.name_or_membership_changed = true
+        if added is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let eid = keys.get(i).clone()
+                let entry = values.get(i)
+                let st = json_str_field(entry, "s") ?? ""
+                let lc = json_ts_field(entry, "lc") ?? ""
+                let lu = json_ts_field(entry, "lu") ?? lc.clone()
+                let raw_a = try { entry.get("a")? } catch { std.NotFound { .. } => std.json.Value.Null }
+                let attrs = redact_json_value(raw_a)
+                let fname = json_str_field(attrs, "friendly_name") ?? ""
+                let unit = json_str_field(attrs, "unit_of_measurement")
+                let dclass = json_str_field(attrs, "device_class")
+                let _ = store.states.put(eid.clone(), StateRecord {
+                    entity_id: eid.clone(),
+                    state: move st,
+                    last_changed: move lc,
+                    last_updated: move lu,
+                    friendly_name: move fname,
+                    unit,
+                    device_class: move dclass,
+                    attributes_redacted: move attrs,
+                })
+                summary.touched += 1u64
+            }
+        }
+    }
+    if ev.get_view("c") is .Some(changed) {
+        if changed is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let eid = keys.get(i).clone()
+                let diff = values.get(i)
+                let cur = store.states.lookup_str(eid) ?? StateRecord { entity_id: eid.clone(), state: "" }
+                let prev_state = cur.state.clone()
+                let prev_fname = cur.friendly_name.clone()
+                let add_attrs = std.json.Value.Null
+                if diff.get_view("+") is .Some(plus) {
+                    if json_str_field(plus, "s") is .Some(ns) {
+                        cur.state = move ns
+                    }
+                    if json_ts_field(plus, "lc") is .Some(nlc) {
+                        cur.last_changed = nlc.clone()
+                        cur.last_updated = move nlc
+                    }
+                    if json_ts_field(plus, "lu") is .Some(nlu) {
+                        cur.last_updated = move nlu
+                    }
+                    if plus.get_view("a") is .Some(pa) {
+                        add_attrs = pa.to_owned()
+                    }
+                }
+                let rem_keys: Vec<str> = []
+                if diff.get_view("-") is .Some(minus) {
+                    rem_keys = json_str_list(minus, "a")
+                }
+                if !add_attrs.is_null() || !rem_keys.is_empty() {
+                    cur.attributes_redacted = merge_redacted_attrs(cur.attributes_redacted, add_attrs, rem_keys.view_of())
+                    cur.friendly_name = json_str_field(cur.attributes_redacted, "friendly_name") ?? ""
+                    cur.unit = json_str_field(cur.attributes_redacted, "unit_of_measurement")
+                    cur.device_class = json_str_field(cur.attributes_redacted, "device_class")
+                    if cur.friendly_name != prev_fname {
+                        summary.name_or_membership_changed = true
+                    }
+                }
+                let new_state = cur.state.clone()
+                if !is_entity_excluded(exclusions, eid) && prev_state != new_state {
+                    let was_bad = prev_state == "unavailable" || prev_state == "unknown"
+                    let is_bad = new_state == "unavailable" || new_state == "unknown"
+                    if (!was_bad && is_bad) || (was_bad && !is_bad && !prev_state.is_empty()) {
+                        summary.newly_unavailable.push((eid.clone(), prev_state, new_state))
+                    }
+                }
+                let _ = store.states.put(eid.clone(), move cur)
+                summary.touched += 1u64
+            }
+        }
+    }
+    if ev.get_view("r") is .Some(removed) {
+        summary.name_or_membership_changed = true
+        if removed is .List { items } {
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(eid) {
+                    let _ = store.states.take_or(eid, StateRecord { entity_id: "", state: "" })
+                    summary.touched += 1u64
+                }
+            }
+        }
+    }
+    store.last_event_ms = now_ms
+    move summary
+}
+
+pub fn apply_areas_json(mut reg: RegistryStore, raw: std.json.Value) {
+    reg.areas.clear()
+    if raw is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let aid = json_str_field(row, "area_id") ?? continue
+            let name = json_str_field(row, "name") ?? aid.clone()
+            let _ = reg.areas.put(aid.clone(), AreaRecord {
+                area_id: move aid,
+                name: move name,
+                floor_id: json_str_field(row, "floor_id"),
+                aliases: json_str_list(row, "aliases"),
+                labels: json_str_list(row, "labels"),
+            })
+        }
+    }
+}
+
+pub fn apply_floors_json(mut reg: RegistryStore, raw: std.json.Value) {
+    reg.floors.clear()
+    if raw is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let fid = json_str_field(row, "floor_id") ?? continue
+            let name = json_str_field(row, "name") ?? fid.clone()
+            let lvl: Option<i64> = match row.get_view("level") {
+                .Some(v) => v.as_i64(),
+                .None => .None,
+            }
+            let _ = reg.floors.put(fid.clone(), FloorRecord {
+                floor_id: move fid,
+                name: move name,
+                level: lvl,
+                aliases: json_str_list(row, "aliases"),
+            })
+        }
+    }
+}
+
+pub fn apply_labels_json(mut reg: RegistryStore, raw: std.json.Value) {
+    reg.labels.clear()
+    if raw is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let lid = json_str_field(row, "label_id") ?? continue
+            let name = json_str_field(row, "name") ?? lid.clone()
+            let _ = reg.labels.put(lid.clone(), LabelRecord {
+                label_id: move lid,
+                name: move name,
+                description: json_str_field(row, "description"),
+            })
+        }
+    }
+}
+
+pub fn apply_devices_json(mut reg: RegistryStore, raw: std.json.Value) {
+    reg.devices.clear()
+    if raw is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let did = json_str_field(row, "id") ?? continue
+            let name = json_str_field(row, "name_by_user") ?? (json_str_field(row, "name") ?? did.clone())
+            let _ = reg.devices.put(did.clone(), DeviceRecord {
+                id: move did,
+                name: move name,
+                area_id: json_str_field(row, "area_id"),
+                via_device_id: json_str_field(row, "via_device_id"),
+                manufacturer: json_str_field(row, "manufacturer"),
+                model: json_str_field(row, "model"),
+                disabled_by: json_str_field(row, "disabled_by"),
+                config_entries: json_str_list(row, "config_entries"),
+                labels: json_str_list(row, "labels"),
+            })
+        }
+    }
+}
+
+pub fn upsert_entity_registry_row(mut reg: RegistryStore, row: std.json.Value) {
+    let eid = json_str_field(row, "entity_id") ?? return
+    let _ = reg.entities.put(eid.clone(), EntityRegistryRecord {
+        entity_id: eid.clone(),
+        name: json_str_field(row, "name"),
+        original_name: json_str_field(row, "original_name"),
+        platform: json_str_field(row, "platform") ?? "",
+        device_id: json_str_field(row, "device_id"),
+        area_id: json_str_field(row, "area_id"),
+        config_entry_id: json_str_field(row, "config_entry_id"),
+        disabled_by: json_str_field(row, "disabled_by"),
+        hidden_by: json_str_field(row, "hidden_by"),
+        entity_category: json_str_field(row, "entity_category"),
+        labels: json_str_list(row, "labels"),
+        aliases: json_str_list(row, "aliases"),
+        unique_id: json_str_field(row, "unique_id"),
+    })
+}
+
+pub fn apply_entities_json(mut reg: RegistryStore, raw: std.json.Value) {
+    reg.entities.clear()
+    if raw is .List { items } {
+        for i in 0..items.len() {
+            upsert_entity_registry_row(mut reg, items.get(i))
+        }
+    }
+}
+
+pub fn apply_config_entries_json(mut reg: RegistryStore, raw: std.json.Value) {
+    reg.config_entries = []
+    if raw is .List { items } {
+        for i in 0..items.len() {
+            let row = items.get(i)
+            let eid = json_str_field(row, "entry_id") ?? continue
+            reg.config_entries.push(ConfigEntryRecord {
+                entry_id: move eid,
+                domain: json_str_field(row, "domain") ?? "",
+                title: json_str_field(row, "title") ?? "",
+                state: json_str_field(row, "state") ?? "",
+                disabled_by: json_str_field(row, "disabled_by"),
+                reason: json_str_field(row, "reason"),
+            })
+        }
+    }
+}
+
+// Rebuild pre-lowercased, pre-excluded search index covering every visible registered AND state-only entity.
+pub fn rebuild_search_index(mut mirror: SiteMirror) {
+    let seen = std.Map.with_capacity<str, bool>(mirror.registry.entities.len() + mirror.live.states.len())
+    let idx: Vec<SearchRecord> = []
+
+    let reg_keys = mirror.registry.entities.keys()
+    for i in 0..reg_keys.len() {
+        let eid = reg_keys[i].clone()
+        let _ = seen.put(eid.clone(), true)
+        if !is_entity_excluded(mirror.config.exclusions, eid) {
+            idx.push(build_search_record(mirror, eid))
+        }
+    }
+
+    let state_keys = mirror.live.states.keys()
+    for i in 0..state_keys.len() {
+        let eid = state_keys[i].clone()
+        if !seen.contains_str(eid) && !is_entity_excluded(mirror.config.exclusions, eid) {
+            idx.push(build_search_record(mirror, eid))
+        }
+    }
+    mirror.registry.search_index = move idx
+}
+
+priv fn build_search_record(mirror: SiteMirror, eid: str) -> SearchRecord {
+    let dom = entity_domain(eid)
+    let st_opt = mirror.live.states.get_view_str(eid)
+    let ent_opt = mirror.registry.entities.get_view_str(eid)
+
+    let fname = ""
+    if st_opt is .Some(st) {
+        if !st.friendly_name.is_empty() { fname = st.friendly_name.clone() }
+    }
+    let integration = ""
+    let device_id = ""
+    let labels_lower: Vec<str> = []
+    let aliases_lower: Vec<str> = []
+    let disabled = false
+    let hidden = false
+
+    if ent_opt is .Some(ent) {
+        if fname.is_empty() {
+            fname = ent.name.clone() ?? (ent.original_name.clone() ?? "")
+        }
+        integration = ent.platform.clone()
+        device_id = ent.device_id.clone() ?? ""
+        for j in 0..ent.labels.len() { labels_lower.push(std.text.ascii_lower_str(ent.labels[j])) }
+        for j in 0..ent.aliases.len() { aliases_lower.push(std.text.ascii_lower_str(ent.aliases[j])) }
+        disabled = ent.disabled_by.is_some()
+        hidden = ent.hidden_by.is_some()
+    }
+    if fname.is_empty() { fname = eid.clone() }
+
+    let area_id = resolve_effective_area(mirror.registry, eid) ?? ""
+    let area_name = ""
+    let floor_id = ""
+    if !area_id.is_empty() {
+        if mirror.registry.areas.get_view_str(area_id) is .Some(ar) {
+            area_name = ar.name.clone()
+            floor_id = ar.floor_id.clone() ?? ""
+        }
+    }
+    let device_name = ""
+    if !device_id.is_empty() {
+        if mirror.registry.devices.get_view_str(device_id) is .Some(dev) {
+            device_name = dev.name.clone()
+        }
+    }
+
+    let eid_l = std.text.ascii_lower_str(eid)
+    let fn_l = std.text.ascii_lower_str(fname)
+    let area_l = std.text.ascii_lower_str(area_name)
+    let dev_l = std.text.ascii_lower_str(device_name)
+    let int_l = std.text.ascii_lower_str(integration)
+
+    let hay = "${eid_l} ${fn_l} ${area_l} ${dev_l} ${int_l}"
+    for a in aliases_lower { hay.push(" "); hay.push(a) }
+    for l in labels_lower { hay.push(" "); hay.push(l) }
+
+    SearchRecord {
+        entity_id: eid.clone(),
+        entity_id_lower: move eid_l,
+        domain: move dom,
+        friendly_name: move fname,
+        friendly_lower: move fn_l,
+        area_id: area_id.clone(),
+        area_id_lower: std.text.ascii_lower_str(area_id),
+        area_name: move area_name,
+        area_lower: move area_l,
+        floor_id: floor_id.clone(),
+        floor_id_lower: std.text.ascii_lower_str(floor_id),
+        device_id: device_id.clone(),
+        device_id_lower: std.text.ascii_lower_str(device_id),
+        device_name: move device_name,
+        device_name_lower: move dev_l,
+        integration: move integration,
+        integration_lower: move int_l,
+        labels_lower: move labels_lower,
+        haystack: move hay,
+        disabled,
+        hidden,
+    }
+}
+
+pub struct FindFilter {
+    pub query: str = ""
+    pub domain: str = ""
+    pub area: str = ""
+    pub floor: str = ""
+    pub label: str = ""
+    pub device: str = ""
+    pub integration: str = ""
+    pub state: str = ""
+    pub include_disabled: bool = false
+    pub limit: u64 = 25u64
+    pub cursor: Option<str> = .None
+}
+
+// Overflow-safe, pre-lowercased staged native search.
+pub fn find_entities_in_site(mirror: SiteMirror, f: FindFilter) -> Result<std.json.Value, str> {
+    let start = parse_offset_cursor_checked(f.cursor)?
+    let q_lower = std.text.ascii_lower_str(f.query.trim())
+    let dom_f = std.text.ascii_lower_str(f.domain.trim())
+    let area_f = std.text.ascii_lower_str(f.area.trim())
+    let floor_f = std.text.ascii_lower_str(f.floor.trim())
+    let label_f = std.text.ascii_lower_str(f.label.trim())
+    let dev_f = std.text.ascii_lower_str(f.device.trim())
+    let integ_f = std.text.ascii_lower_str(f.integration.trim())
+    let state_f = std.text.ascii_lower_str(f.state.trim())
+
+    // Split query tokens ONCE outside the entity loop.
+    let q_tokens: Vec<str> = []
+    if !q_lower.is_empty() {
+        for tok in q_lower.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() { q_tokens.push(t.clone()) }
+        }
+    }
+
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+    let q_bytes = std.bytes.of_str(q_lower)
+
+    let cand_idx: Vec<u64> = []
+    let cand_score: Vec<i64> = []
+
+    for i in 0..mirror.registry.search_index.len() {
+        let rec = mirror.registry.search_index[i]
+        if !f.include_disabled && rec.disabled { continue }
+        if !dom_f.is_empty() && rec.domain != dom_f { continue }
+        if !area_f.is_empty() && rec.area_id_lower != area_f && rec.area_lower != area_f { continue }
+        if !floor_f.is_empty() && rec.floor_id_lower != floor_f { continue }
+        if !dev_f.is_empty() && rec.device_id_lower != dev_f && !rec.device_name_lower.contains(dev_f) { continue }
+        if !integ_f.is_empty() && rec.integration_lower != integ_f { continue }
+        if !label_f.is_empty() {
+            let has_lbl = for j in 0..rec.labels_lower.len() {
+                if rec.labels_lower[j] == label_f { break true }
+            } else {
+                false
+            }
+            if !has_lbl { continue }
+        }
+        // Only touch live StateStore during filtering if state_f was requested!
+        if !state_f.is_empty() {
+            let live_state = match mirror.live.states.get_view_str(rec.entity_id) {
+                .Some(s) => std.text.ascii_lower_str(s.state),
+                .None => "unloaded",
+            }
+            if live_state != state_f { continue }
+        }
+
+        if q_lower.is_empty() {
+            cand_idx.push(i)
+            cand_score.push(1i64)
+            continue
+        }
+
+        // Stage 1: Exact entity_id or friendly_name hit.
+        if rec.entity_id_lower == q_lower {
+            cand_idx.push(i)
+            cand_score.push(100_000i64)
+            continue
+        }
+        if rec.friendly_lower == q_lower {
+            cand_idx.push(i)
+            cand_score.push(80_000i64)
+            continue
+        }
+
+        // Stage 2: Exact substring / pre-split multi-token hit.
+        let bonus: i64 = 0i64
+        let all_tokens_hit = true
+        for t_i in 0..q_tokens.len() {
+            let t = q_tokens[t_i]
+            if rec.friendly_lower.contains(t) {
+                bonus += 400i64
+            } else if rec.entity_id_lower.contains(t) {
+                bonus += 350i64
+            } else if rec.area_lower.contains(t) {
+                bonus += 250i64
+            } else if rec.haystack.contains(t) {
+                bonus += 150i64
+            } else {
+                all_tokens_hit = false
+            }
+        }
+        if rec.friendly_lower.contains(q_lower) { bonus += 1_500i64 }
+        if rec.entity_id_lower.contains(q_lower) { bonus += 1_200i64 }
+        if all_tokens_hit && !q_tokens.is_empty() { bonus += 600i64 }
+
+        // Stage 3: pkg/fuzzy score on haystack.
+        let fscore = matcher.score_only(q_bytes.view_of(), std.bytes.of_str(rec.haystack).view_of())
+        let total_opt: Option<i64> = match fscore {
+            .Some(s) => .Some(s + bonus),
+            .None => if all_tokens_hit && bonus > 0i64 { .Some(bonus) } else { .None },
+        }
+        if total_opt is .Some(sc) {
+            cand_idx.push(i)
+            cand_score.push(sc)
+        }
+    }
+
+    let limit = if f.limit == 0u64 { 25u64 } else if f.limit > 200u64 { 200u64 } else { f.limit }
+    let total = cand_idx.len()
+
+    // Overflow-safe bounds check (prevents u64::MAX cursor exit-101 DoS!).
+    if start >= total {
+        let empty = std.json.object()
+        empty.push("site", std.json.Value.Str { value: mirror.config.name.clone() })
+        empty.push("total", std.json.Value.from_u64(total))
+        let empty_items: Vec<std.json.Value> = []
+        empty.push("items", to_json_value(empty_items))
+        empty.push("truncated", std.json.Value.Bool { value: false })
+        return .Ok(empty.finish())
+    }
+    let rem = total - start
+    let take = if limit < rem { limit } else { rem }
+    let sort_n = start + take
+
+    // Skip sorting completely when query is empty (O(1) slice pagination!).
+    if !q_lower.is_empty() {
+        for k in 0..sort_n {
+            let best = k
+            for j in (k + 1u64)..total {
+                if cand_score[j] > cand_score[best] {
+                    best = j
+                }
+            }
+            if best != k {
+                let ti = cand_idx[k]
+                cand_idx[k] = cand_idx[best]
+                cand_idx[best] = ti
+                let ts = cand_score[k]
+                cand_score[k] = cand_score[best]
+                cand_score[best] = ts
+            }
+        }
+    }
+
+    let items: Vec<std.json.Value> = []
+    let k = start
+    while k < sort_n {
+        let rec = mirror.registry.search_index[cand_idx[k]]
+        let row = std.json.object()
+        row.push("site", std.json.Value.Str { value: mirror.config.name.clone() })
+        row.push("entity_id", std.json.Value.Str { value: rec.entity_id.clone() })
+        row.push("name", std.json.Value.Str { value: rec.friendly_name.clone() })
+        row.push("domain", std.json.Value.Str { value: rec.domain.clone() })
+        if mirror.live.states.get_view_str(rec.entity_id) is .Some(st) {
+            row.push("state", std.json.Value.Str { value: st.state.clone() })
+            if st.unit is .Some(u) { row.push("unit", std.json.Value.Str { value: u.clone() }) }
+        } else {
+            row.push("state", std.json.Value.Str { value: "unloaded" })
+        }
+        if !rec.area_id.is_empty() {
+            row.push("area_id", std.json.Value.Str { value: rec.area_id.clone() })
+            row.push("area", std.json.Value.Str { value: rec.area_name.clone() })
+        }
+        if !rec.integration.is_empty() {
+            row.push("integration", std.json.Value.Str { value: rec.integration.clone() })
+        }
+        if rec.disabled { row.push("disabled", std.json.Value.Bool { value: true }) }
+        items.push(row.finish())
+        k += 1u64
+    }
+
+    let has_more = sort_n < total
+    let out = std.json.object()
+    out.push("site", std.json.Value.Str { value: mirror.config.name.clone() })
+    out.push("total", std.json.Value.from_u64(total))
+    out.push("items", to_json_value(items))
+    out.push("truncated", std.json.Value.Bool { value: has_more })
+    if has_more {
+        out.push("cursor", std.json.Value.Str { value: format_offset_cursor(sort_n) })
+    }
+    .Ok(out.finish())
+}
+
+// Fetch a single entity record (returns .None for both excluded and nonexistent entities).
+pub fn get_entity_in_site(mirror: SiteMirror, entity_id: str, include_attrs: bool) -> Option<std.json.Value> {
+    if is_entity_excluded(mirror.config.exclusions, entity_id) {
+        return .None
+    }
+    let st_opt = mirror.live.states.get_view_str(entity_id)
+    let ent_opt = mirror.registry.entities.get_view_str(entity_id)
+    if st_opt.is_none() && ent_opt.is_none() {
+        return .None
+    }
+    let obj = std.json.object()
+    obj.push("site", std.json.Value.Str { value: mirror.config.name.clone() })
+    obj.push("entity_id", std.json.Value.Str { value: entity_id.clone() })
+    obj.push("domain", std.json.Value.Str { value: entity_domain(entity_id) })
+
+    if st_opt is .Some(st) {
+        obj.push("state", std.json.Value.Str { value: st.state.clone() })
+        obj.push("name", std.json.Value.Str { value: st.friendly_name.clone() })
+        if !st.last_changed.is_empty() { obj.push("last_changed", std.json.Value.Str { value: st.last_changed.clone() }) }
+        if !st.last_updated.is_empty() { obj.push("last_updated", std.json.Value.Str { value: st.last_updated.clone() }) }
+        if st.unit is .Some(u) { obj.push("unit", std.json.Value.Str { value: u.clone() }) }
+        if st.device_class is .Some(dc) { obj.push("device_class", std.json.Value.Str { value: dc.clone() }) }
+        if include_attrs {
+            obj.push("attributes", st.attributes_redacted.clone())
+        }
+    }
+    if resolve_effective_area(mirror.registry, entity_id) is .Some(aid) {
+        obj.push("area_id", std.json.Value.Str { value: aid.clone() })
+        if mirror.registry.areas.get_view_str(aid) is .Some(ar) {
+            obj.push("area", std.json.Value.Str { value: ar.name.clone() })
+        }
+    }
+    if ent_opt is .Some(ent) {
+        if !ent.platform.is_empty() { obj.push("integration", std.json.Value.Str { value: ent.platform.clone() }) }
+        if ent.device_id is .Some(did) {
+            obj.push("device_id", std.json.Value.Str { value: did.clone() })
+            if mirror.registry.devices.get_view_str(did) is .Some(dev) {
+                obj.push("device_name", std.json.Value.Str { value: dev.name.clone() })
+            }
+        }
+        if !ent.labels.is_empty() { obj.push("labels", to_json_value(ent.labels.clone())) }
+        if !ent.aliases.is_empty() { obj.push("aliases", to_json_value(ent.aliases.clone())) }
+        if ent.disabled_by is .Some(d) { obj.push("disabled_by", std.json.Value.Str { value: d.clone() }) }
+    }
+    .Some(obj.finish())
+}
+
+// Compact site overview (~1-3 KiB instead of ha-mcp's 50 KiB dump).
+pub fn build_site_overview(mirror: SiteMirror) -> std.json.Value {
+    let dom_counts = std.Map.new<str, u64>()
+    let unavail: u64 = 0u64
+    let unknown: u64 = 0u64
+    let visible_entities: u64 = 0u64
+
+    for i in 0..mirror.registry.search_index.len() {
+        let rec = mirror.registry.search_index[i]
+        if rec.disabled { continue }
+        visible_entities += 1u64
+        let prev = dom_counts.lookup_str(rec.domain) ?? 0u64
+        let _ = dom_counts.put(rec.domain.clone(), prev + 1u64)
+        if mirror.live.states.get_view_str(rec.entity_id) is .Some(st) {
+            if st.state == "unavailable" { unavail += 1u64 }
+            else if st.state == "unknown" { unknown += 1u64 }
+        }
+    }
+
+    let dom_obj = std.json.object()
+    let dkeys = dom_counts.keys()
+    for i in 0..dkeys.len() {
+        let dk = dkeys[i].clone()
+        dom_obj.push(dk.clone(), std.json.Value.from_u64(dom_counts.lookup_str(dk) ?? 0u64))
+    }
+
+    let area_names: Vec<str> = []
+    let akeys = mirror.registry.areas.keys()
+    for i in 0..akeys.len() {
+        if mirror.registry.areas.get_view_str(akeys[i]) is .Some(ar) {
+            area_names.push(ar.name.clone())
+        }
+    }
+
+    let failing_entries: u64 = 0u64
+    for i in 0..mirror.registry.config_entries.len() {
+        let ce = mirror.registry.config_entries[i]
+        if is_domain_excluded(mirror.config.exclusions, ce.domain) { continue }
+        if ce.disabled_by.is_none() && ce.state != "loaded" {
+            failing_entries += 1u64
+        }
+    }
+
+    let out = std.json.object()
+    out.push("site", std.json.Value.Str { value: mirror.config.name.clone() })
+    out.push("policy", std.json.Value.Str { value: site_policy_label(mirror.config.policy) })
+    out.push("ha_version", std.json.Value.Str { value: mirror.registry.ha_version.clone() })
+    out.push("mirror_status", std.json.Value.Str { value: mirror.registry.mirror_status.clone() })
+    out.push("bridge_available", std.json.Value.Bool { value: mirror.registry.bridge_available })
+    out.push("visible_entities", std.json.Value.from_u64(visible_entities))
+    out.push("devices", std.json.Value.from_u64(mirror.registry.devices.len()))
+    out.push("areas_count", std.json.Value.from_u64(area_names.len()))
+    out.push("areas", to_json_value(area_names))
+    out.push("domains", dom_obj.finish())
+    out.push("unavailable_count", std.json.Value.from_u64(unavail))
+    out.push("unknown_count", std.json.Value.from_u64(unknown))
+    out.push("failing_config_entries", std.json.Value.from_u64(failing_entries))
+    out.finish()
+}
+
+// Group unavailable / unknown entities and unhealthy config entries using in-place push_entry (no O(N^2) clones!).
+pub fn build_site_broken(mirror: SiteMirror, group_by: str, limit: u64) -> std.json.Value {
+    let gby = std.text.ascii_lower_str(group_by.trim())
+    let cap = if limit == 0u64 { 100u64 } else if limit > 500u64 { 500u64 } else { limit }
+    let groups = std.Map.new<str, Vec<str>>()
+    let total_unavail: u64 = 0u64
+    let total_unknown: u64 = 0u64
+
+    for i in 0..mirror.registry.search_index.len() {
+        let rec = mirror.registry.search_index[i]
+        if rec.disabled { continue }
+        let st = mirror.live.states.get_view_str(rec.entity_id) ?? continue
+        if st.state != "unavailable" && st.state != "unknown" { continue }
+        if st.state == "unavailable" { total_unavail += 1u64 } else { total_unknown += 1u64 }
+        if total_unavail + total_unknown > cap { continue }
+
+        let bucket = match gby {
+            "area" => if rec.area_name.is_empty() { "unassigned" } else { rec.area_name.clone() },
+            "domain" => rec.domain.clone(),
+            _ => if rec.integration.is_empty() { "unknown_integration" } else { rec.integration.clone() },
+        }
+        groups.push_entry(move bucket, "${rec.entity_id} (${st.state})")
+    }
+
+    let grouped_obj = std.json.object()
+    let gkeys = groups.keys()
+    for i in 0..gkeys.len() {
+        let k = gkeys[i].clone()
+        let vals = groups.lookup_str(k) ?? []
+        grouped_obj.push(k, to_json_value(vals))
+    }
+
+    let bad_entries: Vec<ConfigEntryRecord> = []
+    for i in 0..mirror.registry.config_entries.len() {
+        let ce = mirror.registry.config_entries[i]
+        if is_domain_excluded(mirror.config.exclusions, ce.domain) { continue }
+        if ce.disabled_by.is_none() && ce.state != "loaded" {
+            bad_entries.push(ce.clone())
+        }
+    }
+
+    let out = std.json.object()
+    out.push("site", std.json.Value.Str { value: mirror.config.name.clone() })
+    out.push("group_by", std.json.Value.Str { value: if gby.is_empty() { "integration" } else { gby } })
+    out.push("unavailable_total", std.json.Value.from_u64(total_unavail))
+    out.push("unknown_total", std.json.Value.from_u64(total_unknown))
+    out.push("grouped", grouped_obj.finish())
+    out.push("failing_entries", to_json_value(bad_entries))
+    out.finish()
+}
+
+// Exposes only visible (non-excluded) entity counts and sanitized URL so excluded counts/creds never leak.
+pub fn site_info_summary(mirror: SiteMirror) -> SiteInfoSummary {
+    let visible_states: u64 = 0u64
+    for i in 0..mirror.registry.search_index.len() {
+        if mirror.live.states.contains_str(mirror.registry.search_index[i].entity_id) {
+            visible_states += 1u64
+        }
+    }
+    SiteInfoSummary {
+        name: mirror.config.name.clone(),
+        url: sanitize_url_for_display(mirror.config.url),
+        policy: site_policy_label(mirror.config.policy),
+        ha_version: mirror.registry.ha_version.clone(),
+        mirror_status: mirror.registry.mirror_status.clone(),
+        bridge_available: mirror.registry.bridge_available,
+        entity_count: mirror.registry.search_index.len(),
+        device_count: mirror.registry.devices.len(),
+        state_count: visible_states,
+        last_error: mirror.registry.last_error.clone(),
+    }
+}
+
+// Resolve either an entity_id (e.g. `automation.night_lights`) or raw config id to the
+// HA config id via mirrored `attributes.id` when available.
+pub fn resolve_config_id_from_mirror(mirror: SiteMirror, kind: str, raw_id: str) -> str {
+    let trimmed = raw_id.trim()
+    let prefix = "${kind}."
+    if trimmed.starts_with(prefix) {
+        if mirror.live.states.get_view_str(trimmed) is .Some(st) {
+            if json_str_field(st.attributes_redacted, "id") is .Some(aid) {
+                if !aid.trim().is_empty() { return aid.trim().clone() }
+            }
+        }
+        return trimmed[prefix.len()..trimmed.len()].clone()
+    }
+    trimmed.clone()
+}
+
+// Check whether a config object (`automation`, `script`, `scene`) is excluded by domain,
+// by raw/hyphen-normalized candidate id, OR by reverse-mapping mirrored `attributes.id` -> `entity_id`.
+pub fn is_config_object_excluded(mirror: SiteMirror, kind: str, raw_id: str) -> bool {
+    let k = std.text.ascii_lower_str(kind.trim())
+    if is_domain_excluded(mirror.config.exclusions, k) {
+        return true
+    }
+    let trimmed = std.text.ascii_lower_str(raw_id.trim())
+    if trimmed.is_empty() { return false }
+    let direct_eid = if trimmed.starts_with("${k}.") { trimmed.clone() } else { "${k}.${trimmed}" }
+    // Check raw exact/prefix match without failing open on hyphenated config IDs.
+    let norm_id = std.text.replace(trimmed, "-", "_")
+    let norm_eid = if norm_id.starts_with("${k}.") { norm_id.clone() } else { "${k}.${norm_id}" }
+    if is_valid_entity_id(direct_eid) && is_entity_excluded(mirror.config.exclusions, direct_eid) {
+        return true
+    }
+    if is_valid_entity_id(norm_eid) && is_entity_excluded(mirror.config.exclusions, norm_eid) {
+        return true
+    }
+    // Also check raw exclusion patterns directly against `${k}.${trimmed}` for hyphenated IDs.
+    for i in 0..mirror.config.exclusions.excluded_entities.len() {
+        if mirror.config.exclusions.excluded_entities[i] == direct_eid { return true }
+    }
+    for i in 0..mirror.config.exclusions.excluded_prefixes.len() {
+        if direct_eid.starts_with(mirror.config.exclusions.excluded_prefixes[i]) { return true }
+    }
+    // Reverse-map numeric/UUID HA config `id` via mirrored live states (`attributes.id == raw_id`).
+    let target_id = if trimmed.starts_with("${k}.") { trimmed[(k.len() + 1u64)..trimmed.len()].clone() } else { trimmed.clone() }
+    let skeys = mirror.live.states.keys()
+    let dom_prefix = "${k}."
+    for i in 0..skeys.len() {
+        let eid = skeys[i]
+        if !eid.starts_with(dom_prefix) { continue }
+        if mirror.live.states.get_view_str(eid) is .Some(st) {
+            if json_str_field(st.attributes_redacted, "id") is .Some(aid) {
+                if std.text.ascii_lower_str(aid.trim()) == target_id {
+                    if is_entity_excluded(mirror.config.exclusions, eid) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+test "mirror is_config_object_excluded catches numeric attributes.id and hyphenated config ids" {
+    let mirror = SiteMirror {
+        config: SiteConfig {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            token: "",
+            policy: .FullEdit,
+            exclusions: parse_exclusion_rules("", "automation.secret_alarm,script.lock_house")?,
+        },
+    }
+    let attrs = std.json.Value.parse(r#"{"id":"1700001234567","friendly_name":"Secret Alarm"}"#)?
+    let _ = mirror.live.states.put("automation.secret_alarm", StateRecord {
+        entity_id: "automation.secret_alarm",
+        state: "on",
+        attributes_redacted: move attrs,
+    })
+    assert is_config_object_excluded(mirror, "automation", "1700001234567")
+    assert is_config_object_excluded(mirror, "automation", "secret_alarm")
+    assert is_config_object_excluded(mirror, "script", "lock-house")
+    assert !is_config_object_excluded(mirror, "automation", "9999999")
+    assert resolve_config_id_from_mirror(mirror, "automation", "automation.secret_alarm") == "1700001234567"
+}
+
+test "mirror resolves child-device via_device_id area inheritance with cycle guard" {
+    let reg = RegistryStore {}
+    apply_areas_json(mut reg, std.json.Value.parse(r#"[{"area_id":"kitchen","name":"Kitchen"}]"#)?)
+    apply_devices_json(mut reg, std.json.Value.parse(
+        r#"[
+            {"id":"hub_parent","name":"Kitchen Hub","area_id":"kitchen"},
+            {"id":"child_sensor","name":"Sub Sensor","area_id":null,"via_device_id":"hub_parent"},
+            {"id":"cycle_a","name":"Cycle A","area_id":null,"via_device_id":"cycle_b"},
+            {"id":"cycle_b","name":"Cycle B","area_id":null,"via_device_id":"cycle_a"}
+        ]"#
+    )?)
+    apply_entities_json(mut reg, std.json.Value.parse(
+        r#"[
+            {"entity_id":"sensor.sub_temp","device_id":"child_sensor","area_id":null,"platform":"mqtt"},
+            {"entity_id":"sensor.cycle_temp","device_id":"cycle_a","area_id":null,"platform":"mqtt"}
+        ]"#
+    )?)
+    assert resolve_effective_area(reg, "sensor.sub_temp") == .Some("kitchen")
+    assert resolve_effective_area(reg, "sensor.cycle_temp").is_none()
+}
+
+test "mirror handles subscribe_entities diffs, u64::MAX cursor safely, and hides excluded entities" {
+    let mirror = SiteMirror {
+        config: SiteConfig {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            token: "",
+            policy: .FullEdit,
+            exclusions: parse_exclusion_rules("camera", "sensor.secret_pin")?,
+        },
+    }
+    apply_areas_json(mut mirror.registry, std.json.Value.parse(r#"[{"area_id":"kitchen","name":"Kitchen"}]"#)?)
+    apply_entities_json(mut mirror.registry, std.json.Value.parse(
+        r#"[
+            {"entity_id":"light.kitchen_main","name":"Kitchen Main Light","area_id":"kitchen","platform":"hue"},
+            {"entity_id":"camera.front_door","name":"Front Door Cam","area_id":"kitchen","platform":"reolink"},
+            {"entity_id":"sensor.secret_pin","name":"Secret Pin","area_id":"kitchen","platform":"template"}
+        ]"#
+    )?)
+    let ev1 = std.json.Value.parse(
+        r#"{"a":{"light.kitchen_main":{"s":"off","lc":1767225600,"a":{"friendly_name":"Kitchen Main Light","access_token":"LEAK_TEST"}},"camera.front_door":{"s":"idle","a":{"friendly_name":"Front Door Cam"}}}}"#
+    )?
+    let d1 = apply_subscribe_entities_event(mut mirror.live, mirror.config.exclusions, ev1, 1000i64, true)
+    assert d1.touched == 2u64
+    let ev2 = std.json.Value.parse(r#"{"c":{"light.kitchen_main":{"+":{"s":"on","a":{"brightness":200}}}}}"#)?
+    let d2 = apply_subscribe_entities_event(mut mirror.live, mirror.config.exclusions, ev2, 2000i64, false)
+    assert d2.touched == 1u64
+    rebuild_search_index(mut mirror)
+
+    // Excluded entities hidden AND omitted from site_info_summary count.
+    assert get_entity_in_site(mirror, "camera.front_door", true).is_none()
+    assert get_entity_in_site(mirror, "sensor.secret_pin", true).is_none()
+    assert site_info_summary(mirror).entity_count == 1u64
+
+    let got = get_entity_in_site(mirror, "light.kitchen_main", true) ?? fail std.NotFound {}
+    let got_str = got.encode()
+    assert got_str.contains("\"state\":\"on\"")
+    assert got_str.contains("2026-01-01T00:00:00Z")
+    assert !got_str.contains("LEAK_TEST")
+
+    // Overflow-trap regression test: u64::MAX cursor MUST NOT trap!
+    let max_cur = find_entities_in_site(mirror, FindFilter { query: "kitchen", limit: 25u64, cursor: .Some("o:18446744073709551615") })
+    assert max_cur is .Ok(_)
+    // Malformed cursor MUST fail cleanly!
+    assert find_entities_in_site(mirror, FindFilter { query: "kitchen", cursor: .Some("bad_cursor") }) is .Err(_)
+}

@@ -1,0 +1,145 @@
+namespace hamulti
+
+// Slice 0 spike tests proving:
+// 1. Blood pkg/lua host callbacks can raise ErrorKind.Limit uncatchable by Lua pcall/xpcall.
+// 2. Normal lua.Error.host IS catchable by pcall.
+// 3. Blood http.WsClient with 32 MiB limits cleanly decodes a 6 MB / 10,000-entity registry frame.
+// 4. Durable mutation journal recovers interrupted "pending" intents as "outcome_unknown"
+//    with retry_safe = false, and deduplicates/rejects conflicting operation_id replays.
+
+priv layer BudgetHost(max_calls: u64): lua.Host {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn print(_line: str) {}
+
+    fn call(name: str, _args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name == "_soft_err" {
+            fail lua.Error.host("soft validation error")
+        }
+        let prev = count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if prev >= max_calls {
+            fail lua.Error { kind: .Limit, message: "host budget exhausted" }
+        }
+        [.Num((prev + 1u64).to_f64())]
+    }
+}
+
+test "spike: host ErrorKind.Limit cannot be caught by Lua pcall or xpcall" {
+    let limits = lua.Limits {
+        max_steps: 200_000,
+        max_depth: 48,
+        max_tables: 4096,
+        max_mem_bytes: 8_388_608,
+    }
+    let vm = lua.Vm.with_hash_key(std.crypto.SipKey.from_bytes([1; 16]), limits)?
+    vm.register_fn("_call")?
+    vm.register_fn("_soft_err")?
+
+    provide { BudgetHost(2u64) } {
+        // Soft host error IS caught by pcall.
+        let soft = vm.eval_with_host("local ok, msg = pcall(function() return _soft_err() end) return ok == false")?
+        assert soft == .Bool(true)
+
+        // Two allowed calls succeed, third raises ErrorKind.Limit which MUST escape pcall!
+        let trapped = try vm.eval_with_host(
+            "local ok, err = pcall(function() _call(); _call(); _call() end) return 'escaped_bug'"
+        )
+        assert trapped is .Err(lua.Error { kind: .Limit, .. })
+        let trapped_xp = try vm.eval_with_host(
+            "local ok, err = xpcall(function() _call() end, function(e) return e end) return 'escaped_bug'"
+        )
+        assert trapped_xp is .Err(lua.Error { kind: .Limit, .. })
+    }
+}
+
+test "spike: Lua sandbox has no os/io/require and stops infinite loops" {
+    let limits = lua.Limits {
+        max_steps: 100_000,
+        max_depth: 32,
+        max_tables: 1024,
+        max_mem_bytes: 4_194_304,
+    }
+    let vm = lua.Vm.with_hash_key(std.crypto.SipKey.from_bytes([2; 16]), limits)?
+    assert vm.eval("return os == nil and io == nil and require == nil and dofile == nil")? == .Bool(true)
+    assert (try vm.eval("while true do end")) is .Err(lua.Error { kind: .Limit, .. })
+}
+
+test "spike: WsClient decodes a 6 MB / 10,000-entity HA registry WebSocket frame" {
+    // Build a realistic ~6 MB config/entity_registry/list JSON frame (10,000 entities).
+    let payload = std.bytes.Bytes.with_capacity(6_500_000u64)
+    payload.push_str(r#"{"id":1,"type":"result","success":true,"result":["#)
+    for i in 0..10_000u64 {
+        if i > 0u64 { payload.push_byte(',') }
+        payload.push_str(
+            r#"{"entity_id":"sensor.home_room_power_meter_channel_"#
+        )
+        payload.push_str("$i")
+        payload.push_str(
+            r#"","name":null,"icon":null,"platform":"mqtt","config_entry_id":"01J9ABCDEF0123456789ABCDEF","device_id":"dev_0123456789abcdef0123456789ab","area_id":"living_room","disabled_by":null,"hidden_by":null,"entity_category":null,"has_entity_name":true,"original_name":"Power Meter Channel Extended Name","unique_id":"zigbee2mqtt_0x00158d0001a2b3c4_power_channel_long_identifier_"#
+        )
+        payload.push_str("$i")
+        payload.push_str(
+            r#"","translation_key":"power","options":{"sensor":{"suggested_display_precision":2}},"categories":{},"labels":["energy","monitoring"],"aliases":["Living Room Power Sensor"]}"#
+        )
+    }
+    payload.push_str("]}")
+    let raw_bytes = std.bytes.Bytes.into_vec(move payload)
+    assert raw_bytes.len() > 5_500_000u64
+
+    // Encode a single RFC 6455 unmasked server TEXT frame.
+    let frame_buf = std.bytes.Bytes.with_capacity(raw_bytes.len() + 16u64)
+    http.ws_encode_frame_into(mut frame_buf, true, 0x01u8, raw_bytes.view_of(), .None)
+    let frame = std.bytes.Bytes.into_vec(move frame_buf)
+
+    // Default 1 MiB limit MUST reject it (reproducing the ha-blood-mcp cliff).
+    let default_dec = http.ws_decode_frame(frame.view_of(), 1_048_576u64)
+    assert default_dec is http.WsDecoded.TooLarge { .. }
+
+    // 32 MiB limit MUST accept and decode all 10,000 entities cleanly.
+    let big_dec = http.ws_decode_frame(frame.view_of(), 33_554_432u64)
+    match big_dec {
+        http.WsDecoded.Frame { frame: decoded, .. } => {
+            assert decoded.payload.len() == raw_bytes.len()
+            let text = std.text.from_utf8_slice(decoded.payload.view_of()) ?? fail std.Malformed { at: 0u64 }
+            let doc = std.json.Value.parse(text) ?? fail std.Malformed { at: 0u64 }
+            let result = doc.get_view("result") ?? fail std.NotFound {}
+            assert result.is_array() && result.len() == 10_000u64
+        }
+        _ => assert false,
+    }
+}
+
+test "spike: mutation journal recovers pending intent as outcome_unknown after crash" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir_mode("/data", 448u32)?
+            let store = JournalStore {}
+            let k1 = IntentKey { principal: "profile:rw", site: "home", operation_id: "op-001" }
+            let (res, _) = begin_intent("/data", mut store, k1, "hash-aaa")?
+            assert res == .Proceed
+
+            // Simulate process exit-101 before finish_intent ran: reload on boot.
+            let (recovered_store, count) = recover_journal_on_boot("/data")?
+            assert count == 1u64
+            assert recovered_store.records[0].status == .OutcomeUnknown
+            assert !recovered_store.records[0].retry_safe
+
+            // Replaying same operation_id + hash must return ReplayUnknown (never auto-replay).
+            let (r2, rec2) = begin_intent("/data", mut recovered_store, k1, "hash-aaa")?
+            assert r2 == .ReplayUnknown
+            assert (rec2 ?? fail std.NotFound {}).status == .OutcomeUnknown
+
+            // Reusing operation_id with a different plan hash must reject as HashConflict.
+            let (r3, _) = begin_intent("/data", mut recovered_store, k1, "hash-bbb")?
+            assert r3 == .HashConflict
+
+            // Fresh operation completes cleanly and replays as ReplayCompleted.
+            let k2 = IntentKey { principal: "profile:rw", site: "home", operation_id: "op-002" }
+            let (r4, _) = begin_intent("/data", mut recovered_store, k2, "hash-ccc")?
+            assert r4 == .Proceed
+            assert finish_intent("/data", mut recovered_store, k2, IntentOutcome { status: .Confirmed, retry_safe: false, summary: "light.kitchen=on" })?
+            let (r5, _) = begin_intent("/data", mut recovered_store, k2, "hash-ccc")?
+            assert r5 == .ReplayCompleted
+        }
+    }
+}

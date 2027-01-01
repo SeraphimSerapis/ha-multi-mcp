@@ -1,0 +1,333 @@
+namespace hamulti
+
+// SEP-3415 MCP Events bus (`io.modelcontextprotocol/events`) + `ha.events.recent` ring buffer.
+// Supports:
+// - `events/list` catalog of 6 Home Assistant operational event types
+// - `events/poll` with restart-safe `boot_id:seq` cursors (`truncated: true` on restart or eviction)
+// - `events/stream` SSE push framing with heartbeats and cursor resumption
+// - Webhook `events/subscribe` explicitly declined with `mcp.events.ERROR_UNSUPPORTED` (-32026) in v1.
+
+pub const MAX_BUFFERED_EVENTS: u64 = 1_024u64
+pub const DEFAULT_POLL_MS: u64 = 5_000u64
+
+pub struct StoredEvent {
+    pub seq: u64
+    pub event_id: str
+    pub name: str
+    pub site: str
+    pub domain: str
+    pub timestamp: str
+    pub cursor: str
+    pub data_json: str
+}
+
+pub struct EventBus {
+    pub boot_id: str
+    pub next_seq: u64 = 1u64
+    pub evicted_before_seq: u64 = 0u64
+    pub events: Vec<StoredEvent> = []
+}
+
+pub struct EventEmit {
+    pub name: str
+    pub site: str
+    pub domain: str = ""
+    pub timestamp: str
+    pub data: std.json.Value
+}
+
+pub fn make_boot_id(seed: [u8; 8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..8u64 {
+        let b = seed[i]
+        let hi = ((b >> 4u8) & 0x0fu8).to_u64()
+        let lo = (b & 0x0fu8).to_u64()
+        out.push(hex[hi..(hi + 1u64)])
+        out.push(hex[lo..(lo + 1u64)])
+    }
+    move out
+}
+
+pub fn new_event_bus(boot_seed: [u8; 8]) -> EventBus {
+    EventBus { boot_id: make_boot_id(boot_seed) }
+}
+
+// Parse "<boot_id>:<seq>" cursor. Returns (boot_id, seq) if well-formed.
+pub fn parse_event_cursor(cursor: str) -> Option<(str, u64)> {
+    let colon = cursor.find(":") ?? return .None
+    let bid = cursor[0..colon].clone()
+    let seq_str = cursor[(colon + 1u64)..cursor.len()].clone()
+    if bid.is_empty() || seq_str.is_empty() { return .None }
+    let seq = std.json.decode<u64>(seq_str) ?? return .None
+    .Some((move bid, seq))
+}
+
+pub fn push_bus_event(mut bus: EventBus, ev: EventEmit) -> StoredEvent {
+    let seq = bus.next_seq
+    bus.next_seq += 1u64
+    let safe_data = redact_json_value(ev.data)
+    let rec = StoredEvent {
+        seq,
+        event_id: "${bus.boot_id}-${seq}",
+        name: ev.name.clone(),
+        site: ev.site.clone(),
+        domain: ev.domain.clone(),
+        timestamp: ev.timestamp.clone(),
+        cursor: "${bus.boot_id}:${seq}",
+        data_json: safe_data.encode(),
+    }
+    if bus.events.len() >= MAX_BUFFERED_EVENTS {
+        let trimmed: Vec<StoredEvent> = []
+        bus.evicted_before_seq = bus.events[0].seq
+        for i in 1..bus.events.len() {
+            trimmed.push(StoredEvent {
+                seq: bus.events[i].seq,
+                event_id: bus.events[i].event_id.clone(),
+                name: bus.events[i].name.clone(),
+                site: bus.events[i].site.clone(),
+                domain: bus.events[i].domain.clone(),
+                timestamp: bus.events[i].timestamp.clone(),
+                cursor: bus.events[i].cursor.clone(),
+                data_json: bus.events[i].data_json.clone(),
+            })
+        }
+        bus.events = move trimmed
+    }
+    bus.events.push(StoredEvent {
+        seq: rec.seq,
+        event_id: rec.event_id.clone(),
+        name: rec.name.clone(),
+        site: rec.site.clone(),
+        domain: rec.domain.clone(),
+        timestamp: rec.timestamp.clone(),
+        cursor: rec.cursor.clone(),
+        data_json: rec.data_json.clone(),
+    })
+    move rec
+}
+
+pub fn current_bus_cursor(bus: EventBus) -> str {
+    let last_seq = if bus.next_seq > 1u64 { bus.next_seq - 1u64 } else { 0u64 }
+    "${bus.boot_id}:${last_seq}"
+}
+
+priv struct EventTypeSpec {
+    name: str
+    title: str
+    desc: str
+    in_schema: str
+    out_schema: str
+}
+
+priv fn make_event_type(spec: EventTypeSpec) -> mcp.events.EventType fails { mcp.Error } {
+    let input_val = std.json.Value.parse(spec.in_schema) ?? std.json.Value.Null
+    let payload_val = std.json.Value.parse(spec.out_schema) ?? std.json.Value.Null
+    mcp.events.EventType {
+        name: spec.name.clone(),
+        title: .Some(spec.title.clone()),
+        description: spec.desc.clone(),
+        delivery: [.Poll, .Push],
+        input_schema: mcp.JsonObject.from_value(input_val)?,
+        payload_schema: mcp.JsonObject.from_value(payload_val)?,
+    }
+}
+
+pub fn build_events_catalog() -> mcp.events.Catalog fails { mcp.Error, mcp.events.Error } {
+    let site_in = r#"{"type":"object","properties":{"site":{"type":"string"},"domain":{"type":"string"}},"additionalProperties":false}"#
+    let payload_generic = r#"{"type":"object","properties":{"site":{"type":"string"}},"additionalProperties":true}"#
+    let events: Vec<mcp.events.EventType> = [
+        make_event_type(EventTypeSpec {
+            name: "ha.entity_unavailable",
+            title: "Entity Unavailable or Recovered",
+            desc: "Emitted when a Home Assistant entity transitions into or out of unavailable/unknown state.",
+            in_schema: site_in.clone(),
+            out_schema: payload_generic.clone(),
+        })?,
+        make_event_type(EventTypeSpec {
+            name: "ha.automation_failure",
+            title: "Automation Execution Failure",
+            desc: "Emitted when an automation or script run terminates with an error.",
+            in_schema: site_in.clone(),
+            out_schema: payload_generic.clone(),
+        })?,
+        make_event_type(EventTypeSpec {
+            name: "ha.repair_changed",
+            title: "Repair Issue Changed",
+            desc: "Emitted when a Home Assistant repair issue is created, updated, or resolved.",
+            in_schema: site_in.clone(),
+            out_schema: payload_generic.clone(),
+        })?,
+        make_event_type(EventTypeSpec {
+            name: "ha.integration_fault",
+            title: "Integration Config Entry Fault",
+            desc: "Emitted when a Home Assistant integration config entry enters a failed/reauth/retry state.",
+            in_schema: site_in.clone(),
+            out_schema: payload_generic.clone(),
+        })?,
+        make_event_type(EventTypeSpec {
+            name: "ha.state_threshold",
+            title: "State Change Signal",
+            desc: "Emitted for watched high-priority entity state changes.",
+            in_schema: site_in.clone(),
+            out_schema: payload_generic.clone(),
+        })?,
+        make_event_type(EventTypeSpec {
+            name: "ha.site_connectivity",
+            title: "Site Mirror Connectivity",
+            desc: "Emitted when a configured Home Assistant site mirror connects, becomes ready, or disconnects.",
+            in_schema: move site_in,
+            out_schema: move payload_generic,
+        })?,
+    ]
+    mcp.events.Catalog.new(mcp.events.Catalog.Spec { events: move events, page_size: .Some(20u64) })?
+}
+
+pub struct PollFilterArgs {
+    pub event_name: str
+    pub site: Option<str> = .None
+    pub domain: Option<str> = .None
+    pub cursor: Option<str> = .None
+    pub max_events: u64 = 50u64
+}
+
+pub fn poll_bus_events(bus: EventBus, args: PollFilterArgs) -> mcp.events.PollResult {
+    let cap = if args.max_events == 0u64 { 50u64 } else if args.max_events > 100u64 { 100u64 } else { args.max_events }
+    let truncated = false
+    let min_seq: u64 = 0u64
+
+    if args.cursor is .Some(cur) {
+        if !cur.is_empty() {
+            match parse_event_cursor(cur) {
+                .Some((bid, seq)) => {
+                    if bid != bus.boot_id {
+                        // Server restarted since client's cursor was issued -> signal gap cleanly.
+                        truncated = true
+                        min_seq = 0u64
+                    } else if seq < bus.evicted_before_seq {
+                        truncated = true
+                        min_seq = bus.evicted_before_seq
+                    } else {
+                        min_seq = seq
+                    }
+                }
+                .None => {
+                    truncated = true
+                    min_seq = 0u64
+                }
+            }
+        }
+    }
+
+    let site_f = match args.site {
+        .Some(s) => std.text.ascii_lower_str(s.trim()),
+        .None => "",
+    }
+    let dom_f = match args.domain {
+        .Some(d) => std.text.ascii_lower_str(d.trim()),
+        .None => "",
+    }
+
+    let out: Vec<mcp.events.Occurrence> = []
+    let has_more = false
+    let last_cursor = current_bus_cursor(bus)
+
+    for i in 0..bus.events.len() {
+        let ev = bus.events[i]
+        if ev.seq <= min_seq { continue }
+        if !args.event_name.is_empty() && args.event_name != "*" && ev.name != args.event_name { continue }
+        if !site_f.is_empty() && site_f != "all" && ev.site != site_f { continue }
+        if !dom_f.is_empty() && ev.domain != dom_f { continue }
+        if out.len() >= cap {
+            has_more = true
+            break
+        }
+        let val = std.json.Value.parse(ev.data_json) ?? std.json.object().finish()
+        let data_obj = try { mcp.JsonObject.from_value(val)? } catch {
+            mcp.Error { .. } => {
+                let empty = std.json.object().finish()
+                try { mcp.JsonObject.from_value(empty)? } catch { mcp.Error { .. } => continue }
+            }
+        }
+        last_cursor = ev.cursor.clone()
+        out.push(mcp.events.Occurrence {
+            event_id: ev.event_id.clone(),
+            name: ev.name.clone(),
+            timestamp: ev.timestamp.clone(),
+            data: move data_obj,
+            cursor: .Some(ev.cursor.clone()),
+        })
+    }
+
+    mcp.events.PollResult {
+        events: move out,
+        cursor: .Some(move last_cursor),
+        truncated,
+        has_more,
+        next_poll_ms: DEFAULT_POLL_MS,
+    }
+}
+
+// Query recent buffered events as plain JSON for `ha.events.recent{...}` inside `ha_read`.
+pub fn recent_events_json(bus: EventBus, args: PollFilterArgs) -> std.json.Value {
+    let res = poll_bus_events(bus, args)
+    let rows: Vec<std.json.Value> = []
+    for i in 0..res.events.len() {
+        let occ = res.events[i]
+        let row = std.json.object()
+        row.push("event_id", std.json.Value.Str { value: occ.event_id.clone() })
+        row.push("name", std.json.Value.Str { value: occ.name.clone() })
+        row.push("timestamp", std.json.Value.Str { value: occ.timestamp.clone() })
+        if occ.cursor is .Some(c) { row.push("cursor", std.json.Value.Str { value: c.clone() }) }
+        // Parse data object back safely from JSON encoding.
+        let data_val = std.json.Value.parse(occ.data.as_str()) ?? std.json.Value.Null
+        row.push("data", data_val)
+        rows.push(row.finish())
+    }
+    let out = std.json.object()
+    out.push("boot_id", std.json.Value.Str { value: bus.boot_id.clone() })
+    out.push("events", to_json_value(rows))
+    if res.cursor is .Some(c) { out.push("cursor", std.json.Value.Str { value: c.clone() }) }
+    out.push("truncated", std.json.Value.Bool { value: res.truncated })
+    out.push("has_more", std.json.Value.Bool { value: res.has_more })
+    out.finish()
+}
+
+test "SEP-3415 event bus handles catalog, boot_id:seq cursors, restart truncation, and redaction" {
+    let cat = build_events_catalog()?
+    assert cat.len() == 6u64
+    assert cat.get_cloned("ha.entity_unavailable").is_some()
+    assert cat.get_cloned("ha.site_connectivity").is_some()
+
+    let bus = new_event_bus([0xabu8, 0xcdu8, 0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xefu8])
+    let payload1 = std.json.Value.parse(r#"{"site":"home","entity_id":"light.kitchen","state":"unavailable","access_token":"CANARY_EVENT_TOK"}"#)?
+    let e1 = push_bus_event(mut bus, EventEmit {
+        name: "ha.entity_unavailable",
+        site: "home",
+        domain: "light",
+        timestamp: "2026-12-31T19:00:00Z",
+        data: move payload1,
+    })
+    assert !e1.data_json.contains("CANARY_EVENT_TOK")
+    assert e1.data_json.contains("[REDACTED]")
+
+    let payload2 = std.json.Value.parse(r#"{"site":"cabin","status":"ready"}"#)?
+    let _ = push_bus_event(mut bus, EventEmit {
+        name: "ha.site_connectivity",
+        site: "cabin",
+        timestamp: "2026-12-31T19:00:01Z",
+        data: move payload2,
+    })
+
+    // Fresh poll returns event 1 and advances cursor without truncation.
+    let p1 = poll_bus_events(bus, PollFilterArgs { event_name: "ha.entity_unavailable", site: .Some("home") })
+    assert p1.events.len() == 1u64 && !p1.truncated && p1.cursor == .Some(e1.cursor.clone())
+
+    // Polling again with the returned cursor yields 0 events and truncated=false.
+    let p2 = poll_bus_events(bus, PollFilterArgs { event_name: "ha.entity_unavailable", site: .Some("home"), cursor: p1.cursor })
+    assert p2.events.is_empty() && !p2.truncated
+
+    // Polling with a stale cursor from a previous boot_id MUST report truncated=true!
+    let p3 = poll_bus_events(bus, PollFilterArgs { event_name: "ha.entity_unavailable", cursor: .Some("deadbeef00000000:42") })
+    assert p3.truncated && p3.events.len() == 1u64
+}

@@ -1,0 +1,4 @@
+namespace hamulti
+
+pub const SERVER_NAME: str = "ha-multi-mcp"
+pub const SERVER_VERSION: str = "0.1.0"

@@ -1,0 +1,844 @@
+namespace hamulti
+
+// Slice 5 & 6 core engine:
+// - Scoped lossless host document handles `(principal, site, kind, resource_id, revision, expires_ns)`
+// - 0-based RFC 6901 JSON Pointer patch engine with mandatory `if_revision` + `expected` guards
+// - Lossless sentinels (`ha.null`, `ha.array{}`, `ha.object{}`) preserving nulls, `[]`, `{}`, 64-bit ints
+// - Per-object atomic backups under `<data_dir>/backups/` with per-object count & byte caps
+// - Pre-edit entity/area/service + best-practice validator.
+
+pub const DOC_HANDLE_TTL_NS: u64 = 900_000_000_000u64 // 15 minutes
+pub const MAX_DOC_HANDLES: u64 = 128u64
+pub const MAX_BACKUPS_PER_OBJECT: u64 = 20u64
+pub const MAX_BACKUP_FILE_BYTES: u64 = 2_097_152u64
+
+pub struct DocHandle {
+    pub principal: str
+    pub site: str
+    pub kind: str
+    pub resource_id: str
+    pub revision: str
+    pub doc: std.json.Value
+    pub expires_ns: u64
+}
+
+pub struct DocHandleStore {
+    pub handles: Vec<DocHandle> = []
+}
+
+pub struct DocHandleKey {
+    pub principal: str
+    pub site: str
+    pub kind: str
+    pub resource_id: str
+}
+
+pub fn compute_doc_revision(doc: std.json.Value) -> str {
+    "sha256:${sha256_hex(doc.encode())}"
+}
+
+pub fn store_doc_handle(mut store: DocHandleStore, key: DocHandleKey, doc: std.json.Value, now_ns: u64) -> str {
+    let rev = compute_doc_revision(doc)
+    let exp = now_ns + DOC_HANDLE_TTL_NS
+    // Update existing or evict expired handles.
+    let kept: Vec<DocHandle> = []
+    for i in 0..store.handles.len() {
+        let h = store.handles[i]
+        if h.expires_ns <= now_ns { continue }
+        if h.principal == key.principal && h.site == key.site && h.kind == key.kind && h.resource_id == key.resource_id {
+            continue
+        }
+        kept.push(DocHandle {
+            principal: h.principal.clone(),
+            site: h.site.clone(),
+            kind: h.kind.clone(),
+            resource_id: h.resource_id.clone(),
+            revision: h.revision.clone(),
+            doc: h.doc.clone(),
+            expires_ns: h.expires_ns,
+        })
+    }
+    if kept.len() >= MAX_DOC_HANDLES {
+        let trimmed: Vec<DocHandle> = []
+        for i in 1..kept.len() {
+            let h = kept[i]
+            trimmed.push(DocHandle {
+                principal: h.principal.clone(),
+                site: h.site.clone(),
+                kind: h.kind.clone(),
+                resource_id: h.resource_id.clone(),
+                revision: h.revision.clone(),
+                doc: h.doc.clone(),
+                expires_ns: h.expires_ns,
+            })
+        }
+        kept = move trimmed
+    }
+    kept.push(DocHandle {
+        principal: key.principal.clone(),
+        site: key.site.clone(),
+        kind: key.kind.clone(),
+        resource_id: key.resource_id.clone(),
+        revision: rev.clone(),
+        doc: doc.clone(),
+        expires_ns: exp,
+    })
+    store.handles = move kept
+    move rev
+}
+
+pub fn lookup_doc_handle(store: DocHandleStore, key: DocHandleKey, now_ns: u64) -> Option<(str, std.json.Value)> {
+    for i in 0..store.handles.len() {
+        let h = store.handles[i]
+        if h.expires_ns <= now_ns { continue }
+        if h.principal == key.principal && h.site == key.site && h.kind == key.kind && h.resource_id == key.resource_id {
+            return .Some((h.revision.clone(), h.doc.clone()))
+        }
+    }
+    .None
+}
+
+// Unwrap Lua lossless sentinels (`ha.null`, `ha.array{}`, `ha.object{}`) into exact JSON values.
+pub fn unwrap_lossless_sentinels(v: std.json.Value, depth: u64 = 0u64) -> std.json.Value {
+    if depth > 24u64 { return v.clone() }
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && keys.get(0u64) == "__ha_sentinel" {
+                if values.get(0u64).as_str() is .Some(kind) {
+                    if kind == "null" { return std.json.Value.Null }
+                    if kind == "array" { return std.json.Value.parse("[]") ?? std.json.Value.Null }
+                    if kind == "object" { return std.json.object().finish() }
+                }
+            }
+            let obj = std.json.object()
+            for i in 0..keys.len() {
+                obj.push(keys.get(i), unwrap_lossless_sentinels(values.get(i), depth + 1u64))
+            }
+            obj.finish()
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(unwrap_lossless_sentinels(items.get(i), depth + 1u64))
+            }
+            to_json_value(out)
+        }
+        _ => v.clone(),
+    }
+}
+
+@derive(std.Json)
+pub struct JsonPatchOp {
+    pub op: str
+    pub path: str
+    pub value: Option<std.json.Value> = .None
+    pub expected: Option<std.json.Value> = .None
+}
+
+priv fn decode_pointer_token(raw: str) -> str {
+    let s1 = std.text.replace(raw, "~1", "/")
+    std.text.replace(s1, "~0", "~")
+}
+
+pub fn parse_json_pointer(path: str) -> Result<Vec<str>, str> {
+    if path.is_empty() { return .Ok([]) }
+    if !path.starts_with("/") {
+        return .Err("JSON Pointer path must start with '/' (got '${path}')")
+    }
+    let rest = path[1..path.len()].clone()
+    let tokens: Vec<str> = []
+    for part in rest.split("/") {
+        if tokens.len() >= 24u64 {
+            return .Err("JSON Pointer path depth exceeds safety limit (24)")
+        }
+        tokens.push(decode_pointer_token(part))
+    }
+    .Ok(move tokens)
+}
+
+// Resolve a JSON Pointer path to a copy of the target value.
+pub fn resolve_json_pointer(doc: std.json.Value, tokens: [str]) -> Option<std.json.Value> {
+    let cur = doc.clone()
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        match cur {
+            .Object { .. } => {
+                cur = try { cur.get(tok)? } catch { std.NotFound { .. } => return .None }
+            }
+            .List { .. } => {
+                let idx = std.json.decode<u64>(tok) ?? return .None
+                cur = try { cur.at(idx)? } catch { std.NotFound { .. } => return .None }
+            }
+            _ => return .None,
+        }
+    }
+    .Some(move cur)
+}
+
+// Order-independent structural JSON equality (handles randomized Lua table hash order and int/float 1 == 1.0).
+pub fn json_values_equal(a: std.json.Value, b: std.json.Value, depth: u64 = 0u64) -> bool {
+    if depth > 24u64 { return false }
+    match a {
+        .Null => b.is_null(),
+        .Bool { value: av } => match b { .Bool { value: bv } => av == bv, _ => false },
+        .Str { value: av } => match b { .Str { value: bv } => av == bv, _ => false },
+        .Number { .. } => {
+            if !b.is_number() { return false }
+            if a.as_i64() is .Some(ai) {
+                if b.as_i64() is .Some(bi) { return ai == bi }
+            }
+            if a.as_u64() is .Some(au) {
+                if b.as_u64() is .Some(bu) { return au == bu }
+            }
+            if a.as_f64() is .Some(af) {
+                if b.as_f64() is .Some(bf) { return af == bf }
+            }
+            a.encode() == b.encode()
+        }
+        .List { items: aitems } => match b {
+            .List { items: bitems } => {
+                if aitems.len() != bitems.len() { return false }
+                for i in 0..aitems.len() {
+                    if !json_values_equal(aitems.get(i), bitems.get(i), depth + 1u64) { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+        .Object { keys: akeys, values: avals } => match b {
+            .Object { keys: bkeys, values: bvals } => {
+                if akeys.len() != bkeys.len() { return false }
+                for i in 0..akeys.len() {
+                    let ak = akeys.get(i)
+                    let found = for j in 0..bkeys.len() {
+                        if bkeys.get(j) == ak {
+                            break json_values_equal(avals.get(i), bvals.get(j), depth + 1u64)
+                        }
+                    } else {
+                        false
+                    }
+                    if !found { return false }
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+priv fn patch_recursive(
+    cur: std.json.Value,
+    tokens: [str],
+    depth: u64,
+    op: str,
+    val_opt: Option<std.json.Value>,
+) -> Result<std.json.Value, str> {
+    if depth >= tokens.len() {
+        if op == "replace" {
+            let v = val_opt.clone() ?? return .Err("Patch op 'replace' requires 'value'")
+            return .Ok(move v)
+        }
+        return .Err("Patch op '${op}' is not permitted on document root '' (use 'replace' with 'expected')")
+    }
+    let tok = tokens[depth]
+    let is_leaf = (depth + 1u64) == tokens.len()
+
+    match cur {
+        .Object { keys, values } => {
+            if is_leaf {
+                let obj = std.json.object()
+                let existed = false
+                for i in 0..keys.len() {
+                    let k = keys.get(i)
+                    let v = values.get(i)
+                    if k == tok {
+                        existed = true
+                        if op == "remove" { continue }
+                        if op == "add" {
+                            return .Err("Key '${tok}' already exists; use op='replace' with mandatory 'expected' old value instead of 'add'")
+                        }
+                        if op == "replace" {
+                            match val_opt {
+                                .Some(nv) => obj.push(k, nv),
+                                .None => return .Err("Patch op '${op}' requires 'value'"),
+                            }
+                        } else {
+                            obj.push(k, v)
+                        }
+                    } else {
+                        obj.push(k, v)
+                    }
+                }
+                if !existed {
+                    if op == "add" {
+                        match val_opt {
+                            .Some(nv) => obj.push(tok, nv),
+                            .None => return .Err("Patch op 'add' requires 'value'"),
+                        }
+                    } else {
+                        return .Err("Key '${tok}' not found for op '${op}'")
+                    }
+                }
+                return .Ok(obj.finish())
+            }
+            // Recurse into matching child without touching sibling keys/values!
+            let obj = std.json.object()
+            let found = false
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if k == tok {
+                    found = true
+                    let child = v.clone()
+                    let updated = patch_recursive(child, tokens, depth + 1u64, op, val_opt)?
+                    obj.push(k, updated)
+                } else {
+                    obj.push(k, v)
+                }
+            }
+            if !found { return .Err("Intermediate key '${tok}' not found") }
+            .Ok(obj.finish())
+        }
+        .List { items } => {
+            if is_leaf {
+                let out: Vec<std.json.Value> = []
+                if op == "add" && tok == "-" {
+                    for i in 0..items.len() { out.push(items.get(i).clone()) }
+                    let nv = val_opt.clone() ?? return .Err("Patch op 'add' requires 'value'")
+                    out.push(move nv)
+                    return .Ok(to_json_value(out))
+                }
+                let idx = std.json.decode<u64>(tok) ?? return .Err("Invalid 0-based array index '${tok}'")
+                if op == "add" {
+                    if idx > items.len() { return .Err("Array add index ${idx} out of bounds (len ${items.len()})") }
+                    let nv = val_opt.clone() ?? return .Err("Patch op 'add' requires 'value'")
+                    for i in 0..items.len() {
+                        if i == idx { out.push(nv.clone()) }
+                        out.push(items.get(i).clone())
+                    }
+                    if idx == items.len() { out.push(move nv) }
+                    return .Ok(to_json_value(out))
+                }
+                if idx >= items.len() { return .Err("Array index ${idx} out of bounds (len ${items.len()})") }
+                for i in 0..items.len() {
+                    if i == idx {
+                        if op == "remove" { continue }
+                        match val_opt {
+                            .Some(nv) => out.push(nv.clone()),
+                            .None => return .Err("Patch op '${op}' requires 'value'"),
+                        }
+                    } else {
+                        out.push(items.get(i).clone())
+                    }
+                }
+                return .Ok(to_json_value(out))
+            }
+            let idx = std.json.decode<u64>(tok) ?? return .Err("Invalid intermediate array index '${tok}'")
+            if idx >= items.len() { return .Err("Intermediate array index ${idx} out of bounds") }
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                if i == idx {
+                    let child = items.get(i).clone()
+                    let updated = patch_recursive(child, tokens, depth + 1u64, op, val_opt)?
+                    out.push(move updated)
+                } else {
+                    out.push(items.get(i).clone())
+                }
+            }
+            .Ok(to_json_value(out))
+        }
+        _ => .Err("Cannot traverse scalar value at token '${tok}'"),
+    }
+}
+
+// Apply a sequence of 0-based JSON Pointer patches cleanly on an exact JSON DOM.
+// Enforces:
+// - No `[REDACTED]` marker anywhere in new values.
+// - Mandatory `expected` value verification on every `replace` and `remove`.
+pub fn apply_json_patches(base: std.json.Value, ops: [JsonPatchOp]) -> Result<std.json.Value, str> {
+    if ops.is_empty() { return .Err("Patch list must not be empty") }
+    let cur = base.clone()
+    for i in 0..ops.len() {
+        let p = ops[i]
+        let op = std.text.ascii_lower_str(p.op.trim())
+        if op != "replace" && op != "add" && op != "remove" && op != "test" {
+            return .Err("Unsupported patch op '${p.op}' (allowed: replace, add, remove, test)")
+        }
+        let tokens = parse_json_pointer(p.path)?
+
+        let unwrapped_val: Option<std.json.Value> = match p.value {
+            .Some(v) => {
+                let u = unwrap_lossless_sentinels(v)
+                if json_contains_redacted_marker(u) {
+                    return .Err("Refusing to write literal '[REDACTED]' placeholder at '${p.path}'")
+                }
+                .Some(move u)
+            }
+            .None => .None,
+        }
+
+        if op == "replace" || op == "remove" {
+            let exp_raw = p.expected.clone() ?? return .Err("Patch op '${op}' at '${p.path}' requires 'expected' old value for safety")
+            let exp = unwrap_lossless_sentinels(exp_raw)
+            let actual = resolve_json_pointer(cur, tokens.view_of()) ?? return .Err("Target path '${p.path}' does not exist")
+            if !json_values_equal(actual, exp) {
+                let safe_actual = if tokens.is_empty() {
+                    "<root document omitted>"
+                } else {
+                    truncate_utf8(redact_json_value(actual).encode(), 160u64)
+                }
+                return .Err("EXPECTED_VALUE_MISMATCH at '${p.path}': actual redacted preview=${safe_actual}")
+            }
+        }
+        if op == "test" {
+            let want = unwrapped_val ?? return .Err("Patch op 'test' requires 'value'")
+            let actual = resolve_json_pointer(cur, tokens.view_of()) ?? return .Err("Target path '${p.path}' does not exist")
+            if !json_values_equal(actual, want) {
+                let safe_actual = if tokens.is_empty() {
+                    "<root document omitted>"
+                } else {
+                    truncate_utf8(redact_json_value(actual).encode(), 160u64)
+                }
+                return .Err("TEST_FAILED at '${p.path}': actual redacted preview=${safe_actual}")
+            }
+            continue
+        }
+        cur = patch_recursive(cur, tokens.view_of(), 0u64, op, unwrapped_val)?
+    }
+    .Ok(move cur)
+}
+
+priv fn sanitize_backup_segment(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = std.text.byte(raw, i)
+        if std.text.is_ascii_alnum(b) || b == 95u8 || b == 45u8 {
+            out.push(raw[i..(i + 1u64)])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "default" } else { move out }
+}
+
+pub struct BackupSpec {
+    pub data_dir: str
+    pub site: str
+    pub kind: str
+    pub resource_id: str
+}
+
+priv fn prune_old_backups(obj_dir: str, prefix: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(obj_dir)? } catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let nm = entries[i].name
+        if nm.starts_with(prefix) && nm.ends_with(".json") {
+            names.push(nm.clone())
+        }
+    }
+    if names.len() <= MAX_BACKUPS_PER_OBJECT { return }
+    // Sort lexicographically (wall-ns timestamps sort oldest-first).
+    let n = names.len()
+    for i in 0..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            if names[j] < names[best] { best = j }
+        }
+        if best != i {
+            let tmp = names[i].clone()
+            names[i] = names[best].clone()
+            names[best] = move tmp
+        }
+    }
+    let to_remove = n - MAX_BACKUPS_PER_OBJECT
+    for i in 0..to_remove {
+        try { std.sys.Fs.remove("${obj_dir}/${names[i]}")? } catch { std.sys.IoError { .. } => continue }
+    }
+}
+
+// Atomically write a per-object pre-edit backup JSON file under `<data_dir>/backups/...`
+// and enforce MAX_BACKUPS_PER_OBJECT retention.
+pub fn write_object_backup(
+    spec: BackupSpec,
+    doc: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let s_site = sanitize_backup_segment(spec.site)
+    let s_kind = sanitize_backup_segment(spec.kind)
+    let s_id = sanitize_backup_segment(spec.resource_id)
+    let bdir = "${spec.data_dir}/backups"
+    let site_dir = "${bdir}/${s_site}"
+    let kind_dir = "${site_dir}/${s_kind}"
+    let obj_dir = "${kind_dir}/${s_id}"
+    let dirs = [bdir, site_dir, kind_dir, obj_dir.clone()]
+    for i in 0..dirs.len() {
+        if !std.sys.Fs.exists(dirs[i])? {
+            let created = try { std.sys.Fs.create_dir_mode(dirs[i], 448u32)?; true } catch {
+                std.sys.IoError { kind: .Exists, .. } => false,
+                _ => ?,
+            }
+            if !created && !std.sys.Fs.exists(dirs[i])? {
+                fail std.sys.io(.NotFound, "Backup directory disappeared during creation")
+            }
+        }
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let mono_ns = std.sys.Clock.now()
+    let prefix = "${s_site}_${s_kind}_${s_id}_"
+    let backup_id = "${prefix}${now_ns}_${mono_ns}"
+    let path = "${obj_dir}/${backup_id}.json"
+    let encoded = doc.encode()
+    if encoded.len() > MAX_BACKUP_FILE_BYTES {
+        fail std.sys.io(.Invalid, "Backup payload exceeds 2 MiB safety cap")
+    }
+    let raw_bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(path, raw_bytes.view_of())?
+    prune_old_backups(obj_dir, prefix)
+    move backup_id
+}
+
+pub fn read_object_backup(
+    spec: BackupSpec,
+    backup_id: str,
+) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s_site = sanitize_backup_segment(spec.site)
+    let s_kind = sanitize_backup_segment(spec.kind)
+    let s_id = sanitize_backup_segment(spec.resource_id)
+    let s_bid = sanitize_backup_segment(backup_id)
+    let path = "${spec.data_dir}/backups/${s_site}/${s_kind}/${s_id}/${s_bid}.json"
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BACKUP_FILE_BYTES)?
+    let raw = std.text.from_utf8_slice(data.view_of()) ?? fail std.sys.io(.Invalid, "Non-UTF-8 backup file")
+    std.json.Value.parse(raw) ?? fail std.sys.io(.Invalid, "Malformed JSON backup file")
+}
+
+// Pre-edit validator checking referenced entities/areas/services against live mirror.
+pub struct ValidationReport {
+    pub errors: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+priv fn validate_value_tree(mirror: SiteMirror, v: std.json.Value, mut rep: ValidationReport, depth: u64) {
+    if depth > 24u64 {
+        rep.errors.push("Configuration nesting depth exceeds safety limit (24).")
+        return
+    }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if k == "entity_id" {
+                    if val.as_str() is .Some(eid) {
+                        check_entity_ref(mirror, eid, mut rep)
+                    } else if val is .List { items } {
+                        for j in 0..items.len() {
+                            if items.get(j).as_str() is .Some(eid) { check_entity_ref(mirror, eid, mut rep) }
+                        }
+                    }
+                } else if k == "entities" {
+                    // Scene configs store target entity_ids as keys of `entities: { "light.foo": { ... } }`;
+                    // group helpers and lists can store entity_ids in `entities: ["light.foo"]`.
+                    if val is .Object { keys: ekeys, values: evals } {
+                        for j in 0..ekeys.len() {
+                            check_entity_ref(mirror, ekeys.get(j), mut rep)
+                            validate_value_tree(mirror, evals.get(j), mut rep, depth + 1u64)
+                        }
+                    } else if val is .List { items } {
+                        for j in 0..items.len() {
+                            if items.get(j).as_str() is .Some(eid) {
+                                check_entity_ref(mirror, eid, mut rep)
+                            } else {
+                                validate_value_tree(mirror, items.get(j), mut rep, depth + 1u64)
+                            }
+                        }
+                    } else if val.as_str() is .Some(eid) {
+                        check_entity_ref(mirror, eid, mut rep)
+                    } else {
+                        validate_value_tree(mirror, val, mut rep, depth + 1u64)
+                    }
+                } else if k == "area_id" {
+                    check_area_selector_val(mirror, val, mut rep)
+                } else if k == "floor_id" || k == "label_id" {
+                    check_broad_selector_val(mirror, k, val, mut rep)
+                } else if k == "action" || k == "service" || k == "service_template" {
+                    if val.as_str() is .Some(svc) {
+                        if svc.contains("{{") || svc.contains("{%") {
+                            rep.errors.push("Templated service dispatch in '${k}' is forbidden for safety.")
+                        } else if svc.contains(".") {
+                            let dot = svc.find(".") ?? 0u64
+                            let dom = std.text.ascii_lower_str(svc[0..dot].trim())
+                            let sname = std.text.ascii_lower_str(svc[(dot + 1u64)..svc.len()].trim())
+                            if is_control_service_denied(dom, sname) {
+                                rep.errors.push("Denied service '${svc}' in configuration")
+                            }
+                            if is_domain_excluded(mirror.config.exclusions, dom) {
+                                rep.errors.push("Service domain '${dom}' is excluded on site '${mirror.config.name}'")
+                            }
+                            if dom == "script" && sname != "turn_on" && sname != "turn_off" && sname != "toggle" && sname != "reload" {
+                                if is_entity_excluded(mirror.config.exclusions, "script.${sname}") {
+                                    rep.errors.push("Script 'script.${sname}' is excluded on site '${mirror.config.name}'")
+                                }
+                            }
+                            if sname == "toggle" {
+                                rep.warnings.push("Prefer explicit turn_on/turn_off over '${svc}' in automations for determinism.")
+                            }
+                        } else if k == "service" || k == "service_template" {
+                            rep.errors.push("Service '${svc}' in '${k}' must be a static 'domain.service' identifier.")
+                        }
+                    } else {
+                        // Classic HA automation `action: [ ... ]` list MUST be traversed!
+                        validate_value_tree(mirror, val, mut rep, depth + 1u64)
+                    }
+                } else if k == "device_id" {
+                    check_broad_selector_val(mirror, k, val, mut rep)
+                    rep.warnings.push("Consider entity_id triggers/actions instead of brittle device_id references where possible.")
+                } else {
+                    validate_value_tree(mirror, val, mut rep, depth + 1u64)
+                }
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                validate_value_tree(mirror, items.get(i), mut rep, depth + 1u64)
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn site_has_exclusions(ex: SiteExclusionRules) -> bool {
+    !ex.excluded_domains.is_empty() || !ex.excluded_entities.is_empty() || !ex.excluded_prefixes.is_empty()
+}
+
+priv fn selector_touches_excluded_entity(mirror: SiteMirror, key_name: str, target_val: str) -> bool {
+    if !site_has_exclusions(mirror.config.exclusions) { return false }
+    let want = std.text.ascii_lower_str(target_val.trim())
+    if want.is_empty() { return false }
+    let ekeys = mirror.registry.entities.keys()
+    for i in 0..ekeys.len() {
+        let eid = ekeys[i]
+        if !is_entity_excluded(mirror.config.exclusions, eid) { continue }
+        let ent = mirror.registry.entities.get_view_str(eid) ?? continue
+        if key_name == "device_id" {
+            if ent.device_id is .Some(did) {
+                if std.text.ascii_lower_str(did.trim()) == want { return true }
+            }
+        } else if key_name == "area_id" {
+            if resolve_effective_area(mirror.registry, eid) is .Some(aid) {
+                if std.text.ascii_lower_str(aid.trim()) == want { return true }
+            }
+        } else if key_name == "floor_id" {
+            if resolve_effective_area(mirror.registry, eid) is .Some(aid) {
+                if mirror.registry.areas.get_view_str(aid) is .Some(ar) {
+                    if ar.floor_id is .Some(fid) {
+                        if std.text.ascii_lower_str(fid.trim()) == want { return true }
+                    }
+                }
+            }
+        } else if key_name == "label_id" {
+            for li in 0..ent.labels.len() {
+                if std.text.ascii_lower_str(ent.labels[li].trim()) == want { return true }
+            }
+            if ent.device_id is .Some(did) {
+                if mirror.registry.devices.get_view_str(did) is .Some(dev) {
+                    for li in 0..dev.labels.len() {
+                        if std.text.ascii_lower_str(dev.labels[li].trim()) == want { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn check_area_selector_str(mirror: SiteMirror, raw: str, mut rep: ValidationReport) {
+    let taid = raw.trim()
+    if taid.is_empty() { return }
+    if taid.contains("{{") || taid.contains("{%") {
+        if site_has_exclusions(mirror.config.exclusions) {
+            rep.errors.push("Templated area_id '${taid}' is forbidden on sites with entity/domain exclusions.")
+        }
+        return
+    }
+    if !mirror.registry.areas.contains_str(taid) {
+        rep.errors.push("Unknown area_id '${taid}' on site '${mirror.config.name}'")
+        return
+    }
+    if selector_touches_excluded_entity(mirror, "area_id", taid) {
+        rep.errors.push("Selector area_id='${taid}' covers an excluded entity on site '${mirror.config.name}'; target explicit allowed entity_ids instead.")
+    }
+}
+
+priv fn check_area_selector_val(mirror: SiteMirror, val: std.json.Value, mut rep: ValidationReport) {
+    if val.as_str() is .Some(aid) {
+        check_area_selector_str(mirror, aid, mut rep)
+    } else if val is .List { items } {
+        for j in 0..items.len() {
+            if items.get(j).as_str() is .Some(aid) {
+                check_area_selector_str(mirror, aid, mut rep)
+            }
+        }
+    }
+}
+
+priv fn check_broad_selector_str(mirror: SiteMirror, key_name: str, raw: str, mut rep: ValidationReport) {
+    let t = raw.trim()
+    if t.is_empty() { return }
+    if t.contains("{{") || t.contains("{%") {
+        if site_has_exclusions(mirror.config.exclusions) {
+            rep.errors.push("Templated ${key_name} '${t}' is forbidden on sites with entity/domain exclusions.")
+        }
+        return
+    }
+    if selector_touches_excluded_entity(mirror, key_name, t) {
+        rep.errors.push("Selector ${key_name}='${t}' covers an excluded entity on site '${mirror.config.name}'; target explicit allowed entity_ids instead.")
+    }
+}
+
+priv fn check_broad_selector_val(mirror: SiteMirror, key_name: str, val: std.json.Value, mut rep: ValidationReport) {
+    if val.as_str() is .Some(s) {
+        check_broad_selector_str(mirror, key_name, s, mut rep)
+    } else if val is .List { items } {
+        for j in 0..items.len() {
+            if items.get(j).as_str() is .Some(s) {
+                check_broad_selector_str(mirror, key_name, s, mut rep)
+            }
+        }
+    }
+}
+
+priv fn check_entity_ref(mirror: SiteMirror, eid: str, mut rep: ValidationReport) {
+    let t = eid.trim()
+    if t.is_empty() { return }
+    if t.contains("{{") || t.contains("{%") {
+        if site_has_exclusions(mirror.config.exclusions) {
+            rep.errors.push("Templated entity_id '${t}' is forbidden on sites with entity/domain exclusions.")
+        }
+        return
+    }
+    if is_entity_excluded(mirror.config.exclusions, t) {
+        rep.errors.push("Entity '${t}' is not accessible on site '${mirror.config.name}'")
+        return
+    }
+    if !mirror.live.states.contains_str(t) && !mirror.registry.entities.contains_str(t) {
+        rep.warnings.push("Entity '${t}' was not found in current mirror snapshot (may be offline or newly created).")
+    }
+}
+
+pub fn validate_ha_config_object(mirror: SiteMirror, doc: std.json.Value) -> ValidationReport {
+    let rep = ValidationReport {}
+    validate_value_tree(mirror, doc, mut rep, 0u64)
+    move rep
+}
+
+test "lossless JSON Pointer patch preserves untouched nulls, empty arrays/objects, and 64-bit ints" {
+    let dash = std.json.Value.parse(
+        r#"{"views":[{"title":"Home","cards":[{"type":"entities","title":"Old Title","entities":[],"meta":{},"nullable_opt":null,"big_int":9007199254740993}]}]}"#
+    )?
+    let ops = [
+        JsonPatchOp {
+            op: "replace",
+            path: "/views/0/cards/0/title",
+            expected: .Some(std.json.Value.Str { value: "Old Title" }),
+            value: .Some(std.json.Value.Str { value: "New Title" }),
+        },
+    ]
+    let patched = match apply_json_patches(dash, ops) {
+        .Ok(v) => move v,
+        .Err(_) => fail std.NotFound {},
+    }
+    let enc = patched.encode()
+    assert enc.contains(r#""title":"New Title""#)
+    assert enc.contains(r#""entities":[]"#)
+    assert enc.contains(r#""meta":{}"#)
+    assert enc.contains(r#""nullable_opt":null"#)
+    assert enc.contains(r#""big_int":9007199254740993"#)
+
+    // Wrong expected value MUST fail cleanly!
+    let bad_exp = [
+        JsonPatchOp {
+            op: "replace",
+            path: "/views/0/cards/0/title",
+            expected: .Some(std.json.Value.Str { value: "Wrong Title" }),
+            value: .Some(std.json.Value.Str { value: "X" }),
+        },
+    ]
+    assert apply_json_patches(dash, bad_exp) is .Err(_)
+
+    // Writing [REDACTED] MUST fail cleanly!
+    let red_op = [
+        JsonPatchOp {
+            op: "replace",
+            path: "/views/0/cards/0/title",
+            expected: .Some(std.json.Value.Str { value: "Old Title" }),
+            value: .Some(std.json.Value.Str { value: "[REDACTED]" }),
+        },
+    ]
+    assert apply_json_patches(dash, red_op) is .Err(_)
+
+    // Lossless sentinels unwrap to exact null / [] / {}.
+    let sent = std.json.Value.parse(r#"{"a":{"__ha_sentinel":"null"},"b":{"__ha_sentinel":"array"},"c":{"__ha_sentinel":"object"}}"#)?
+    let unw = unwrap_lossless_sentinels(sent).encode()
+    assert unw.contains(r#""a":null"#) && unw.contains(r#""b":[]"#) && unw.contains(r#""c":{}"#)
+}
+
+test "pre-edit validator blocks Jinja service dispatch, service_template, excluded script.<name>, and Jinja entity_id on excluded sites" {
+    let m_ex = SiteMirror {
+        config: SiteConfig {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            token: "",
+            policy: .FullEdit,
+            exclusions: parse_exclusion_rules("lock", "script.secret_unlock")?,
+        },
+    }
+    let j1 = std.json.Value.parse(r#"{"actions":[{"action":"{{ 'hassio' ~ '.' ~ 'host_reboot' }}"}]}"#)?
+    assert !validate_ha_config_object(m_ex, j1).errors.is_empty()
+
+    let j2 = std.json.Value.parse(r#"{"action":[{"service_template":"hassio.host_reboot"}]}"#)?
+    assert !validate_ha_config_object(m_ex, j2).errors.is_empty()
+
+    let j3 = std.json.Value.parse(r#"{"actions":[{"action":"script.secret_unlock"}]}"#)?
+    assert !validate_ha_config_object(m_ex, j3).errors.is_empty()
+
+    let j4 = std.json.Value.parse(r#"{"actions":[{"action":"light.turn_on","target":{"entity_id":"{{ 'lock.front' }}"}}]}"#)?
+    assert !validate_ha_config_object(m_ex, j4).errors.is_empty()
+
+    // Concrete area/device/floor/label selectors covering an excluded entity MUST fail validation!
+    apply_areas_json(mut m_ex.registry, std.json.Value.parse(r#"[{"area_id":"office","name":"Office","floor_id":"upstairs"}]"#)?)
+    apply_entities_json(mut m_ex.registry, std.json.Value.parse(r#"[{"entity_id":"lock.office_safe","name":"Safe","area_id":"office","device_id":"dev_safe","labels":["sec"]}]"#)?)
+    let j4a = std.json.Value.parse(r#"{"actions":[{"action":"homeassistant.turn_on","target":{"area_id":"office"}}]}"#)?
+    assert !validate_ha_config_object(m_ex, j4a).errors.is_empty()
+    let j4b = std.json.Value.parse(r#"{"actions":[{"action":"homeassistant.turn_on","target":{"floor_id":"upstairs"}}]}"#)?
+    assert !validate_ha_config_object(m_ex, j4b).errors.is_empty()
+    let j4c = std.json.Value.parse(r#"{"actions":[{"action":"homeassistant.turn_on","target":{"label_id":"sec"}}]}"#)?
+    assert !validate_ha_config_object(m_ex, j4c).errors.is_empty()
+    let j4d = std.json.Value.parse(r#"{"actions":[{"action":"homeassistant.turn_on","target":{"device_id":"dev_safe"}}]}"#)?
+    assert !validate_ha_config_object(m_ex, j4d).errors.is_empty()
+
+    // Sites with zero exclusions still allow Jinja entity_id and area_id templates!
+    let m_open = SiteMirror {
+        config: SiteConfig {
+            name: "open",
+            url: "http://192.0.2.11:8123",
+            token: "",
+            policy: .FullEdit,
+            exclusions: SiteExclusionRules {},
+        },
+    }
+    let j5 = std.json.Value.parse(r#"{"actions":[{"action":"light.turn_on","target":{"entity_id":"{{ target_light }}","area_id":"{{ target_area }}"}}]}"#)?
+    assert validate_ha_config_object(m_open, j5).errors.is_empty()
+}
+
+test "atomic object backup writes and restores cleanly" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir_mode("/data", 448u32)?
+            let spec = BackupSpec { data_dir: "/data", site: "home", kind: "automation", resource_id: "bench_auto" }
+            let doc = std.json.Value.parse(r#"{"id":"bench_auto","alias":"Bench Auto"}"#)?
+            let bid = write_object_backup(spec, doc)?
+            let restored = read_object_backup(spec, bid)?
+            assert restored.encode().contains("Bench Auto")
+        }
+    }
+}

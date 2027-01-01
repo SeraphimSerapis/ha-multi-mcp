@@ -1,0 +1,33 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "HA Multi MCP Bridge",
+        "description": "Register admin-only WebSocket commands for safe YAML inspection, optional raw YAML patching, and bounded Supervisor journal logs.",
+        "data": {
+          "allow_file_edits": "Allow YAML file edits"
+        },
+        "data_description": {
+          "allow_file_edits": "Disabled by default. When enabled, admin WebSocket clients can apply validated raw-text patches to allowlisted YAML files."
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Already configured. Only a single configuration is possible."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "HA Multi MCP Bridge options",
+        "description": "Control whether admin WebSocket clients may patch allowlisted YAML files.",
+        "data": {
+          "allow_file_edits": "Allow YAML file edits"
+        },
+        "data_description": {
+          "allow_file_edits": "Disabled by default. UI-managed files (automations.yaml, scripts.yaml, scenes.yaml), secrets.yaml, .storage, and dangerous keys always remain blocked."
+        }
+      }
+    }
+  }
+}

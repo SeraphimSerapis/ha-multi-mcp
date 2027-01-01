@@ -1,0 +1,158 @@
+namespace hamulti
+
+// Strict pre-handler HTTP security checks run before auth and MCP dispatch:
+// - Rejects bare CR or bare LF smuggling, obs-fold leading whitespace, and pre-colon whitespace.
+// - Validates RFC 9110 tchar header field names strictly.
+// - Rejects duplicate singleton security/protocol headers.
+// - Rejects ANY Origin header upfront (including empty or "null") since browser origins are disallowed.
+// - Enforces strict case-insensitive exact Host allowlist (ignoring X-Forwarded-*).
+
+priv fn is_singleton_header(lower_name: str) -> bool {
+    match lower_name {
+        "host" | "authorization" | "origin" | "mcp-session-id" |
+        "mcp-protocol-version" | "mcp-method" | "mcp-name" |
+        "content-length" | "content-type" | "transfer-encoding" => true,
+        _ => false,
+    }
+}
+
+priv fn is_rfc9110_tchar(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) { return true }
+    match b {
+        33u8 | 35u8 | 36u8 | 37u8 | 38u8 | 39u8 | 42u8 | 43u8 | 45u8 | 46u8 | 94u8 | 95u8 | 96u8 | 124u8 | 126u8 => true,
+        _ => false,
+    }
+}
+
+pub enum HeaderGuardError {
+    BadRequest(str)
+    ForbiddenOrigin(str)
+}
+
+// Inspect raw header lines slice ("Name: Value\r\n...") with strict RFC 9112 line framing.
+pub fn validate_raw_headers(raw_headers: str) -> Option<HeaderGuardError> {
+    // Reject bare \r or bare \n anywhere in header block (prevents line-splitting differentials).
+    let i: u64 = 0u64
+    while i < raw_headers.len() {
+        let b = std.text.byte(raw_headers, i)
+        if b == 13u8 {
+            if i + 1u64 >= raw_headers.len() || std.text.byte(raw_headers, i + 1u64) != 10u8 {
+                return .Some(.BadRequest("Bare CR in HTTP headers"))
+            }
+            i += 2u64
+            continue
+        }
+        if b == 10u8 {
+            return .Some(.BadRequest("Bare LF in HTTP headers"))
+        }
+        i += 1u64
+    }
+
+    let seen: Vec<str> = []
+    let saw_host = false
+    let saw_cl = false
+    let saw_te = false
+    for line in raw_headers.split("\r\n") {
+        if line.is_empty() { continue }
+        // Reject obs-fold leading whitespace (RFC 9112 §5.2).
+        let first = std.text.byte(line, 0u64)
+        if first == 32u8 || first == 9u8 {
+            return .Some(.BadRequest("Obs-fold whitespace in HTTP header"))
+        }
+        let colon = line.find(":") ?? return .Some(.BadRequest("Malformed HTTP header line"))
+        if colon == 0u64 {
+            return .Some(.BadRequest("Empty HTTP header name"))
+        }
+        let raw_name = line[0..colon].clone()
+        // Strict RFC 9110 tchar check (also forbids any whitespace before ':').
+        for k in 0..raw_name.len() {
+            if !is_rfc9110_tchar(std.text.byte(raw_name, k)) {
+                return .Some(.BadRequest("Invalid character in HTTP header name"))
+            }
+        }
+        let name = std.text.ascii_lower_str(raw_name)
+        if name == "host" { saw_host = true }
+        if name == "content-length" {
+            saw_cl = true
+            let cl_val = line[(colon + 1u64)..line.len()].trim()
+            if cl_val.is_empty() {
+                return .Some(.BadRequest("Empty Content-Length header"))
+            }
+            for k in 0..cl_val.len() {
+                if !std.text.is_ascii_digit(std.text.byte(cl_val, k)) {
+                    return .Some(.BadRequest("Invalid non-numeric Content-Length header"))
+                }
+            }
+        }
+        if name == "transfer-encoding" { saw_te = true }
+        if name == "origin" {
+            return .Some(.ForbiddenOrigin("Browser Origin header is not permitted"))
+        }
+        if is_singleton_header(name) {
+            let dup = for j in 0..seen.len() {
+                if seen[j] == name { break true }
+            } else {
+                false
+            }
+            if dup {
+                return .Some(.BadRequest("Duplicate singleton header: ${name}"))
+            }
+            seen.push(move name)
+        }
+    }
+    if saw_cl && saw_te {
+        return .Some(.BadRequest("Ambiguous request containing both Content-Length and Transfer-Encoding"))
+    }
+    if !saw_host {
+        return .Some(.BadRequest("Missing Host header"))
+    }
+    .None
+}
+
+pub fn validate_http_request_headers(req: http.Request) -> Option<HeaderGuardError> {
+    let span = req.head.headers
+    let rx = req.rx.view_of()
+    // Overflow-safe bounds check.
+    let off = span.off.to_u64()
+    let slen = span.len.to_u64()
+    if off > rx.len() || slen > rx.len() - off {
+        return .Some(.BadRequest("Invalid header span"))
+    }
+    let slice = rx[off..(off + slen)]
+    let text = std.text.from_utf8_slice(slice) ?? return .Some(.BadRequest("Non-UTF-8 HTTP headers"))
+    validate_raw_headers(text)
+}
+
+pub fn host_matches_allowlist(host_header: str, allowed_hosts: [str]) -> bool {
+    let h = std.text.ascii_lower_str(host_header.trim())
+    if h.is_empty() { return false }
+    for i in 0..allowed_hosts.len() {
+        if std.text.ascii_lower_str(allowed_hosts[i].trim()) == h {
+            return true
+        }
+    }
+    false
+}
+
+test "validate_raw_headers catches bare LF, obs-fold, pre-colon space, Origin, and duplicates" {
+    assert validate_raw_headers("Host: ha-multi-mcp:8765\r\nAuthorization: Bearer abc\r\n").is_none()
+    assert validate_raw_headers("Authorization: Bearer abc\r\n") is .Some(.BadRequest(_))
+    assert validate_raw_headers("Host: a\r\nHost: b\r\n") is .Some(.BadRequest(_))
+    assert validate_raw_headers("Host: a\r\nAuthorization: Bearer 1\r\nauthorization: Bearer 2\r\n") is .Some(.BadRequest(_))
+    assert validate_raw_headers("Host: a\r\nMcp-Session-Id: s1\r\nMCP-Session-ID: s2\r\n") is .Some(.BadRequest(_))
+    assert validate_raw_headers("Host: a\nAuthorization: Bearer 1\nAuthorization: Bearer 2\r\n") is .Some(.BadRequest(_))
+    assert validate_raw_headers("Host : evil\r\n") is .Some(.BadRequest(_))
+    assert validate_raw_headers("Host: a\r\n obs-fold: x\r\n") is .Some(.BadRequest(_))
+    assert validate_raw_headers("Host: a\r\nOrigin: \r\n") is .Some(.ForbiddenOrigin(_))
+    assert validate_raw_headers("Host: a\r\nOrigin: https://evil.example\r\n") is .Some(.ForbiddenOrigin(_))
+    assert validate_raw_headers("Host: ha-multi-mcp:8765\r\nAccept: application/json\r\nAccept: text/event-stream\r\n").is_none()
+}
+
+test "host_matches_allowlist is case-insensitive and exact" {
+    let hosts: Vec<str> = ["ha-multi-mcp", "ha-multi-mcp:8765", "127.0.0.1:18765"]
+    assert host_matches_allowlist("ha-multi-mcp:8765", hosts.view_of())
+    assert host_matches_allowlist("HA-MULTI-MCP:8765", hosts.view_of())
+    assert !host_matches_allowlist("evil.example", hosts.view_of())
+    assert !host_matches_allowlist("ha-multi-mcp:9999", hosts.view_of())
+    assert !host_matches_allowlist("", hosts.view_of())
+}

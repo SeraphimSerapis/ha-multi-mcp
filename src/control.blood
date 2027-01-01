@@ -1,0 +1,870 @@
+namespace hamulti
+
+// Slice 4: Scoped device control (`ha_control`) with Lua-proposes / host-executes,
+// target expansion (area/floor/label/device -> entity_ids), exclusion & denylist enforcement,
+// durable fsync journal, and pre-registered WS state confirmation waiter.
+
+pub const MAX_CONTROL_BATCH: u64 = 8u64
+pub const MAX_EXPANDED_TARGETS: u64 = 25u64
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5_000u64
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 15_000u64
+
+priv const CONTROL_LUA_PRELUDE: str = r#"
+ha = {
+  power = function(args) return __ha_propose("power", args or {}) end,
+  call = function(args) return __ha_propose("call", args or {}) end,
+}
+"#
+
+@derive(std.Json)
+pub struct PlannedControlCall {
+    pub domain: str
+    pub service: str
+    pub entity_ids: Vec<str> = []
+    pub service_data_json: str = "{}"
+    pub wait: bool = true
+    pub expected_state: Option<str> = .None
+    pub timeout_ms: u64 = DEFAULT_WAIT_TIMEOUT_MS
+    pub non_idempotent: bool = false
+}
+
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..32u64 {
+        let b = digest[i]
+        let hi = ((b >> 4u8) & 0x0fu8).to_u64()
+        let lo = (b & 0x0fu8).to_u64()
+        out.push(hex[hi..(hi + 1u64)])
+        out.push(hex[lo..(lo + 1u64)])
+    }
+    move out
+}
+
+priv fn push_unique_str(mut vec: Vec<str>, val: str) {
+    let found = for i in 0..vec.len() {
+        if vec[i] == val { break true }
+    } else {
+        false
+    }
+    if !found { vec.push(val.clone()) }
+}
+
+priv fn extract_str_or_list(v: lua.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Str(_) => {
+            if v.to_str() is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() { out.push(t.clone()) }
+            }
+        }
+        .Table(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].value.to_str() is .Some(s) {
+                    let t = s.trim()
+                    if !t.is_empty() { out.push(t.clone()) }
+                }
+            }
+        }
+        _ => (),
+    }
+    move out
+}
+
+priv fn is_binary_power_domain(domain: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
+    match d {
+        "light" | "switch" | "fan" | "input_boolean" | "automation" | "humidifier" | "siren" => true,
+        _ => false,
+    }
+}
+
+priv fn collect_service_data_entities(v: std.json.Value, mut out: Vec<str>, depth: u64 = 0u64) -> Result<(), str> {
+    if depth > 12u64 {
+        return .Err("service_data nesting depth exceeds safety limit (12)")
+    }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if k == "entities" {
+                    match val {
+                        .Object { keys: ekeys, .. } => {
+                            for j in 0..ekeys.len() { push_unique_str(mut out, ekeys.get(j)) }
+                        }
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if items.get(j).as_str() is .Some(s) { push_unique_str(mut out, s) }
+                            }
+                        }
+                        .Str { value } => push_unique_str(mut out, value),
+                        _ => (),
+                    }
+                } else if k == "entity_id" {
+                    match val {
+                        .Str { value } => push_unique_str(mut out, value),
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                if items.get(j).as_str() is .Some(s) { push_unique_str(mut out, s) }
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                collect_service_data_entities(val, mut out, depth + 1u64)?
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                collect_service_data_entities(items.get(i), mut out, depth + 1u64)?
+            }
+        }
+        _ => (),
+    }
+    .Ok(())
+}
+
+priv fn strip_target_keys_from_service_data(data_json_raw: str) -> str {
+    let v = std.json.Value.parse(data_json_raw) ?? return "{}"
+    match v {
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if k == "entity_id" || k == "area_id" || k == "floor_id" || k == "label_id" || k == "device_id" {
+                    continue
+                }
+                obj.push(k, values.get(i))
+            }
+            obj.finish().encode()
+        }
+        _ => "{}",
+    }
+}
+
+// Expand explicit entity_ids, areas, floors, labels, and devices against the site's mirror.
+// Returns .Err if domain is excluded, ANY referenced entity is invalid/excluded, selector matches 0, or cap exceeded.
+pub fn expand_control_targets(
+    mirror: SiteMirror,
+    domain: str,
+    raw_entities: [str],
+    area_ids: [str],
+    floor_ids: [str],
+    label_ids: [str],
+    device_ids: [str],
+) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let dom_lower = std.text.ascii_lower_str(domain.trim())
+    if !dom_lower.is_empty() && dom_lower != "homeassistant" && is_domain_excluded(mirror.config.exclusions, dom_lower) {
+        return .Err("Domain '${dom_lower}' is not accessible on site '${mirror.config.name}'.")
+    }
+
+    for i in 0..raw_entities.len() {
+        let eid = std.text.ascii_lower_str(raw_entities[i].trim())
+        if eid.is_empty() { continue }
+        if is_entity_excluded(mirror.config.exclusions, eid) {
+            return .Err("Entity '${eid}' was not found on site '${mirror.config.name}'.")
+        }
+        push_unique_str(mut out, eid)
+    }
+
+    let has_selector = !area_ids.is_empty() || !floor_ids.is_empty() || !label_ids.is_empty() || !device_ids.is_empty()
+    if has_selector {
+        for i in 0..mirror.registry.search_index.len() {
+            let rec = mirror.registry.search_index[i]
+            if rec.disabled { continue }
+            if !dom_lower.is_empty() && dom_lower != "homeassistant" && rec.domain != dom_lower {
+                continue
+            }
+            let matched_area = for j in 0..area_ids.len() {
+                let a = std.text.ascii_lower_str(area_ids[j].trim())
+                if rec.area_id_lower == a || rec.area_lower == a { break true }
+            } else {
+                false
+            }
+            let matched_floor = for j in 0..floor_ids.len() {
+                if rec.floor_id_lower == std.text.ascii_lower_str(floor_ids[j].trim()) { break true }
+            } else {
+                false
+            }
+            let matched_dev = for j in 0..device_ids.len() {
+                if rec.device_id_lower == std.text.ascii_lower_str(device_ids[j].trim()) { break true }
+            } else {
+                false
+            }
+            let matched_lbl = for j in 0..label_ids.len() {
+                let want = std.text.ascii_lower_str(label_ids[j].trim())
+                let hit = for k in 0..rec.labels_lower.len() {
+                    if rec.labels_lower[k] == want { break true }
+                } else {
+                    false
+                }
+                if hit { break true }
+            } else {
+                false
+            }
+            if matched_area || matched_floor || matched_dev || matched_lbl {
+                if is_entity_excluded(mirror.config.exclusions, rec.entity_id) { continue }
+                push_unique_str(mut out, rec.entity_id)
+                if out.len() > MAX_EXPANDED_TARGETS {
+                    return .Err("Expanded target count exceeds safety cap of ${MAX_EXPANDED_TARGETS} entities.")
+                }
+            }
+        }
+        if out.is_empty() {
+            return .Err("Target selector matched 0 visible entities on site '${mirror.config.name}'.")
+        }
+    }
+    if out.len() > MAX_EXPANDED_TARGETS {
+        return .Err("Expanded target count exceeds safety cap of ${MAX_EXPANDED_TARGETS} entities.")
+    }
+    .Ok(move out)
+}
+
+priv layer ControlPlanHost(
+    plan: std.sync.Shared<std.sync.Mutex<Vec<PlannedControlCall>>>,
+    mirror_snap: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+): lua.Host {
+    let proposals: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn print(_line: str) {}
+
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name != "__ha_propose" {
+            fail lua.Error.host("Unknown host function '${name}'")
+        }
+        let prev = proposals.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        if prev >= MAX_CONTROL_BATCH {
+            fail lua.Error { kind: .Limit, message: "ha_control batch cap (${MAX_CONTROL_BATCH}) exceeded" }
+        }
+        if args.len() < 2u64 {
+            fail lua.Error.host("__ha_propose requires (op, args)")
+        }
+        let op = args[0].to_str() ?? fail lua.Error.host("Control op must be a string")
+        let tbl = args[1].clone()
+
+        let domain = ""
+        let service = ""
+        let raw_entities: Vec<str> = []
+        let area_ids: Vec<str> = []
+        let floor_ids: Vec<str> = []
+        let label_ids: Vec<str> = []
+        let device_ids: Vec<str> = []
+        let data_json = "{}"
+        let wait = lua_table_bool(tbl, "wait") ?? true
+        let expected_state: Option<str> = .None
+        let req_timeout = lua_table_u64(tbl, "timeout_ms") ?? DEFAULT_WAIT_TIMEOUT_MS
+        let timeout_ms = if req_timeout < 500u64 { 500u64 } else if req_timeout > MAX_WAIT_TIMEOUT_MS { MAX_WAIT_TIMEOUT_MS } else { req_timeout }
+
+        if op == "power" {
+            let id = lua_table_str(tbl, "id") ?? (lua_table_str(tbl, "entity_id") ?? fail lua.Error.host("ha.power requires 'id'"))
+            let power = std.text.ascii_lower_str((lua_table_str(tbl, "power") ?? fail lua.Error.host("ha.power requires power='on'|'off'")).trim())
+            if power != "on" && power != "off" {
+                fail lua.Error.host("ha.power requires power='on' or 'off' (avoid toggle)")
+            }
+            let dom = entity_domain(id)
+            if dom.is_empty() { fail lua.Error.host("Invalid entity_id '${id}'") }
+            domain = move dom
+            service = if power == "on" { "turn_on" } else { "turn_off" }
+            raw_entities.push(move id)
+            expected_state = .Some(move power)
+        } else if op == "call" {
+            let full_svc = lua_table_str(tbl, "service") ?? fail lua.Error.host("ha.call requires 'service' (e.g. 'light.turn_on')")
+            let dot = full_svc.find(".") ?? fail lua.Error.host("service must be 'domain.service'")
+            domain = std.text.ascii_lower_str(full_svc[0..dot].trim())
+            service = std.text.ascii_lower_str(full_svc[(dot + 1u64)..full_svc.len()].trim())
+            if tbl.get_view("data") is .Some(dv) {
+                if dv.get_view("entity_id") is .Some(ev) {
+                    let more = extract_str_or_list(ev.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut raw_entities, more[j]) }
+                }
+                if dv.get_view("area_id") is .Some(v) {
+                    let more = extract_str_or_list(v.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut area_ids, more[j]) }
+                }
+                if dv.get_view("floor_id") is .Some(v) {
+                    let more = extract_str_or_list(v.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut floor_ids, more[j]) }
+                }
+                if dv.get_view("label_id") is .Some(v) {
+                    let more = extract_str_or_list(v.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut label_ids, more[j]) }
+                }
+                if dv.get_view("device_id") is .Some(v) {
+                    let more = extract_str_or_list(v.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut device_ids, more[j]) }
+                }
+                data_json = strip_target_keys_from_service_data(lua_to_json_str(dv.to_owned())?)
+            }
+            if tbl.get_view("target") is .Some(tv) {
+                if tv.get_view("entity_id") is .Some(v) {
+                    let more = extract_str_or_list(v.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut raw_entities, more[j]) }
+                }
+                if tv.get_view("area_id") is .Some(v) {
+                    let more = extract_str_or_list(v.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut area_ids, more[j]) }
+                }
+                if tv.get_view("floor_id") is .Some(v) {
+                    let more = extract_str_or_list(v.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut floor_ids, more[j]) }
+                }
+                if tv.get_view("label_id") is .Some(v) {
+                    let more = extract_str_or_list(v.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut label_ids, more[j]) }
+                }
+                if tv.get_view("device_id") is .Some(v) {
+                    let more = extract_str_or_list(v.to_owned())
+                    for j in 0..more.len() { push_unique_str(mut device_ids, more[j]) }
+                }
+            }
+            // Respect explicit expect_state/expected_state FIRST; only default turn_on/turn_off on binary domains.
+            let exp_a = lua_table_str(tbl, "expect_state")
+            let exp_b = if exp_a.is_some() { exp_a } else { lua_table_str(tbl, "expected_state") }
+            if exp_b is .Some(es) {
+                expected_state = .Some(move es)
+            } else if is_binary_power_domain(domain) {
+                if service == "turn_on" { expected_state = .Some("on") }
+                else if service == "turn_off" { expected_state = .Some("off") }
+            }
+        } else {
+            fail lua.Error.host("Unknown ha_control op '${op}'")
+        }
+
+        if is_control_service_denied(domain, service) {
+            fail lua.Error.host("Service '${domain}.${service}' is denied by ha_control safety policy.")
+        }
+
+        // Direct script invocation (e.g. script.secret_action) MUST check entity exclusions on script.<service>.
+        let script_check_err = std.sync.Shared.with_mutex<SiteMirror, Option<str>>(mirror_snap) { m =>
+            if domain == "script" && service != "turn_on" && service != "turn_off" && service != "toggle" && service != "reload" {
+                let sc_eid = "script.${service}"
+                if is_entity_excluded(m.config.exclusions, sc_eid) {
+                    return .Some("Entity '${sc_eid}' was not found on site '${m.config.name}'.")
+                }
+            }
+            .None
+        }
+        if script_check_err is .Some(msg) { fail lua.Error.host(msg) }
+
+        // Inspect service_data for embedded entity maps/lists (e.g. `scene.apply` `data.entities`)
+        // and enforce site exclusions + non-idempotent target caps without corrupting service_data schemas.
+        let data_entities: Vec<str> = []
+        if data_json != "{}" && !data_json.is_empty() {
+            let dval = std.json.Value.parse(data_json) ?? std.json.Value.Null
+            match collect_service_data_entities(dval, mut data_entities) {
+                .Ok(()) => (),
+                .Err(msg) => fail lua.Error.host(msg),
+            }
+        }
+
+        let expanded = std.sync.Shared.with_mutex<SiteMirror, Result<(Vec<str>, bool), str>>(mirror_snap) { m =>
+            let targets = match expand_control_targets(
+                m,
+                domain,
+                raw_entities.view_of(),
+                area_ids.view_of(),
+                floor_ids.view_of(),
+                label_ids.view_of(),
+                device_ids.view_of(),
+            ) {
+                .Ok(v) => move v,
+                .Err(msg) => return .Err(move msg),
+            }
+            let any_data_non_idemp = false
+            for j in 0..data_entities.len() {
+                let deid = std.text.ascii_lower_str(data_entities[j].trim())
+                if deid.is_empty() { continue }
+                if is_entity_excluded(m.config.exclusions, deid) {
+                    return .Err("Entity '${deid}' in service_data was not found on site '${m.config.name}'.")
+                }
+                if is_non_idempotent_domain(entity_domain(deid)) {
+                    any_data_non_idemp = true
+                }
+            }
+            if data_entities.len() > MAX_EXPANDED_TARGETS {
+                return .Err("Entity count in service_data exceeds safety cap of ${MAX_EXPANDED_TARGETS} entities.")
+            }
+            let combined_count = targets.len() + data_entities.len()
+            if (is_non_idempotent_service(domain, service) || any_data_non_idemp) && combined_count > 1u64 {
+                return .Err("Non-idempotent service '${domain}.${service}' is capped to 1 target entity per call (matched ${combined_count}).")
+            }
+            .Ok((move targets, any_data_non_idemp))
+        }
+        let (target_eids, data_non_idemp) = match move expanded {
+            .Ok(pair) => move pair,
+            .Err(msg) => fail lua.Error.host(msg),
+        }
+        // Check non-idempotency on BOTH service domain AND every expanded target/data entity's domain
+        // (prevents homeassistant.turn_on and scene.apply from bypassing non-idempotent 1-target/1-call caps).
+        let target_non_idemp = data_non_idemp || for k in 0..target_eids.len() {
+            if is_non_idempotent_domain(entity_domain(target_eids[k])) { break true }
+        } else {
+            false
+        }
+        let non_idemp = is_non_idempotent_service(domain, service) || target_non_idemp
+
+        let step_num = std.sync.Shared.with_mutex<Vec<PlannedControlCall>, u64>(plan) { mut p =>
+            p.push(PlannedControlCall {
+                domain: domain.clone(),
+                service: service.clone(),
+                entity_ids: target_eids.clone(),
+                service_data_json: move data_json,
+                wait,
+                expected_state: move expected_state,
+                timeout_ms,
+                non_idempotent: non_idemp,
+            })
+            p.len()
+        }
+        let ret = std.json.object()
+        ret.push("planned_step", std.json.Value.from_u64(step_num))
+        ret.push("service", std.json.Value.Str { value: "${domain}.${service}" })
+        ret.push("targets", to_json_value(target_eids))
+        [json_to_lua(ret.finish())?]
+    }
+}
+
+// Validate a complete proposed plan before journaling or dispatching anything.
+pub fn validate_control_plan(plan: [PlannedControlCall]) -> Result<(), str> {
+    if plan.is_empty() {
+        return .Err("ha_control script proposed zero service calls. Call ha.power{...} or ha.call{...}.")
+    }
+    if plan.len() > MAX_CONTROL_BATCH {
+        return .Err("ha_control batch exceeds max ${MAX_CONTROL_BATCH} calls.")
+    }
+    let has_non_idempotent = false
+    for i in 0..plan.len() {
+        let step = plan[i]
+        if is_control_service_denied(step.domain, step.service) {
+            return .Err("Service '${step.domain}.${step.service}' is denied by policy.")
+        }
+        if step.non_idempotent {
+            has_non_idempotent = true
+            if step.entity_ids.len() > 1u64 {
+                return .Err("Non-idempotent service '${step.domain}.${step.service}' is capped to 1 target entity per call.")
+            }
+        }
+    }
+    if has_non_idempotent && plan.len() > 1u64 {
+        return .Err("Non-idempotent calls (toggle/lock/cover/script/scene/button) cannot be batched; run 1 per ha_control call.")
+    }
+    .Ok(())
+}
+
+// Execute a single planned service call on HA WS with pre-registered `subscribe_entities`
+// state confirmation when `wait == true` and `expected_state` is present.
+priv fn dispatch_single_control_step(
+    ep: HaEndpoint,
+    mirror: SiteMirror,
+    step: PlannedControlCall,
+    allow_fast_path: bool,
+    wait_budget_ms: u64,
+) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let res_obj = std.json.object()
+    res_obj.push("service", std.json.Value.Str { value: "${step.domain}.${step.service}" })
+    res_obj.push("targets", to_json_value(step.entity_ids.clone()))
+
+    // Fast path: pure power on/off already satisfied in a READY live mirror (step 0 only).
+    if allow_fast_path && mirror.registry.mirror_status == "ready" && step.service_data_json == "{}" && !step.entity_ids.is_empty() {
+        if step.expected_state is .Some(exp) {
+            let all_match = for i in 0..step.entity_ids.len() {
+                let st = mirror.live.states.get_view_str(step.entity_ids[i]) ?? break false
+                if st.state != exp { break false }
+            } else {
+                true
+            }
+            if all_match {
+                res_obj.push("outcome", std.json.Value.Str { value: "already_satisfied" })
+                res_obj.push("expected_state", std.json.Value.Str { value: exp.clone() })
+                return res_obj.finish()
+            }
+        }
+    }
+
+    if ep.token.is_empty() {
+        res_obj.push("outcome", std.json.Value.Str { value: "failed" })
+        res_obj.push("error", std.json.Value.Str { value: "No HA access token configured for this site." })
+        return res_obj.finish()
+    }
+    let ws_url = http_to_ws_url(ep.url) ?? {
+        res_obj.push("outcome", std.json.Value.Str { value: "failed" })
+        res_obj.push("error", std.json.Value.Str { value: "Invalid HA URL." })
+        return res_obj.finish()
+    }
+
+    let conn = try { http.WsConn.connect(ws_url, [], .None, ha_ws_dial_config(5_000u64))? } catch {
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => {
+            res_obj.push("outcome", std.json.Value.Str { value: "failed" })
+            res_obj.push("error", std.json.Value.Str { value: "Failed to connect to HA WebSocket." })
+            return res_obj.finish()
+        }
+    }
+    defer conn.abort()
+
+    let deadline = std.sys.Clock.now() + (step.timeout_ms * 1_000_000u64) + 3_000_000_000u64
+    match ws_authenticate(mut conn, ep.token, deadline) {
+        .Ok(_) => (),
+        .AuthInvalid(msg) => {
+            res_obj.push("outcome", std.json.Value.Str { value: "failed" })
+            res_obj.push("error", std.json.Value.Str { value: "HA_AUTH_INVALID: ${redact_error_message(msg)}" })
+            return res_obj.finish()
+        }
+        .Transient(msg) => {
+            res_obj.push("outcome", std.json.Value.Str { value: "failed" })
+            res_obj.push("error", std.json.Value.Str { value: redact_error_message(msg) })
+            return res_obj.finish()
+        }
+    }
+
+    let want_wait = step.wait && step.expected_state.is_some() && !step.entity_ids.is_empty()
+    // Pre-register subscribe_entities waiter BEFORE sending call_service!
+    if want_wait {
+        let sub_cmd = "{\"id\":1,\"type\":\"subscribe_entities\",\"entity_ids\":${std.json.encode(step.entity_ids)}}"
+        try { conn.send_text(sub_cmd, deadline)? } catch {
+            http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => {
+                res_obj.push("outcome", std.json.Value.Str { value: "failed" })
+                res_obj.push("error", std.json.Value.Str { value: "Failed to register state waiter." })
+                return res_obj.finish()
+            }
+        }
+    }
+
+    // Build clean call_service WS command.
+    let target_clause = if !step.entity_ids.is_empty() {
+        ",\"target\":{\"entity_id\":${std.json.encode(step.entity_ids)}}"
+    } else {
+        ""
+    }
+    let data_clause = if step.service_data_json != "{}" && !step.service_data_json.is_empty() {
+        ",\"service_data\":${step.service_data_json}"
+    } else {
+        ""
+    }
+    let call_cmd = "{\"id\":2,\"type\":\"call_service\",\"domain\":${std.json.encode(step.domain)},\"service\":${std.json.encode(step.service)}${data_clause}${target_clause}}"
+    try { conn.send_text(call_cmd, deadline)? } catch {
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => {
+            res_obj.push("outcome", std.json.Value.Str { value: "outcome_unknown" })
+            res_obj.push("error", std.json.Value.Str { value: "Connection failed while sending call_service." })
+            return res_obj.finish()
+        }
+    }
+
+    let effective_wait_ms = if step.timeout_ms < wait_budget_ms { step.timeout_ms } else { wait_budget_ms }
+    let call_accepted = false
+    let sub_failed = false
+    let confirmed_map = std.Map.new<str, str>()
+    let wait_deadline = std.sys.Clock.now() + (effective_wait_ms * 1_000_000u64)
+
+    while std.sys.Clock.now() < wait_deadline {
+        let rem_deadline = std.sys.Clock.now() + 500_000_000u64
+        let ev_res = try { conn.next_event(rem_deadline)? } catch {
+            http.WsConnError.Transport(.Timeout {}) => continue,
+            http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => break,
+        }
+        match ev_res {
+            .Some(.Message(.Text(text))) => {
+                let msg = std.json.Value.parse(text) ?? continue
+                let mtype = json_str_field(msg, "type") ?? ""
+                let mid: u64 = match msg.get_view("id") {
+                    .Some(v) => v.as_u64() ?? 0u64,
+                    .None => 0u64,
+                }
+                if mtype == "result" && mid == 1u64 {
+                    let ok = match msg.get_view("success") {
+                        .Some(v) => v.as_bool() ?? false,
+                        .None => false,
+                    }
+                    if !ok {
+                        sub_failed = true
+                        if call_accepted {
+                            res_obj.push("outcome", std.json.Value.Str { value: "accepted" })
+                            res_obj.push("warning", std.json.Value.Str { value: "State waiter subscribe_entities rejected by HA; service call was accepted." })
+                            return res_obj.finish()
+                        }
+                    }
+                } else if mtype == "result" && mid == 2u64 {
+                    let ok = match msg.get_view("success") {
+                        .Some(v) => v.as_bool() ?? false,
+                        .None => false,
+                    }
+                    if !ok {
+                        let eobj = try { msg.get("error")? } catch { std.NotFound { .. } => std.json.Value.Null }
+                        let emsg = json_str_field(eobj, "message") ?? "HA call_service rejected"
+                        res_obj.push("outcome", std.json.Value.Str { value: "failed" })
+                        res_obj.push("error", std.json.Value.Str { value: move emsg })
+                        return res_obj.finish()
+                    }
+                    call_accepted = true
+                    if !want_wait || sub_failed {
+                        res_obj.push("outcome", std.json.Value.Str { value: "accepted" })
+                        return res_obj.finish()
+                    }
+                } else if mtype == "event" && mid == 1u64 && want_wait {
+                    let ev = try { msg.get("event")? } catch { std.NotFound { .. } => std.json.Value.Null }
+                    if ev.get_view("a") is .Some(aobj) {
+                        if aobj is .Object { keys, values } {
+                            for i in 0..keys.len() {
+                                let k = keys.get(i).clone()
+                                if json_str_field(values.get(i), "s") is .Some(sv) {
+                                    let _ = confirmed_map.put(move k, move sv)
+                                }
+                            }
+                        }
+                    }
+                    if ev.get_view("c") is .Some(cobj) {
+                        if cobj is .Object { keys, values } {
+                            for i in 0..keys.len() {
+                                let k = keys.get(i).clone()
+                                if values.get(i).get_view("+") is .Some(plus) {
+                                    if json_str_field(plus, "s") is .Some(sv) {
+                                        let _ = confirmed_map.put(move k, move sv)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ev.get_view("r") is .Some(robj) {
+                        if robj is .List { items } {
+                            for i in 0..items.len() {
+                                if items.get(i).as_str() is .Some(rem_id) {
+                                    let _ = confirmed_map.take_or(rem_id, "")
+                                }
+                            }
+                        }
+                    }
+                }
+                if call_accepted && want_wait {
+                    if step.expected_state is .Some(exp) {
+                        let done = for i in 0..step.entity_ids.len() {
+                            if confirmed_map.lookup_str(step.entity_ids[i]) != .Some(exp.clone()) { break false }
+                        } else {
+                            true
+                        }
+                        if done {
+                            res_obj.push("outcome", std.json.Value.Str { value: "confirmed" })
+                            res_obj.push("confirmed_state", std.json.Value.Str { value: exp.clone() })
+                            return res_obj.finish()
+                        }
+                    }
+                }
+            }
+            .Some(.Closed(_)) => break,
+            _ => continue,
+        }
+    }
+
+    if call_accepted {
+        res_obj.push("outcome", std.json.Value.Str { value: if want_wait { "timed_out" } else { "accepted" } })
+    } else {
+        res_obj.push("outcome", std.json.Value.Str { value: "outcome_unknown" })
+    }
+    res_obj.finish()
+}
+
+pub struct ControlExecRequest {
+    pub principal: str
+    pub site: str
+    pub operation_id: str
+    pub code: str
+    pub data_dir: str
+    pub sip_seed: [u8; 16]
+}
+
+// End-to-end Lua-proposes -> validate -> fsync journal -> host-executes -> finish_intent coordinator.
+pub fn execute_ha_control(
+    req: ControlExecRequest,
+    move mirror_snapshot: SiteMirror,
+    journal_shared: std.sync.Shared<std.sync.Mutex<JournalStore>>,
+) -> ToolEnvelope needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let limits = lua.Limits {
+        max_steps: 200_000,
+        max_depth: 32,
+        max_tables: 1024,
+        max_mem_bytes: 4_194_304,
+    }
+    let vm = try { lua.Vm.with_hash_key(std.crypto.SipKey.from_bytes(req.sip_seed), limits)? } catch {
+        lua.Error { message, .. } => {
+            return err_envelope(.Some(req.site.clone()), ToolError { code: "LUA_INIT_ERROR", message, retry_safe: .Some(false) })
+        }
+    }
+    try { vm.register_fn("__ha_propose")? } catch {
+        lua.Error { message, .. } => {
+            return err_envelope(.Some(req.site.clone()), ToolError { code: "LUA_INIT_ERROR", message, retry_safe: .Some(false) })
+        }
+    }
+
+    let plan_shared = std.sync.Shared.new_mutex<Vec<PlannedControlCall>>([])
+    defer std.sync.Shared.release_mutex(move plan_shared)
+
+    let ep = HaEndpoint { url: mirror_snapshot.config.url.clone(), token: mirror_snapshot.config.token.clone() }
+    let snap_for_host = std.sync.Shared.new_mutex<SiteMirror>(move mirror_snapshot)
+    defer std.sync.Shared.release_mutex(move snap_for_host)
+
+    let full_src = "${CONTROL_LUA_PRELUDE}\n${req.code}"
+    provide { ControlPlanHost(plan_shared, snap_for_host) } {
+        try {
+            let _ = vm.eval_with_host(std.bytes.of_str(full_src).view_of())?
+        } catch {
+            lua.Error { kind: .Limit, message } => {
+                return err_envelope(.Some(req.site.clone()), ToolError { code: "LUA_LIMIT_EXCEEDED", message, retry_safe: .Some(false) })
+            }
+            lua.Error { message, .. } => {
+                return err_envelope(.Some(req.site.clone()), ToolError { code: "CONTROL_PLAN_ERROR", message, retry_safe: .Some(false) })
+            }
+        }
+    }
+
+    let steps = std.sync.Shared.with_mutex<Vec<PlannedControlCall>, Vec<PlannedControlCall>>(plan_shared) { p =>
+        let out: Vec<PlannedControlCall> = []
+        for i in 0..p.len() { out.push(p[i].clone()) }
+        move out
+    }
+    match validate_control_plan(steps.view_of()) {
+        .Err(msg) => return err_envelope(.Some(req.site.clone()), ToolError { code: "CONTROL_POLICY_ERROR", message: move msg, retry_safe: .Some(false) }),
+        .Ok(()) => (),
+    }
+
+    let plan_hash = sha256_hex("${req.site}|${std.json.encode(steps)}")
+    let ikey = IntentKey {
+        principal: req.principal.clone(),
+        site: req.site.clone(),
+        operation_id: req.operation_id.clone(),
+    }
+
+    // Durable fsync intent write BEFORE dispatching upstream.
+    let begin_res = std.sync.Shared.with_mutex<JournalStore, Result<(BeginResult, Option<JournalRecord>), str>>(journal_shared) { mut j =>
+        try { .Ok(begin_intent(req.data_dir, mut j, ikey, plan_hash)?) } catch {
+            std.sys.IoError { .. } => .Err("Failed to fsync mutation journal before dispatch"),
+        }
+    }
+    match move begin_res {
+        .Err(msg) => return err_envelope(.Some(req.site.clone()), ToolError { code: "JOURNAL_IO_ERROR", message: move msg, retry_safe: .Some(false) }),
+        .Ok((.HashConflict, _)) => {
+            return err_envelope(.Some(req.site.clone()), ToolError {
+                code: "OPERATION_ID_CONFLICT",
+                message: "operation_id '${req.operation_id}' was already used for a different plan on site '${req.site}'.",
+                retry_safe: .Some(false),
+            })
+        }
+        .Ok((.ReplayUnknown, _)) => {
+            return err_envelope(.Some(req.site.clone()), ToolError {
+                code: "OUTCOME_UNKNOWN",
+                message: "Previous attempt for operation_id '${req.operation_id}' did not finish recording its outcome. Read live HA state before issuing a new operation_id.",
+                retry_safe: .Some(false),
+            })
+        }
+        .Ok((.ReplayCompleted, rec_opt)) => {
+            let obj = std.json.object()
+            obj.push("replayed", std.json.Value.Bool { value: true })
+            obj.push("operation_id", std.json.Value.Str { value: req.operation_id.clone() })
+            if rec_opt is .Some(r) {
+                obj.push("status", std.json.Value.Str { value: journal_status_label(r.status) })
+                obj.push("summary", std.json.Value.Str { value: r.summary.clone() })
+            }
+            return ok_envelope(.Some(req.site.clone()), obj.finish())
+        }
+        .Ok((.Proceed, _)) => (),
+    }
+
+    // Dispatch validated steps sequentially with a cumulative 25s wait budget (prevents worker starvation).
+    let step_results: Vec<std.json.Value> = []
+    let failed_any = false
+    let unknown_any = false
+    let accepted_only = false
+    let batch_start_ns = std.sys.Clock.now()
+    let max_batch_wait_ns: u64 = 25_000_000_000u64
+    for i in 0..steps.len() {
+        if failed_any || unknown_any {
+            let na = std.json.object()
+            na.push("service", std.json.Value.Str { value: "${steps[i].domain}.${steps[i].service}" })
+            na.push("outcome", std.json.Value.Str { value: "not_attempted" })
+            step_results.push(na.finish())
+            continue
+        }
+        let elapsed_ns = std.sys.Clock.now() - batch_start_ns
+        let rem_ms = if elapsed_ns >= max_batch_wait_ns { 500u64 } else { (max_batch_wait_ns - elapsed_ns) / 1_000_000u64 }
+        let step_out = std.sync.Shared.with_mutex<SiteMirror, std.json.Value>(snap_for_host) { m =>
+            dispatch_single_control_step(ep, m, steps[i].clone(), i == 0u64, rem_ms)
+        }
+        let oc = json_str_field(step_out, "outcome") ?? "outcome_unknown"
+        if oc == "failed" { failed_any = true }
+        else if oc == "outcome_unknown" || oc == "timed_out" { unknown_any = true }
+        else if oc == "accepted" { accepted_only = true }
+        step_results.push(move step_out)
+    }
+
+    let final_jstatus: JournalStatus = if unknown_any { .OutcomeUnknown } else if failed_any { .Failed } else if accepted_only { .Accepted } else { .Confirmed }
+    let final_status = journal_status_label(final_jstatus)
+    let summary_text = "${steps.len()} step(s) -> ${final_status}"
+    let journal_ok = std.sync.Shared.with_mutex<JournalStore, bool>(journal_shared) { mut j =>
+        try {
+            finish_intent(req.data_dir, mut j, ikey, IntentOutcome {
+                status: final_jstatus,
+                retry_safe: false,
+                summary: summary_text.clone(),
+            })?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    let out = std.json.object()
+    out.push("operation_id", std.json.Value.Str { value: req.operation_id.clone() })
+    out.push("status", std.json.Value.Str { value: final_status.clone() })
+    out.push("steps", to_json_value(step_results))
+    let env = ok_envelope(.Some(req.site.clone()), out.finish())
+    if failed_any || unknown_any {
+        env.warnings.push("One or more control steps did not confirm; inspect per-step outcomes.")
+    }
+    if !journal_ok {
+        env.warnings.push("Failed to finalize mutation journal entry; read HA state before reusing operation_id.")
+    }
+    move env
+}
+
+test "control plan expands area targets, blocks excluded/denied services, and caps non-idempotent batches" {
+    let m = SiteMirror {
+        config: SiteConfig {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            token: "",
+            policy: .SafeControl,
+            exclusions: parse_exclusion_rules("lock", "light.secret_lamp")?,
+        },
+    }
+    apply_areas_json(mut m.registry, std.json.Value.parse(r#"[{"area_id":"kitchen","name":"Kitchen"}]"#)?)
+    apply_entities_json(mut m.registry, std.json.Value.parse(
+        r#"[
+            {"entity_id":"light.kitchen_1","name":"Kitchen 1","area_id":"kitchen","platform":"hue"},
+            {"entity_id":"light.secret_lamp","name":"Secret","area_id":"kitchen","platform":"hue"}
+        ]"#
+    )?)
+    rebuild_search_index(mut m)
+
+    // Area expansion includes kitchen_1 and silently omits excluded secret_lamp.
+    let expanded = expand_control_targets(m, "light", [], ["kitchen"], [], [], [])
+    match expanded {
+        .Ok(v) => assert v == ["light.kitchen_1"],
+        .Err(_) => assert false,
+    }
+    // Explicit reference to excluded entity returns indistinguishable not-found error.
+    let ex_err = expand_control_targets(m, "light", ["light.secret_lamp"], [], [], [], [])
+    assert ex_err is .Err(_)
+
+    // Non-idempotent batch > 1 MUST be rejected by validate_control_plan.
+    let bad_batch = [
+        PlannedControlCall { domain: "light", service: "toggle", entity_ids: ["light.kitchen_1"], non_idempotent: true },
+        PlannedControlCall { domain: "light", service: "turn_on", entity_ids: ["light.kitchen_1"], non_idempotent: false },
+    ]
+    assert validate_control_plan(bad_batch) is .Err(_)
+
+    // Denied service MUST be rejected.
+    let denied = [
+        PlannedControlCall { domain: "hassio", service: "addon_restart", entity_ids: [] },
+    ]
+    assert validate_control_plan(denied) is .Err(_)
+}
