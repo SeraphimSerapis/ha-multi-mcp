@@ -413,17 +413,19 @@ priv fn handle_events_request(
                 })
                 return
             }
-            // Emit SEP-3415 stream Active + any pending occurrences + Heartbeat + clean stream end.
+            // Emit SEP-3415 stream Active (pre-delivery cursor) + pending occurrences + Heartbeat + clean end.
             let site_f = extract_event_arg_str(params.arguments, "site")
             let dom_f = extract_event_arg_str(params.arguments, "domain")
-            let poll_res = std.sync.Shared.with_mutex<EventBus, mcp.events.PollResult>(app.event_bus) { bus =>
-                poll_bus_events(bus, PollFilterArgs {
+            let (poll_res, active_cursor) = std.sync.Shared.with_mutex<EventBus, (mcp.events.PollResult, Option<str>)>(app.event_bus) { bus =>
+                let pr = poll_bus_events(bus, PollFilterArgs {
                     event_name: params.name.clone(),
                     site: move site_f,
                     domain: move dom_f,
                     cursor: params.cursor.clone(),
                     max_events: 50u64,
                 })
+                let ac = compute_stream_active_cursor(bus, params.cursor, pr.truncated)
+                (move pr, move ac)
             }
             let raw_hb = params.heartbeat_ms ?? 15_000u64
             let hb_ms = if raw_hb < 1_000u64 { 1_000u64 } else if raw_hb > 60_000u64 { 60_000u64 } else { raw_hb }
@@ -435,7 +437,7 @@ priv fn handle_events_request(
             let ok = srv.with_session<bool>(stream_id) { mut sess, cid =>
                 let _ = mcp.events.emit_stream(mut sess, cid, mcp.events.StreamMessage.Active {
                     subscription_id: sub_id.clone(),
-                    cursor: poll_res.cursor.clone(),
+                    cursor: active_cursor.clone(),
                     truncated: poll_res.truncated,
                     heartbeat_ms: hb_ms,
                 })

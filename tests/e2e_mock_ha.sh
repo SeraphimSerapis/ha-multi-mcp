@@ -569,6 +569,18 @@ assert canary not in poll_raw
 # Stale boot_id cursor must report truncated=True!
 st, stale_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/poll", {"name": "ha.entity_unavailable", "cursor": "0000000000000000:5"}, mcp_name="ha.entity_unavailable")
 assert st == 200 and json.loads(stale_raw)["result"]["truncated"] is True, stale_raw
+# SEP-3415 events/stream: Active.cursor MUST precede delivered Event cursors (monotonicity, CAND-09)!
+st_str, stream_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/stream", {"name": "ha.entity_unavailable"}, mcp_name="ha.entity_unavailable")
+assert st_str == 200, (st_str, stream_raw)
+stream_msgs = [json.loads(line[5:].strip()) for line in stream_raw.splitlines() if line.startswith("data:")]
+active_msgs = [m for m in stream_msgs if m.get("method") == "notifications/events/active"]
+event_msgs = [m for m in stream_msgs if m.get("method") == "notifications/events/event"]
+hb_msgs = [m for m in stream_msgs if m.get("method") == "notifications/events/heartbeat"]
+assert active_msgs and event_msgs and hb_msgs, (stream_msgs,)
+active_seq = int(active_msgs[0]["params"]["cursor"].split(":")[1])
+first_ev_seq = int(event_msgs[0]["params"]["cursor"].split(":")[1])
+hb_seq = int(hb_msgs[0]["params"]["cursor"].split(":")[1])
+assert active_seq < first_ev_seq <= hb_seq, (active_seq, first_ev_seq, hb_seq, stream_msgs)
 # Webhook events/subscribe must return -32026!
 st, sub_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/subscribe", {
     "name": "ha.entity_unavailable",

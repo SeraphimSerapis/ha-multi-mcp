@@ -611,6 +611,30 @@ priv fn slugify_ha_name(raw: str) -> str {
     if res.ends_with("_") { res[0..(res.len() - 1u64)].clone() } else { move res }
 }
 
+pub enum ConfigFlowStepKind {
+    Form,
+    Menu,
+    CreateEntry,
+    Abort(str),
+    Unexpected(str),
+}
+
+pub fn classify_config_flow_step(doc: std.json.Value) -> ConfigFlowStepKind {
+    let st = json_str_field(doc, "type") ?? ""
+    if st == "form" { return .Form }
+    if st == "menu" { return .Menu }
+    if st == "create_entry" { return .CreateEntry }
+    if st == "abort" {
+        let reason = json_str_field(doc, "reason") ?? "aborted by Home Assistant"
+        return .Abort(move reason)
+    }
+    .Unexpected(move st)
+}
+
+pub fn yaml_patch_error_marks_write(code: str) -> bool {
+    code == "rollback_conflict" || code == "rollback_failed" || code == "external_modification"
+}
+
 // Enforce exclusion rules before starting a config-flow helper creation (checks htype,
 // unready mirror, menu_option target domain, and config.name slug).
 pub fn validate_config_flow_helper_exclusions(
@@ -816,22 +840,66 @@ pub fn dispatch_edit_op(
             validate_config_flow_helper_exclusions(mirror, htype, menu_opt, clean_data)?
             let flow_init = ha_rest_post(ep, "/api/config/config_entries/flow", "{\"handler\":${std.json.encode(htype)}}", 131_072u64)?
             let flow_doc = std.json.Value.parse(flow_init) ?? return .Err("Malformed config flow response")
-            let flow_id = json_str_field(flow_doc, "flow_id") ?? return .Err("Config flow did not return flow_id")
-            if !is_safe_config_id(flow_id) { return .Err("HA returned unsafe config flow_id") }
-            if json_str_field(flow_doc, "type") == .Some("menu") {
-                let mopt = match menu_opt {
-                    .Some(mo) => move mo,
-                    .None => {
-                        let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${flow_id}")
-                        return .Err("Config flow '${htype}' requires 'menu_option' to advance past menu step")
+            let flow_id = match classify_config_flow_step(flow_doc) {
+                .CreateEntry => {
+                    mark_write_attempted(wrote_flag)
+                    return .Ok(redact_json_value(flow_doc))
+                }
+                .Abort(reason) => {
+                    return .Err("Config-flow helper '${htype}' aborted on init (${reason})")
+                }
+                .Form => {
+                    let fid = json_str_field(flow_doc, "flow_id") ?? return .Err("Config flow did not return flow_id")
+                    if !is_safe_config_id(fid) { return .Err("HA returned unsafe config flow_id") }
+                    move fid
+                }
+                .Menu => {
+                    let fid = json_str_field(flow_doc, "flow_id") ?? return .Err("Config flow did not return flow_id")
+                    if !is_safe_config_id(fid) { return .Err("HA returned unsafe config flow_id") }
+                    let mopt = match menu_opt {
+                        .Some(mo) => move mo,
+                        .None => {
+                            let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${fid}")
+                            return .Err("Config flow '${htype}' requires 'menu_option' to advance past menu step")
+                        }
+                    }
+                    let menu_txt = match ha_rest_post(ep, "/api/config/config_entries/flow/${fid}", "{\"next_step_id\":${std.json.encode(mopt)}}", 131_072u64) {
+                        .Ok(txt) => move txt,
+                        .Err(msg) => {
+                            let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${fid}")
+                            return .Err(move msg)
+                        }
+                    }
+                    let menu_doc = std.json.Value.parse(menu_txt) ?? {
+                        let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${fid}")
+                        return .Err("Malformed config flow menu response for '${htype}'")
+                    }
+                    match classify_config_flow_step(menu_doc) {
+                        .Form => move fid,
+                        .CreateEntry => {
+                            mark_write_attempted(wrote_flag)
+                            return .Ok(redact_json_value(menu_doc))
+                        }
+                        .Abort(reason) => {
+                            return .Err("Config-flow helper '${htype}' aborted after menu step (${reason})")
+                        }
+                        .Menu => {
+                            let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${fid}")
+                            return .Err("Config-flow helper '${htype}' returned nested menu step after '${mopt}'")
+                        }
+                        .Unexpected(st) => {
+                            let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${fid}")
+                            return .Err("Config-flow helper '${htype}' returned unexpected post-menu step '${st}'")
+                        }
                     }
                 }
-                match ha_rest_post(ep, "/api/config/config_entries/flow/${flow_id}", "{\"next_step_id\":${std.json.encode(mopt)}}", 131_072u64) {
-                    .Ok(_) => (),
-                    .Err(msg) => {
-                        let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${flow_id}")
-                        return .Err(move msg)
+                .Unexpected(st) => {
+                    if json_str_field(flow_doc, "flow_id") is .Some(fid) {
+                        if is_safe_config_id(fid) {
+                            let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${fid}")
+                        }
                     }
+                    return .Err("Config-flow helper '${htype}' returned unexpected init step '${st}'")
                 }
             }
             let step_resp = match ha_rest_post_detailed(ep, "/api/config/config_entries/flow/${flow_id}", clean_data.encode(), 131_072u64) {
@@ -1032,7 +1100,7 @@ pub fn dispatch_edit_op(
                 .Ok(redact_json_value(v))
             }
             .HaError { code, message } => {
-                if code == "rollback_conflict" || code == "rollback_failed" {
+                if yaml_patch_error_marks_write(code) {
                     mark_write_attempted(wrote_flag)
                 }
                 if code == "unknown_command" {
@@ -1115,6 +1183,17 @@ pub fn execute_ha_edit(
     live_mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
     journal_shared: std.sync.Shared<std.sync.Mutex<JournalStore>>,
 ) -> ToolEnvelope needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    // Re-check auth_invalid inside site_edit_locks BEFORE burning a journal intent (CAND-06).
+    let auth_latched = std.sync.Shared.with_mutex<SiteMirror, bool>(live_mirror_slot) { m =>
+        m.registry.mirror_status == "auth_invalid"
+    }
+    if auth_latched {
+        return err_envelope(.Some(req.site.clone()), ToolError {
+            code: "SITE_AUTH_INVALID",
+            message: "Site '${req.site}' authentication is halted (auth_invalid); fix the Home Assistant token and restart.",
+            retry_safe: .Some(false),
+        })
+    }
     let plan_hash = sha256_hex("edit|${req.site}|${req.code}")
     let ikey = IntentKey {
         principal: req.principal.clone(),
@@ -1315,4 +1394,24 @@ test "invariants I2: restore allow_missing reverse-maps exclusions and config-fl
     assert is_existing_config_object_excluded_if_mapped(m, "automation", "1700001234567")
     // Genuinely deleted/unmapped non-excluded id is allowed under allow_missing=true!
     assert !is_existing_config_object_excluded_if_mapped(m, "automation", "deleted_visible_auto")
+}
+
+test "invariants I3: external_modification marks write attempted and config-flow step classifier handles all outcomes" {
+    assert yaml_patch_error_marks_write("external_modification")
+    assert yaml_patch_error_marks_write("rollback_conflict")
+    assert yaml_patch_error_marks_write("rollback_failed")
+    assert !yaml_patch_error_marks_write("revision_mismatch")
+    assert !yaml_patch_error_marks_write("config_check_failed")
+
+    assert classify_config_flow_step(std.json.Value.parse(r#"{"type":"form","flow_id":"f1"}"#)?) is .Form
+    assert classify_config_flow_step(std.json.Value.parse(r#"{"type":"menu","flow_id":"f1"}"#)?) is .Menu
+    assert classify_config_flow_step(std.json.Value.parse(r#"{"type":"create_entry","title":"Done"}"#)?) is .CreateEntry
+    match classify_config_flow_step(std.json.Value.parse(r#"{"type":"abort","reason":"already_configured"}"#)?) {
+        .Abort(r) => assert r == "already_configured",
+        _ => assert false,
+    }
+    match classify_config_flow_step(std.json.Value.parse(r#"{"type":"external","flow_id":"f1"}"#)?) {
+        .Unexpected(s) => assert s == "external",
+        _ => assert false,
+    }
 }

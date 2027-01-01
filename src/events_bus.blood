@@ -112,6 +112,19 @@ pub fn current_bus_cursor(bus: EventBus) -> str {
     "${bus.boot_id}:${last_seq}"
 }
 
+// Compute the pre-delivery starting cursor for SEP-3415 `StreamMessage.Active` so that
+// `Active.cursor` never leaps ahead of subsequently emitted `StreamMessage.Event` frames.
+pub fn compute_stream_active_cursor(bus: EventBus, req_cursor: Option<str>, truncated: bool) -> Option<str> {
+    if !truncated {
+        if req_cursor is .Some(cur) {
+            if !cur.is_empty() && parse_event_cursor(cur).is_some() {
+                return .Some(cur.clone())
+            }
+        }
+    }
+    .Some("${bus.boot_id}:${bus.evicted_before_seq}")
+}
+
 priv struct EventTypeSpec {
     name: str
     title: str
@@ -321,4 +334,11 @@ test "SEP-3415 event bus handles catalog, boot_id:seq cursors, restart truncatio
     // Polling with a stale cursor from a previous boot_id MUST report truncated=true!
     let p3 = poll_bus_events(bus, PollFilterArgs { event_name: "ha.entity_unavailable", cursor: .Some("deadbeef00000000:42") })
     assert p3.truncated && p3.events.len() == 1u64
+
+    // CAND-09: Active.cursor starts BEFORE delivered events on fresh, resumed, and truncated streams.
+    assert compute_stream_active_cursor(bus, .None, false) == .Some("${bus.boot_id}:0")
+    assert compute_stream_active_cursor(bus, .Some("${bus.boot_id}:1"), false) == .Some("${bus.boot_id}:1")
+    assert compute_stream_active_cursor(bus, .Some("deadbeef00000000:42"), true) == .Some("${bus.boot_id}:0")
+    bus.evicted_before_seq = 10u64
+    assert compute_stream_active_cursor(bus, .Some("${bus.boot_id}:5"), true) == .Some("${bus.boot_id}:10")
 }
