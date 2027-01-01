@@ -1,0 +1,149 @@
+namespace hamulti
+
+// Deterministic offline seeded fuzz/property tests targeting pure parser, framing,
+// JSON Pointer patching, secret redaction, and identifier/URL validation seams.
+
+priv fn fuzz_next(mut state: u64) -> u64 {
+    // xorshift64* (deterministic across architectures)
+    state = state ^ (state >> 12u64)
+    state = state ^ (state << 25u64)
+    state = state ^ (state >> 27u64)
+    state
+}
+
+priv fn fuzz_str(mut rng: u64, alphabet: str, max_len: u64) -> str {
+    let n = fuzz_next(mut rng) % (max_len + 1u64)
+    let out = std.bytes.Bytes.with_capacity(n)
+    let alen = alphabet.len()
+    for _ in 0..n {
+        let idx = fuzz_next(mut rng) % alen
+        out.push_byte(std.text.byte(alphabet, idx))
+    }
+    out.into_str_lossy()
+}
+
+test "fuzz: validate_raw_headers never traps and enforces bare CR/LF and Origin guards" {
+    let rng: u64 = 0x5eed_0001_cafe_babeu64
+    let alpha = "Host:Origin:Authorization:Content-Length:Transfer-Encoding: \t\r\n0123abc!#$%()*+,-./;<=>?@[\\]^_`{|}~"
+    for _ in 0..400u64 {
+        let raw = fuzz_str(mut rng, alpha, 96u64)
+        let _ = validate_raw_headers(raw)
+    }
+    // Every header block carrying Origin MUST fail with ForbiddenOrigin or BadRequest.
+    let origins = ["", "null", "https://evil.example", "http://127.0.0.1:8765"]
+    for i in 0..origins.len() {
+        let blk = "Host: 127.0.0.1:8765\r\nOrigin: ${origins[i]}\r\n"
+        assert validate_raw_headers(blk) is .Some(.ForbiddenOrigin(_))
+    }
+    // Bare LF or bare CR anywhere MUST be rejected as BadRequest.
+    assert validate_raw_headers("Host: 127.0.0.1:8765\nAccept: application/json\r\n") is .Some(.BadRequest(_))
+    assert validate_raw_headers("Host: 127.0.0.1:8765\rAccept: application/json\r\n") is .Some(.BadRequest(_))
+}
+
+test "fuzz: event and offset cursor parsers handle malformed and boundary integers without trapping" {
+    let rng: u64 = 0x5eed_0002_dead_beefu64
+    let alpha = "o:0123456789abcdefABCDEF-+.: \t\n_"
+    for _ in 0..400u64 {
+        let s = fuzz_str(mut rng, alpha, 48u64)
+        let _ = parse_event_cursor(s)
+        let _ = parse_offset_cursor_checked(.Some(s))
+    }
+    let edges = [
+        "",
+        ":",
+        "o:",
+        "o:-1",
+        "o:0",
+        "o:18446744073709551615",
+        "o:18446744073709551616",
+        "o:99999999999999999999999999999",
+        "deadbeef:0",
+        "deadbeef:18446744073709551615",
+        "deadbeef:18446744073709551616",
+        ":123",
+        "deadbeef:",
+        "deadbeef:1:2",
+    ]
+    for i in 0..edges.len() {
+        let _ = parse_event_cursor(edges[i])
+        let _ = parse_offset_cursor_checked(.Some(edges[i].clone()))
+    }
+    assert parse_offset_cursor_checked(.Some("o:18446744073709551615")) == .Ok(18_446_744_073_709_551_615u64)
+    assert parse_offset_cursor_checked(.Some("o:18446744073709551616")) is .Err(_)
+    assert parse_event_cursor("deadbeef:18446744073709551616").is_none()
+}
+
+test "fuzz: JSON Pointer parser and patch engine stay trap-free and reject [REDACTED]" {
+    let rng: u64 = 0x5eed_0003_1337_c0deu64
+    let p_alpha = "/~0123abc-views_cards[]"
+    let base_doc = std.json.Value.parse(
+        r#"{"alias":"Demo","views":[{"title":"Home","cards":[{"type":"entities","entities":["light.a"]}]}],"meta":{"nested":null,"empty_arr":[],"empty_obj":{}}}"#
+    )?
+    let ops = ["add", "replace", "remove", "test", "bogus"]
+    for _ in 0..250u64 {
+        let ptr = fuzz_str(mut rng, p_alpha, 32u64)
+        let _ = parse_json_pointer(ptr)
+        let op_name = ops[fuzz_next(mut rng) % ops.len()].clone()
+        let patch = [
+            JsonPatchOp {
+                op: op_name,
+                path: ptr,
+                expected: .None,
+                value: .Some(std.json.Value.Str { value: "fuzz_val" }),
+            },
+        ]
+        let _ = apply_json_patches(base_doc, patch)
+    }
+    // Redacted placeholder MUST always be rejected at any path.
+    let bad_red = [
+        JsonPatchOp {
+            op: "replace",
+            path: "/alias",
+            expected: .Some(std.json.Value.Str { value: "Demo" }),
+            value: .Some(std.json.Value.Str { value: "prefix [REDACTED] suffix" }),
+        },
+    ]
+    assert apply_json_patches(base_doc, bad_red) is .Err(_)
+}
+
+test "fuzz: YAML and log redactors stay trap-free and never leak injected canary tokens" {
+    let rng: u64 = 0x5eed_0004_9876_5432u64
+    let canary = "ghp_FuzzCanarySecretToken1234567890"
+    let y_alpha = "a: b\n  \"'[]{}#|>-!secret token password key \t"
+    for i in 0..200u64 {
+        let chunk = fuzz_str(mut rng, y_alpha, 120u64)
+        let sample = "${chunk}\napi_token: ${canary}\n"
+        let red_y = redact_yaml_content(sample)
+        assert !red_y.contains(canary)
+        let red_l = redact_log_text("line ${i}: Authorization: Bearer ${canary} ${chunk}")
+        assert !red_l.contains(canary)
+    }
+}
+
+test "fuzz: entity, config id, addon slug, and site URL validators reject traversal and invalid schemes" {
+    let rng: u64 = 0x5eed_0005_abcd_ef01u64
+    let id_alpha = "abcXYZ0123._-/:%?#@ \t\r\n"
+    for _ in 0..300u64 {
+        let s = fuzz_str(mut rng, id_alpha, 40u64)
+        let _ = is_valid_entity_id(s)
+        let _ = is_safe_config_id(s)
+        let _ = is_valid_addon_slug(s)
+        let _ = validate_site_url(s)
+    }
+    let bad_ids = ["../etc/passwd", "a/b", "a..b", "foo?bar", "foo#bar", "foo%2fbar", "", "a b"]
+    for i in 0..bad_ids.len() {
+        assert !is_safe_config_id(bad_ids[i])
+        assert !is_valid_addon_slug(bad_ids[i])
+    }
+    let bad_urls = [
+        "file:///etc/passwd",
+        "ftp://192.0.2.1:8123",
+        "http://user:pass@192.0.2.1:8123",
+        "https://192.0.2.1:8123/api?x=1",
+        "http://192.0.2.1:8123#frag",
+        "javascript:alert(1)",
+    ]
+    for i in 0..bad_urls.len() {
+        assert validate_site_url(bad_urls[i]) is .Err(_)
+    }
+}
