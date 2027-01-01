@@ -1,13 +1,13 @@
 ---
 name: Publish image
 
-# Publishes ghcr.io/seraphimserapis/ha-multi-mcp for linux/amd64 and linux/arm64.
+# Publishes ghcr.io/seraphimserapis/ha-multi-mcp for linux/amd64 and linux/arm64
+# using free native GitHub-hosted runners (ubuntu-latest + ubuntu-24.04-arm) with
+# per-architecture BuildKit GHA caches (no QEMU emulation).
 # - main pushes: CalVer YYYY.MDD.<run> (UTC, no leading zero on M) and sha-<short> tags.
-# - published non-prerelease v* releases: semver tags plus :latest.
-# Blood unit tests and the container E2E suites gate publishing on amd64; arm64 is
-# build-verified only (cross-built under QEMU, no emulated E2E run). The publish build
-# reuses the verify job's amd64 layers through the shared GHA cache scope, and base
-# images are pinned by @sha256 digest, so `pull: true` cannot drift between jobs.
+# - published non-prerelease v* releases (or workflow_dispatch release_tag): semver tags plus :latest.
+# Both architectures run Blood check/lint/unit tests and all 3 container E2E suites natively
+# before pushing their verified digest for multi-arch manifest merging.
 "on":
   push:
     branches: [main]
@@ -22,6 +22,12 @@ name: Publish image
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional semver release tag (for example v0.1.0) to publish alongside CalVer"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: publish-image
@@ -31,9 +37,22 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Verify build & E2E before publish
-    runs-on: ubuntu-latest
+  build:
+    name: Build, test & push digest (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -41,52 +60,97 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4
 
-      - name: Blood check, lint & unit tests
+      - name: Blood check, lint & unit tests (${{ matrix.arch }})
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
         with:
           context: .
           file: Dockerfile.build
           target: tests
+          platforms: ${{ matrix.platform }}
           pull: true
           push: false
           load: false
-          cache-from: type=gha,scope=ha-multi-mcp
-          cache-to: type=gha,mode=max,scope=ha-multi-mcp
+          cache-from: type=gha,scope=ha-multi-mcp-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ha-multi-mcp-${{ matrix.arch }}
 
-      - name: Build local runtime image for gate tests
+      - name: Build local runtime image for gate tests (${{ matrix.arch }})
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
         with:
           context: .
           file: Dockerfile.build
           target: runtime
+          platforms: ${{ matrix.platform }}
           push: false
           load: true
           tags: ha-multi-mcp:gate
-          cache-from: type=gha,scope=ha-multi-mcp
-          cache-to: type=gha,mode=max,scope=ha-multi-mcp
+          cache-from: type=gha,scope=ha-multi-mcp-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ha-multi-mcp-${{ matrix.arch }}
 
-      - name: Run container E2E gate
+      - name: Run container E2E gate (${{ matrix.arch }})
         run: |
           set -euo pipefail
           ./tests/spike_smoke.sh ha-multi-mcp:gate
           ./tests/harness_matrix.sh ha-multi-mcp:gate
           ./tests/e2e_mock_ha.sh ha-multi-mcp:gate
 
-  publish:
-    name: Publish to GHCR
-    needs: verify
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6
+        with:
+          images: ghcr.io/seraphimserapis/ha-multi-mcp
+
+      - name: Push verified ${{ matrix.arch }} image by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
+        with:
+          context: .
+          file: Dockerfile.build
+          target: runtime
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+          outputs: type=image,name=ghcr.io/seraphimserapis/ha-multi-mcp,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=ha-multi-mcp-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ha-multi-mcp-${{ matrix.arch }}
+
+      - name: Export ${{ matrix.arch }} digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload ${{ matrix.arch }} digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Create multi-arch manifest
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4
+      - name: Download architecture digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
-          platforms: arm64
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4
@@ -98,7 +162,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata
+      - name: Extract multi-arch tags
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6
         with:
@@ -112,18 +176,32 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v') }}
 
-      - name: Build and push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
-        with:
-          context: .
-          file: Dockerfile.build
-          target: runtime
-          pull: true
-          push: true
-          platforms: linux/amd64,linux/arm64
-          provenance: true
-          sbom: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=ha-multi-mcp
-          cache-to: type=gha,mode=max,scope=ha-multi-mcp
+      - name: Create and push multi-arch manifest
+        env:
+          META_TAGS: ${{ steps.meta.outputs.tags }}
+          DISPATCH_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done <<< "$META_TAGS"
+          if [ -n "$DISPATCH_TAG" ]; then
+            case "$DISPATCH_TAG" in
+              v[0-9]*.[0-9]*.[0-9]*)
+                args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:${DISPATCH_TAG}")
+                args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:${DISPATCH_TAG#v}")
+                args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:latest")
+                ;;
+              *)
+                echo "Invalid release_tag: $DISPATCH_TAG" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          for f in /tmp/digests/*; do
+            args+=("ghcr.io/seraphimserapis/ha-multi-mcp@sha256:$(basename "$f")")
+          done
+          docker buildx imagetools create "${args[@]}"
+          first_tag="${args[1]}"
+          docker buildx imagetools inspect "$first_tag"

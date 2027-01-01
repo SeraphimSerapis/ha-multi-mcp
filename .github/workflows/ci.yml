@@ -33,8 +33,8 @@ jobs:
           target: tests
           push: false
           load: false
-          cache-from: type=gha,scope=ha-multi-mcp
-          cache-to: type=gha,mode=max,scope=ha-multi-mcp
+          cache-from: type=gha,scope=ha-multi-mcp-amd64
+          cache-to: type=gha,mode=max,scope=ha-multi-mcp-amd64
 
       - name: Build local runtime image for E2E
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
@@ -45,7 +45,7 @@ jobs:
           push: false
           load: true
           tags: ha-multi-mcp:ci
-          cache-from: type=gha,scope=ha-multi-mcp
+          cache-from: type=gha,scope=ha-multi-mcp-amd64
 
       - name: Run container smoke, protocol matrix & mock-HA E2E suites
         run: |
