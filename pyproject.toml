@@ -5,7 +5,13 @@ description = "Home Assistant companion custom component for ha-multi-mcp"
 requires-python = ">=3.14"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-asyncio>=1.0", "ruff>=0.9", "mypy>=1.14"]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=1.0",
+    "ruff>=0.9",
+    "mypy>=1.14",
+    "types-PyYAML",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/ha_multi_bridge"]
@@ -48,4 +54,9 @@ warn_unreachable = true
 show_error_codes = true
 explicit_package_bases = true
 mypy_path = "."
-files = ["custom_components/ha_multi_bridge", "tests/ha_multi_bridge"]
+files = [
+    "custom_components/ha_multi_bridge",
+    "tests/ha_multi_bridge",
+    "benchmarks/probe_ha_mcp.py",
+    "benchmarks/probe_ha_multi.py",
+]

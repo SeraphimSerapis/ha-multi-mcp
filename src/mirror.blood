@@ -756,7 +756,7 @@ pub fn find_entities_in_site(mirror: SiteMirror, f: FindFilter) -> Result<std.js
             }
             if !has_lbl { continue }
         }
-        // Only touch live StateStore during filtering if state_f was requested!
+        // Only touch live StateStore during filtering if state_f was requested.
         if !state_f.is_empty() {
             let live_state = match mirror.live.states.get_view_str(rec.entity_id) {
                 .Some(s) => std.text.ascii_lower_str(s.state),
@@ -819,7 +819,7 @@ pub fn find_entities_in_site(mirror: SiteMirror, f: FindFilter) -> Result<std.js
     let limit = if f.limit == 0u64 { 25u64 } else if f.limit > 200u64 { 200u64 } else { f.limit }
     let total = cand_idx.len()
 
-    // Overflow-safe bounds check (prevents u64::MAX cursor exit-101 DoS!).
+    // Overflow-safe bounds check (prevents u64::MAX cursor exit-101 DoS).
     if start >= total {
         let empty = std.json.object()
         empty.push("site", std.json.Value.Str { value: mirror.config.name.clone() })
@@ -833,7 +833,7 @@ pub fn find_entities_in_site(mirror: SiteMirror, f: FindFilter) -> Result<std.js
     let take = if limit < rem { limit } else { rem }
     let sort_n = start + take
 
-    // Skip sorting completely when query is empty (O(1) slice pagination!).
+    // Skip sorting completely when query is empty (O(1) slice pagination).
     if !q_lower.is_empty() {
         for k in 0..sort_n {
             let best = k
@@ -1001,7 +1001,7 @@ pub fn build_site_overview(mirror: SiteMirror) -> std.json.Value {
     out.finish()
 }
 
-// Group unavailable / unknown entities and unhealthy config entries using in-place push_entry (no O(N^2) clones!).
+// Group unavailable / unknown entities and unhealthy config entries using in-place push_entry (avoids O(N^2) clones).
 pub fn build_site_broken(mirror: SiteMirror, group_by: str, limit: u64) -> std.json.Value {
     let gby = std.text.ascii_lower_str(group_by.trim())
     let cap = if limit == 0u64 { 100u64 } else if limit > 500u64 { 500u64 } else { limit }
@@ -1227,7 +1227,7 @@ priv fn is_controllable_group_domain(dom: str) -> bool {
 
 // Recursively expand a group or platform-group entity via mirrored `attributes.entity_id`.
 // Preserves non-group containers like `scene.*` (which expose `attributes.entity_id` lists) as
-// their own target while still verifying referenced members against site exclusions!
+// their own target while still verifying referenced members against site exclusions.
 // Fails closed (.Err) if membership cannot be verified while exclusions are active or depth > 8.
 pub fn expand_group_members(
     mirror: SiteMirror,
@@ -1256,7 +1256,7 @@ pub fn expand_group_members(
     let expands_as_group = is_group_dom || is_platform_group || (has_member_list && is_controllable_group_domain(dom))
 
     // Non-group containers with `attributes.entity_id` (e.g. HA-native `scene.*`, min_max `sensor.*`):
-    // keep `lower` as the dispatched target, while still enforcing member exclusion checks!
+    // keep `lower` as the dispatched target, while still enforcing member exclusion checks.
     if !expands_as_group {
         if site_has_exclusions(mirror.config.exclusions) {
             if mirror.registry.mirror_status != "ready" {
@@ -1473,7 +1473,7 @@ priv fn check_config_object_exclusion(mirror: SiteMirror, kind: str, raw_id: str
         }
     }
 
-    // Fail closed if this kind has entity/prefix exclusions and the config ID could not be mapped!
+    // Fail closed if this kind has entity/prefix exclusions and the config ID could not be mapped.
     if fail_closed_unmapped && !resolved_known && kind_has_entity_exclusions(mirror.config.exclusions, k) {
         return true
     }
@@ -1503,7 +1503,7 @@ test "mirror is_config_object_excluded catches numeric attributes.id, renamed sc
             exclusions: parse_exclusion_rules("", "automation.secret_alarm,script.private_lock,input_boolean.secret_flag")?,
         },
     }
-    // Unready mirror with exclusions must fail closed!
+    // Unready mirror with exclusions must fail closed.
     assert is_config_object_excluded(mirror, "automation", "9999999")
     mirror.registry.mirror_status = "ready"
 
@@ -1536,7 +1536,7 @@ test "mirror is_config_object_excluded catches numeric attributes.id, renamed sc
     assert is_config_object_excluded(mirror, "script", "lock_house")
     assert is_helper_id_excluded(mirror, "input_boolean", "orig_flag")
     assert !is_config_object_excluded(mirror, "automation", "9999999")
-    // Unmapped automation id must fail closed when automation entity exclusions exist!
+    // Unmapped automation id must fail closed when automation entity exclusions exist.
     assert is_config_object_excluded(mirror, "automation", "8888888")
     assert resolve_config_id_from_mirror(mirror, "automation", "automation.secret_alarm") == "1700001234567"
     assert resolve_entity_registry_uuid(mirror, "0123456789abcdef0123456789abcdef") == .Some("script.private_lock")
@@ -1602,14 +1602,14 @@ test "mirror handles subscribe_entities diffs, u64::MAX cursor safely, and hides
     assert got_str.contains("2026-01-01T00:00:00Z")
     assert !got_str.contains("LEAK_TEST")
 
-    // Overflow-trap regression test: u64::MAX cursor MUST NOT trap!
+    // Overflow-trap regression test: u64::MAX cursor must not trap.
     let max_cur = find_entities_in_site(mirror, FindFilter { query: "kitchen", limit: 25u64, cursor: .Some("o:18446744073709551615") })
     assert max_cur is .Ok(_)
-    // Malformed cursor MUST fail cleanly!
+    // Malformed cursor must fail cleanly.
     assert find_entities_in_site(mirror, FindFilter { query: "kitchen", cursor: .Some("bad_cursor") }) is .Err(_)
 }
 
-test "invariants I1: config_entries fault transitions ignore transient states and emit setup_error" {
+test "mirror config_entries fault transitions ignore transient states and emit setup_error" {
     let reg = RegistryStore {}
     let ex = SiteExclusionRules {}
     let init_ev = std.json.Value.parse(r#"[{"type":null,"entry":{"entry_id":"ce-1","domain":"hue","title":"Hue","state":"loaded"}}]"#)?
@@ -1623,7 +1623,7 @@ test "invariants I1: config_entries fault transitions ignore transient states an
     assert f2.len() == 1u64 && f2[0].state == "setup_error"
 }
 
-test "resources RES-02: O(D+E) excluded_device_ids_map and count_visible_devices match is_device_excluded parity" {
+test "mirror O(D+E) excluded_device_ids_map and count_visible_devices match is_device_excluded parity" {
     let m = SiteMirror {
         config: SiteConfig {
             name: "home",
@@ -1669,7 +1669,7 @@ test "resources RES-02: O(D+E) excluded_device_ids_map and count_visible_devices
     assert count_visible_devices(open_m) == 2u64
 }
 
-test "final review O-P1-2 & O-P2-1: scene.turn_on keeps scene target with exclusion check and overview/broken ignore not_loaded" {
+test "mirror scene.turn_on keeps scene target with exclusion check and overview/broken ignore not_loaded" {
     let m = SiteMirror {
         config: SiteConfig {
             name: "home",
@@ -1696,7 +1696,7 @@ test "final review O-P1-2 & O-P2-1: scene.turn_on keeps scene target with exclus
     let out_ex: Vec<str> = []
     assert expand_group_members(m, "scene.with_lock", mut out_ex) is .Err(_)
 
-    // Ignored discovery (not_loaded) and setup_in_progress must NOT count as failing in overview/broken!
+    // Ignored discovery (not_loaded) and setup_in_progress must not count as failing in overview/broken.
     m.registry.config_entries.push(ConfigEntryRecord { entry_id: "e1", domain: "hue", title: "Hue", state: "loaded" })
     m.registry.config_entries.push(ConfigEntryRecord { entry_id: "e2", domain: "ipp", title: "Ignored Printer", state: "not_loaded" })
     m.registry.config_entries.push(ConfigEntryRecord { entry_id: "e3", domain: "mqtt", title: "Starting", state: "setup_in_progress" })

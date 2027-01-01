@@ -339,7 +339,7 @@ test "sites.json supports N sites, rejects inline secrets, unknown keys, HA_MULT
             "sites": [
                 {"name": "home", "url": "http://192.0.2.10:8123", "token_env": "HA_HOME_TEST_TOK", "policy": "full_edit", "exclude_domains": ["camera"]},
                 {"name": "cabin", "url": "https://ha.example.com:8443/", "token_env": "HA_CABIN_TEST_TOK", "policy": "read_only"},
-                {"name": "staging", "url": "https://[fd00::1]:8123", "policy": "safe_control", "exclude_entities": ["sensor.pin_*"]}
+                {"name": "staging", "url": "https://[fd00::1]:8123", "policy": "control", "exclude_entities": ["sensor.pin_*"]}
             ]
         }"#
         let loaded = parse_sites_json(ok_json)?
@@ -348,6 +348,7 @@ test "sites.json supports N sites, rejects inline secrets, unknown keys, HA_MULT
         assert loaded.default_site == .Some("home")
         assert loaded.sites[1].url == "https://ha.example.com:8443"
         assert loaded.sites[2].url == "https://[fd00::1]:8123"
+        assert loaded.sites[2].policy == .Control
         assert is_entity_excluded(loaded.sites[0].exclusions, "camera.front")
         assert is_entity_excluded(loaded.sites[2].exclusions, "sensor.pin_code")
 
@@ -359,7 +360,7 @@ test "sites.json supports N sites, rejects inline secrets, unknown keys, HA_MULT
         // token_env pointing to MCP server's own HA_MULTI_* secret MUST fail closed.
         assert (try parse_sites_json(r#"{"version":1,"sites":[{"name":"home","url":"http://192.0.2.10:8123","token_env":"HA_MULTI_RW_BEARER_TOKEN"}]}"#)).is_err()
 
-        // Empty-host URLs MUST return Err without out-of-bounds slice trap!
+        // Empty-host URLs must return Err without an out-of-bounds slice trap.
         assert validate_site_url("http://") is .Err(_)
         assert validate_site_url("https://") is .Err(_)
         // Embedded URL credentials, unsupported schemes, paths, bad ports, duplicate names, and "all" MUST fail closed.

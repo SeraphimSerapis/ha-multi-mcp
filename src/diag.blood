@@ -83,7 +83,7 @@ priv fn contains_excluded_entity_substr(lower: str, target: str) -> bool {
     let cur: u64 = 0u64
     while cur < lower.len() {
         let pos = lower.find_from(target, cur) ?? return false
-        // Allow '_' before entity_id so HA repair issue_ids like "bad_ref_sensor.secret_pin" are caught!
+        // Allow '_' before entity_id so HA repair issue_ids like "bad_ref_sensor.secret_pin" are caught.
         let before_ok = pos == 0u64 || (!std.text.is_ascii_alnum(std.text.byte(lower, pos - 1u64)) && std.text.byte(lower, pos - 1u64) != 46u8)
         let end = pos + target.len()
         let after_ok = end >= lower.len() || (!std.text.is_ascii_alnum(std.text.byte(lower, end)) && std.text.byte(lower, end) != 95u8 && std.text.byte(lower, end) != 46u8)
@@ -953,7 +953,7 @@ test "diag computes exact history stats, ISO timestamps, and exact entity token 
     assert !contains_exact_entity_token(r#"{"entity":"my_light.kitchen"}"#, "light.kitchen")
 }
 
-test "final review O-P1-4, O-P2-2, O-P2-4: history end_time, index-preserving exclusion mask, and newest-first traces" {
+test "diag history end_time, index-preserving exclusion mask, and newest-first traces" {
     let hp = build_history_period_path("2026-12-28T00:00:00Z", "2026-12-31T00:00:00Z", "sensor.temp")
     assert hp.contains("end_time=2026-12-31T00:00:00Z")
     assert hp.contains("filter_entity_id=sensor.temp")
@@ -965,7 +965,7 @@ test "final review O-P1-4, O-P2-2, O-P2-4: history end_time, index-preserving ex
     assert !enc.contains("lock.front_door")
     assert enc.contains("\"[EXCLUDED]\"")
     assert json_contains_redacted_marker(masked)
-    // Array indices MUST stay aligned (len == 3, element 2 still "light.b")!
+    // Array indices must stay aligned (len == 3, element 2 still "light.b").
     if masked.get_view("entities") is .Some(.List { items }) {
         assert items.len() == 3u64
         assert items.get(0u64).as_str() == .Some("light.a")

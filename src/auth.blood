@@ -38,7 +38,20 @@ pub fn ct_str_eq(a: str, b: str) -> bool {
     std.crypto.ct_eq(ha, hb)
 }
 
-// Validate bearer token configuration at boot: require >= 16 bytes, no whitespace, and distinct RO/RW tokens.
+// Detect obvious placeholder/template tokens so copy-pasted examples fail closed at startup.
+pub fn is_placeholder_bearer_token(tok: str) -> bool {
+    let lower = std.text.ascii_lower_str(tok.trim())
+    lower.contains("replace-with-")
+        || lower.contains("changeme")
+        || lower.contains("placeholder")
+        || lower.contains("your-token")
+        || lower.contains("example-token")
+        || lower.contains("<")
+        || lower.contains(">")
+}
+
+// Validate bearer token configuration at boot: require >= 16 bytes, no whitespace,
+// no obvious placeholders, and distinct RO/RW tokens.
 pub fn validate_bearer_config(ro_token: str, rw_token: str) -> Result<(), str> {
     if ro_token.is_empty() && rw_token.is_empty() {
         return .Err("At least one bearer token (HA_MULTI_RO_BEARER_TOKEN or HA_MULTI_RW_BEARER_TOKEN) must be configured")
@@ -46,13 +59,39 @@ pub fn validate_bearer_config(ro_token: str, rw_token: str) -> Result<(), str> {
     if !ro_token.is_empty() && (ro_token.trim().len() < MIN_BEARER_TOKEN_BYTES || ro_token.trim() != ro_token) {
         return .Err("HA_MULTI_RO_BEARER_TOKEN must be at least 16 non-whitespace characters")
     }
+    if !ro_token.is_empty() && is_placeholder_bearer_token(ro_token) {
+        return .Err("HA_MULTI_RO_BEARER_TOKEN looks like a placeholder value; generate a random token with `openssl rand -hex 32`")
+    }
     if !rw_token.is_empty() && (rw_token.trim().len() < MIN_BEARER_TOKEN_BYTES || rw_token.trim() != rw_token) {
         return .Err("HA_MULTI_RW_BEARER_TOKEN must be at least 16 non-whitespace characters")
+    }
+    if !rw_token.is_empty() && is_placeholder_bearer_token(rw_token) {
+        return .Err("HA_MULTI_RW_BEARER_TOKEN looks like a placeholder value; generate a random token with `openssl rand -hex 32`")
     }
     if !ro_token.is_empty() && !rw_token.is_empty() && ct_str_eq(ro_token, rw_token) {
         return .Err("HA_MULTI_RO_BEARER_TOKEN and HA_MULTI_RW_BEARER_TOKEN must be distinct")
     }
     .Ok(())
+}
+
+pub enum AuthDecision {
+    Authorized(AuthProfile)
+    Unauthorized
+    Forbidden
+}
+
+// Authenticate bearer first (HTTP 401 Unauthorized on missing or invalid token),
+// then authorize route/mode policy (HTTP 403 Forbidden for valid RO token on /mcp/rw or RO mode ceiling).
+pub fn check_request_auth(cfg: AuthConfig, route_kind: u32, bearer: Option<str>) -> AuthDecision {
+    let tok = bearer ?? return .Unauthorized
+    if tok.is_empty() { return .Unauthorized }
+    let is_ro = !cfg.ro_token.is_empty() && ct_str_eq(tok, cfg.ro_token)
+    let is_rw = !cfg.rw_token.is_empty() && ct_str_eq(tok, cfg.rw_token)
+    if !is_ro && !is_rw { return .Unauthorized }
+    match authorize_request(cfg, route_kind, tok) {
+        .Some(p) => .Authorized(p),
+        .None => .Forbidden,
+    }
 }
 
 // Route + bearer -> effective profile, intersected with server mode ceiling.
@@ -164,4 +203,25 @@ test "auth enforces mode ceiling, distinct tokens, route separation, and tool ma
     assert tool_allowed_for_profile(.Full, "ha_edit")
     assert principal_label_for_auth(rw_cfg, .RwOnly) == principal_label_for_auth(rw_cfg, .Full)
     assert principal_label_for_auth(rw_cfg, .RwOnly) != principal_label_for_auth(rw_cfg, .Ro)
+
+    // Placeholder bearer tokens must be rejected at startup, while real/test tokens pass.
+    assert validate_bearer_config("replace-with-random-ro-token-at-least-16-bytes", "") is .Err(_)
+    assert validate_bearer_config("REPLACE-WITH-something-long-1234", "") is .Err(_)
+    assert validate_bearer_config("", "changeme-super-long-token-value") is .Err(_)
+    assert validate_bearer_config("my-Placeholder-token-12345", "") is .Err(_)
+    assert validate_bearer_config("your-token-goes-here-12345", "") is .Err(_)
+    assert validate_bearer_config("", "example-token-0123456789abcdef") is .Err(_)
+    assert validate_bearer_config("<generate-a-strong-token>", "") is .Err(_)
+    assert validate_bearer_config("ro-matrix-token-0123456789abcdef", "rw-matrix-token-fedcba9876543210") is .Ok(())
+    assert validate_bearer_config("ro-e2e-token-0123456789abcdef01", "rw-e2e-token-fedcba9876543210fe") is .Ok(())
+
+    // Distinguish 401 Unauthorized (missing/invalid bearer) from 403 Forbidden (valid token, disallowed route/mode).
+    assert check_request_auth(rw_cfg, 1u32, .None) is .Unauthorized
+    assert check_request_auth(rw_cfg, 1u32, .Some("")) is .Unauthorized
+    assert check_request_auth(rw_cfg, 1u32, .Some("wrong-token-value")) is .Unauthorized
+    assert check_request_auth(rw_cfg, 2u32, .Some("wrong-token-value")) is .Unauthorized
+    assert check_request_auth(rw_cfg, 2u32, .Some(rw_cfg.ro_token.clone())) is .Forbidden
+    assert check_request_auth(rw_cfg, 2u32, .Some(rw_cfg.rw_token.clone())) is .Authorized(.RwOnly)
+    assert check_request_auth(ro_cfg, 2u32, .Some(ro_cfg.rw_token.clone())) is .Forbidden
+    assert check_request_auth(ro_cfg, 3u32, .Some(ro_cfg.rw_token.clone())) is .Authorized(.Ro)
 }

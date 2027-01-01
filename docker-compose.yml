@@ -1,0 +1,29 @@
+services:
+  ha-multi-mcp:
+    image: ghcr.io/seraphimserapis/ha-multi-mcp:v0.1.0
+    container_name: ha-multi-mcp
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:8765:8765"
+    env_file:
+      - .env
+    environment:
+      HA_MULTI_MODE: ${HA_MULTI_MODE:-ro}
+    volumes:
+      - ./config/sites.json:/config/sites.json:ro
+      - ha_multi_mcp_data:/data
+    healthcheck:
+      test: ["CMD", "/ha-multi-mcp", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  ha_multi_mcp_data:

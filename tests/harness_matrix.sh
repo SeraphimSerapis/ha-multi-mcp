@@ -218,10 +218,18 @@ code, _ = raw_http(
     b"Content-Length: 2\r\n\r\n{}"
 )
 assert code == 403, f"expected 403 for disallowed Host, got {code}"
-# Executor RO token refused on /mcp/rw
+# Missing bearer token -> 401 with WWW-Authenticate: Bearer
+st, _, hdrs, _ = http_req("/mcp/ro", "POST", {"jsonrpc": "2.0", "id": 30, "method": "tools/list", "params": {"_meta": meta_modern}}, {})
+assert st == 401 and "bearer" in (hdrs.get("WWW-Authenticate") or hdrs.get("www-authenticate") or "").lower(), (st, hdrs)
+# Invalid bearer token -> 401 with WWW-Authenticate: Bearer (on both /mcp/ro and /mcp/rw)
+st, _, hdrs, _ = http_req("/mcp/ro", "POST", {"jsonrpc": "2.0", "id": 30, "method": "tools/list", "params": {"_meta": meta_modern}}, {"Authorization": "Bearer wrong-token-0123456789"})
+assert st == 401 and "bearer" in (hdrs.get("WWW-Authenticate") or hdrs.get("www-authenticate") or "").lower(), (st, hdrs)
+st, _, hdrs, _ = http_req("/mcp/rw", "POST", {"jsonrpc": "2.0", "id": 30, "method": "tools/list", "params": {"_meta": meta_modern}}, {"Authorization": "Bearer wrong-token-0123456789"})
+assert st == 401 and "bearer" in (hdrs.get("WWW-Authenticate") or hdrs.get("www-authenticate") or "").lower(), (st, hdrs)
+# Executor valid RO token refused on /mcp/rw -> 403 Forbidden
 st, _, _, _ = http_req("/mcp/rw", "POST", {"jsonrpc": "2.0", "id": 31, "method": "tools/list", "params": {"_meta": meta_modern}}, {"Authorization": f"Bearer {ro_tok}"})
 assert st == 403, st
-print("PASS LiteLLM Docker DNS Host + Executor RO/RW isolation")
+print("PASS LiteLLM Docker DNS Host + HTTP 401/403 auth & Executor RO/RW isolation")
 
 print("=== 5. Duplicate headers, untrusted Origin, oversized 413, 405, unknown/expired session 404 ===")
 # Duplicate Authorization -> 400

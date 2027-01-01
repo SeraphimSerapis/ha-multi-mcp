@@ -3,7 +3,7 @@ namespace hamulti
 // Slice 5 & 6: Single-site Home Assistant configuration authoring (`ha_edit`):
 // - Lossless JSON Pointer patching with mandatory `if_revision` + `expected` old value
 // - Automations, scripts, dashboards, scenes, storage + allowlisted config-flow helpers,
-//   registries (entity/device/area/floor/label + bulk), calendars, to-dos, energy,
+//   registries (entity/device/area/label + bulk), calendars, to-dos, energy,
 //   allowlisted Core `supervisor/api` add-on JSON ops, and `ha_multi_bridge` YAML patching.
 // - Durable fsync journal, atomic per-object backups, pre-edit validator, and post-write verify.
 
@@ -326,7 +326,7 @@ priv fn mark_write_attempted(flag: std.sync.Shared<std.sync.Atomic<u32>>) {
 
 // Verify that a REST config document's root is a JSON object and its top-level `id`
 // matches the URL config key on automation/scene writes (HA 2026.12 `_write_value` lets
-// body `id` overwrite the URL key, which would create duplicate IDs and break read-back, A-1).
+// body `id` overwrite the URL key, which would create duplicate IDs and break read-back).
 pub fn validate_rest_doc_id(
     kind: str,
     url_id: str,
@@ -362,6 +362,156 @@ pub fn validate_rest_doc_id(
     .Ok(())
 }
 
+priv fn pointer_path_is_ancestor(ancestor: str, path: str) -> bool {
+    if ancestor.is_empty() { return !path.is_empty() }
+    path.starts_with("${ancestor}/")
+}
+
+// Verify that every mutating JSON Pointer patch op survived in the post-write read-back document.
+// Rejects unrelated or corrupted read-back documents even when their revision differs from live_rev.
+pub fn verify_patch_postconditions(verify_doc: std.json.Value, ops: [JsonPatchOp]) -> Result<(), str> {
+    for i in 0..ops.len() {
+        let p = ops[i]
+        let op = std.text.ascii_lower_str(p.op.trim())
+        if op == "test" { continue }
+
+        let superseded = false
+        let refined = false
+        for j in (i + 1u64)..ops.len() {
+            let later_op = std.text.ascii_lower_str(ops[j].op.trim())
+            if later_op == "test" { continue }
+            if ops[j].path == p.path || pointer_path_is_ancestor(ops[j].path, p.path) {
+                superseded = true
+                break
+            }
+            if pointer_path_is_ancestor(p.path, ops[j].path) {
+                refined = true
+            }
+        }
+        if superseded { continue }
+
+        let tokens = parse_json_pointer(p.path)?
+        if op == "add" || op == "replace" {
+            let raw_val = p.value.clone() ?? return .Err("Post-write verification failed: missing expected value for '${op}' at '${p.path}'")
+            let want = unwrap_lossless_sentinels(raw_val)
+            if op == "add" && !tokens.is_empty() && tokens[tokens.len() - 1u64] == "-" {
+                let parent_tokens: Vec<str> = []
+                for t in 0..(tokens.len() - 1u64) {
+                    parent_tokens.push(tokens[t].clone())
+                }
+                let parent = resolve_json_pointer(verify_doc, parent_tokens.view_of()) ?? return .Err("Post-write verification failed: parent array for '${p.path}' is missing in read-back document")
+                match parent {
+                    .List { items } => {
+                        let found = for k in 0..items.len() {
+                            if json_values_equal(items.get(k), want) { break true }
+                        } else {
+                            false
+                        }
+                        if !found {
+                            return .Err("Post-write verification failed: appended value at '${p.path}' did not survive in read-back document")
+                        }
+                    }
+                    _ => return .Err("Post-write verification failed: parent of '${p.path}' is not an array in read-back document"),
+                }
+                continue
+            }
+            let actual = resolve_json_pointer(verify_doc, tokens.view_of()) ?? return .Err("Post-write verification failed: patched path '${p.path}' is missing in read-back document")
+            if !refined && !json_values_equal(actual, want) {
+                return .Err("Post-write verification failed: value at '${p.path}' does not match patched value")
+            }
+        } else if op == "remove" {
+            if tokens.is_empty() { continue }
+            let parent_tokens: Vec<str> = []
+            for t in 0..(tokens.len() - 1u64) {
+                parent_tokens.push(tokens[t].clone())
+            }
+            let parent_opt = resolve_json_pointer(verify_doc, parent_tokens.view_of())
+            let is_parent_list = match parent_opt {
+                .Some(.List { .. }) => true,
+                _ => false,
+            }
+            if is_parent_list {
+                if resolve_json_pointer(verify_doc, tokens.view_of()) is .Some(remaining) {
+                    if p.expected is .Some(exp_raw) {
+                        if json_values_equal(remaining, unwrap_lossless_sentinels(exp_raw)) {
+                            return .Err("Post-write verification failed: removed element at '${p.path}' is still present in read-back document")
+                        }
+                    }
+                }
+            } else if resolve_json_pointer(verify_doc, tokens.view_of()).is_some() {
+                return .Err("Post-write verification failed: removed path '${p.path}' is still present in read-back document")
+            }
+        }
+    }
+    .Ok(())
+}
+
+// Verify key identity and defining fields survived on REST create/restore or dashboard restore
+// when Home Assistant normalizes the saved document.
+pub fn verify_doc_postconditions(
+    kind: str,
+    expected_id: str,
+    intended_doc: std.json.Value,
+    verify_doc: std.json.Value,
+) -> Result<(), str> {
+    if !verify_doc.is_object() {
+        return .Err("Post-write verification failed: read-back ${kind} is not a JSON object")
+    }
+    if kind == "automation" || kind == "scene" || kind == "script" {
+        match validate_rest_doc_id(kind, expected_id, verify_doc, intended_doc.get_view("id").is_some()) {
+            .Ok(()) => (),
+            .Err(msg) => return .Err("Post-write verification failed: ${msg}"),
+        }
+    }
+    let identity_keys = ["id", "alias", "name", "title", "mode", "description"]
+    let checked_any = false
+    for i in 0..identity_keys.len() {
+        let k = identity_keys[i]
+        if intended_doc.get_view(k) is .Some(want) {
+            if want.is_null() { continue }
+            checked_any = true
+            let actual = verify_doc.get_view(k) ?? return .Err("Post-write verification failed: ${kind} read-back is missing field '${k}'")
+            if !json_values_equal(actual.to_owned(), want.to_owned()) {
+                return .Err("Post-write verification failed: ${kind} read-back field '${k}' does not match written value")
+            }
+        }
+    }
+    if kind == "dashboard" {
+        if intended_doc.get_view("views") is .Some(.List { items: want_views }) {
+            checked_any = true
+            match verify_doc.get_view("views") {
+                .Some(.List { items: got_views }) => {
+                    if got_views.len() != want_views.len() {
+                        return .Err("Post-write verification failed: dashboard read-back view count (${got_views.len()}) differs from written count (${want_views.len()})")
+                    }
+                    for vi in 0..want_views.len() {
+                        if want_views.get(vi).get_view("title") is .Some(wt) {
+                            let gt = got_views.get(vi).get_view("title") ?? return .Err("Post-write verification failed: dashboard view[${vi}] missing title in read-back")
+                            if !json_values_equal(gt.to_owned(), wt.to_owned()) {
+                                return .Err("Post-write verification failed: dashboard view[${vi}] title mismatch in read-back")
+                            }
+                        }
+                    }
+                }
+                _ => return .Err("Post-write verification failed: dashboard read-back is missing 'views' list"),
+            }
+        }
+    }
+    if !checked_any {
+        if intended_doc is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if k == "trigger" || k == "condition" || k == "action" { continue }
+                let actual = verify_doc.get_view(k) ?? return .Err("Post-write verification failed: ${kind} read-back is missing field '${k}'")
+                if !json_values_equal(actual.to_owned(), values.get(i)) {
+                    return .Err("Post-write verification failed: ${kind} read-back field '${k}' does not match written value")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
 priv fn patch_rest_config_object(
     ep: HaEndpoint,
     mirror: SiteMirror,
@@ -383,7 +533,7 @@ priv fn patch_rest_config_object(
     let if_rev = json_str_field(arg_val, "if_revision") ?? return .Err("${kind}.patch requires 'if_revision' from a prior ha_read")
     let ops = parse_patch_ops_from_json(arg_val)?
 
-    // Re-fetch live config from HA right before patching to catch concurrent out-of-band edits!
+    // Re-fetch live config from HA right before patching to catch concurrent out-of-band edits.
     let live_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
     let live_doc = std.json.Value.parse(live_txt) ?? return .Err("Malformed live ${kind} config from HA")
     let live_rev = compute_doc_revision(live_doc)
@@ -398,7 +548,7 @@ priv fn patch_rest_config_object(
         return .Err("Pre-edit validation failed: ${vrep.errors[0]}")
     }
 
-    // Write atomic pre-edit backup BEFORE mutating HA!
+    // Write atomic pre-edit backup before mutating HA.
     let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: kind.clone(), resource_id: id.clone() }
     let backup_id = try { write_object_backup(bspec, live_doc)? } catch {
         std.sys.IoError { .. } => return .Err("Failed to persist pre-edit atomic backup"),
@@ -408,12 +558,19 @@ priv fn patch_rest_config_object(
     let _ = post_rest_mutation(ep, "${api_prefix}/${id}", patched.encode(), 262_144u64, wrote_flag)?
     reload_ha_domain(ep, kind)?
 
-    // Post-write read-back verification!
+    // Post-write read-back verification.
     let verify_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
     let verify_doc = std.json.Value.parse(verify_txt) ?? return .Err("Post-write read-back returned invalid JSON")
     let new_rev = compute_doc_revision(verify_doc)
     if intended_rev != live_rev && new_rev == live_rev {
         return .Err("Post-write verification failed: HA returned unchanged revision after ${kind}.patch")
+    }
+    let warnings = vrep.warnings.clone()
+    let normalized = false
+    if new_rev != intended_rev {
+        verify_patch_postconditions(verify_doc, ops.view_of())?
+        normalized = true
+        warnings.push("Home Assistant normalized the saved ${kind} document (revision differs from intended_revision); all patched fields were verified.")
     }
 
     let out = std.json.object()
@@ -421,9 +578,13 @@ priv fn patch_rest_config_object(
     out.push("id", std.json.Value.Str { value: move id })
     out.push("previous_revision", std.json.Value.Str { value: move live_rev })
     out.push("new_revision", std.json.Value.Str { value: move new_rev })
+    if normalized {
+        out.push("normalized", std.json.Value.Bool { value: true })
+        out.push("intended_revision", std.json.Value.Str { value: move intended_rev })
+    }
     out.push("backup_id", std.json.Value.Str { value: move backup_id })
     out.push("reloaded", std.json.Value.Bool { value: true })
-    if !vrep.warnings.is_empty() { out.push("warnings", to_json_value(vrep.warnings)) }
+    if !warnings.is_empty() { out.push("warnings", to_json_value(warnings)) }
     .Ok(out.finish())
 }
 
@@ -448,15 +609,28 @@ priv fn create_rest_config_object(
     validate_rest_doc_id(kind, id, clean_cfg, false)?
     let vrep = validate_ha_config_object(mirror, clean_cfg)
     if !vrep.errors.is_empty() { return .Err("Validation failed: ${vrep.errors[0]}") }
+    let intended_rev = compute_doc_revision(clean_cfg)
     let _ = post_rest_mutation(ep, "${api_prefix}/${id}", clean_cfg.encode(), 262_144u64, wrote_flag)?
     reload_ha_domain(ep, kind)?
     let verify_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
     let verify_doc = std.json.Value.parse(verify_txt) ?? return .Err("Post-create read-back returned invalid JSON for ${kind} '${id}'")
     let final_rev = compute_doc_revision(verify_doc)
+    let warnings = vrep.warnings.clone()
+    let normalized = false
+    if final_rev != intended_rev {
+        verify_doc_postconditions(kind, id, clean_cfg, verify_doc)?
+        normalized = true
+        warnings.push("Home Assistant normalized the created ${kind} document (revision differs from intended_revision); key fields were verified.")
+    }
     let out = std.json.object()
     out.push("created", std.json.Value.Bool { value: true })
     out.push("id", std.json.Value.Str { value: move id })
     out.push("revision", std.json.Value.Str { value: move final_rev })
+    if normalized {
+        out.push("normalized", std.json.Value.Bool { value: true })
+        out.push("intended_revision", std.json.Value.Str { value: move intended_rev })
+    }
+    if !warnings.is_empty() { out.push("warnings", to_json_value(warnings)) }
     .Ok(out.finish())
 }
 
@@ -529,7 +703,7 @@ priv fn restore_rest_config_object(
     let vrep = validate_ha_config_object(mirror, doc)
     if !vrep.errors.is_empty() { return .Err("Backup validation failed: ${vrep.errors[0]}") }
 
-    // Check current live revision and back up intervening state BEFORE overwriting!
+    // Check current live revision and back up intervening state before overwriting.
     let pre_backup_id: Option<str> = .None
     let exists_now = ha_rest_config_exists(ep, "${api_prefix}/${id}")?
     if exists_now {
@@ -550,16 +724,30 @@ priv fn restore_rest_config_object(
         return .Err("REVISION_CONFLICT: ${kind} '${id}' no longer exists; pass allow_missing=true to restore a deleted object.")
     }
 
+    let intended_rev = compute_doc_revision(doc)
     let _ = post_rest_mutation(ep, "${api_prefix}/${id}", doc.encode(), 262_144u64, wrote_flag)?
     reload_ha_domain(ep, kind)?
     let verify_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
     let verify_doc = std.json.Value.parse(verify_txt) ?? return .Err("Post-restore read-back returned invalid JSON")
+    let new_rev = compute_doc_revision(verify_doc)
+    let warnings = vrep.warnings.clone()
+    let normalized = false
+    if new_rev != intended_rev {
+        verify_doc_postconditions(kind, id, doc, verify_doc)?
+        normalized = true
+        warnings.push("Home Assistant normalized the restored ${kind} document (revision differs from intended_revision); key fields were verified.")
+    }
     let out = std.json.object()
     out.push("restored", std.json.Value.Bool { value: true })
     out.push("id", std.json.Value.Str { value: move id })
     out.push("backup_id", std.json.Value.Str { value: move bid })
-    out.push("new_revision", std.json.Value.Str { value: compute_doc_revision(verify_doc) })
+    out.push("new_revision", std.json.Value.Str { value: move new_rev })
+    if normalized {
+        out.push("normalized", std.json.Value.Bool { value: true })
+        out.push("intended_revision", std.json.Value.Str { value: move intended_rev })
+    }
     if pre_backup_id is .Some(pb) { out.push("pre_restore_backup_id", std.json.Value.Str { value: move pb }) }
+    if !warnings.is_empty() { out.push("warnings", to_json_value(warnings)) }
     .Ok(out.finish())
 }
 
@@ -626,6 +814,13 @@ priv fn patch_dashboard_object(
     if intended_rev != live_rev && new_rev == live_rev {
         return .Err("Post-write verification failed: dashboard returned unchanged revision after save")
     }
+    let warnings = vrep.warnings.clone()
+    let normalized = false
+    if new_rev != intended_rev {
+        verify_patch_postconditions(verify_doc, ops.view_of())?
+        normalized = true
+        warnings.push("Home Assistant normalized the saved dashboard document (revision differs from intended_revision); all patched fields were verified.")
+    }
     let out = std.json.object()
     out.push("kind", std.json.Value.Str { value: "dashboard" })
     out.push("url_path", match url_path {
@@ -634,7 +829,12 @@ priv fn patch_dashboard_object(
     })
     out.push("previous_revision", std.json.Value.Str { value: move live_rev })
     out.push("new_revision", std.json.Value.Str { value: move new_rev })
+    if normalized {
+        out.push("normalized", std.json.Value.Bool { value: true })
+        out.push("intended_revision", std.json.Value.Str { value: move intended_rev })
+    }
     out.push("backup_id", std.json.Value.Str { value: move backup_id })
+    if !warnings.is_empty() { out.push("warnings", to_json_value(warnings)) }
     .Ok(out.finish())
 }
 
@@ -729,9 +929,7 @@ pub fn dispatch_edit_op(
     arg_val: std.json.Value,
     wrote_flag: std.sync.Shared<std.sync.Atomic<u32>>,
 ) -> Result<std.json.Value, str> needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    if json_contains_redacted_marker(arg_val) {
-        return .Err("Refusing edit containing literal '[REDACTED]' placeholder.")
-    }
+    reject_echoed_redaction_markers(arg_val, "ha_edit arguments")?
     // Automations
     if op == "automations.patch" {
         return patch_rest_config_object(ep, mirror, data_dir, "automation", "/api/config/automation/config", arg_val, wrote_flag)
@@ -793,6 +991,7 @@ pub fn dispatch_edit_op(
         let pre_bid = try { write_object_backup(bspec, live_doc)? } catch {
             std.sys.IoError { .. } => return .Err("Failed to persist pre-restore dashboard backup")
         }
+        let intended_rev = compute_doc_revision(doc)
         let save_cmd = match url_path {
             .Some(up) => "{\"type\":\"lovelace/config/save\",\"url_path\":${std.json.encode(up)},\"config\":${doc.encode()}}",
             .None => "{\"type\":\"lovelace/config/save\",\"config\":${doc.encode()}}",
@@ -809,6 +1008,14 @@ pub fn dispatch_edit_op(
             .AuthInvalid(msg) => return .Err("HA_AUTH_INVALID: ${msg}"),
             .TransportError(msg) => return .Err(move msg),
         }
+        let new_rev = compute_doc_revision(verify_doc)
+        let warnings = vrep.warnings.clone()
+        let normalized = false
+        if new_rev != intended_rev {
+            verify_doc_postconditions("dashboard", res_id, doc, verify_doc)?
+            normalized = true
+            warnings.push("Home Assistant normalized the restored dashboard document (revision differs from intended_revision); key fields were verified.")
+        }
         let out = std.json.object()
         out.push("restored", std.json.Value.Bool { value: true })
         out.push("url_path", match url_path {
@@ -817,7 +1024,12 @@ pub fn dispatch_edit_op(
         })
         out.push("backup_id", std.json.Value.Str { value: move bid })
         out.push("pre_restore_backup_id", std.json.Value.Str { value: move pre_bid })
-        out.push("new_revision", std.json.Value.Str { value: compute_doc_revision(verify_doc) })
+        out.push("new_revision", std.json.Value.Str { value: move new_rev })
+        if normalized {
+            out.push("normalized", std.json.Value.Bool { value: true })
+            out.push("intended_revision", std.json.Value.Str { value: move intended_rev })
+        }
+        if !warnings.is_empty() { out.push("warnings", to_json_value(warnings)) }
         return .Ok(out.finish())
     }
 
@@ -888,7 +1100,7 @@ pub fn dispatch_edit_op(
             if op != "helpers.create" {
                 return .Err("Config-flow helper '${htype}' only supports helpers.create via MCP; manage existing entries via HA UI or registries.")
             }
-            // Validate required `config` and pre-edit exclusions BEFORE opening a config flow!
+            // Validate required `config` and pre-edit exclusions before opening a config flow.
             let data = try { arg_val.get("config")? } catch { std.NotFound { .. } => return .Err("Config-flow helper create requires 'config'") }
             let clean_data = unwrap_lossless_sentinels(data)
             let vrep = validate_ha_config_object(mirror, clean_data)
@@ -969,7 +1181,7 @@ pub fn dispatch_edit_op(
                     return .Err("Config-flow helper '${htype}' rejected with HTTP ${status}: ${body}")
                 }
                 .TransportOrServerError(msg) => {
-                    // Ambiguous transport/5xx failure on the committing POST must record OutcomeUnknown!
+                    // Ambiguous transport/5xx failure on the committing POST must record OutcomeUnknown.
                     mark_write_attempted(wrote_flag)
                     return .Err(move msg)
                 }
@@ -990,7 +1202,7 @@ pub fn dispatch_edit_op(
         return .Err("Helper type '${htype}' is not in the allowlisted storage/config-flow helper list.")
     }
 
-    // Registries (strictly rejects reserved "type" and "id" keys to block WS command smuggling!)
+    // Registries (strictly rejects reserved "type" and "id" keys to block WS command smuggling).
     if op == "registries.update_entity" {
         let eid = json_str_field(arg_val, "entity_id") ?? return .Err("registries.update_entity requires 'entity_id'")
         if is_entity_excluded(mirror.config.exclusions, eid) {
@@ -1184,6 +1396,7 @@ priv const EDIT_MAX_WALL_NS: u64 = 25_000_000_000u64
 priv layer EditLuaHost(
     ep: HaEndpoint,
     live_mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    event_bus: std.sync.Shared<std.sync.Mutex<EventBus>>,
     data_dir: str,
     wrote_flag: std.sync.Shared<std.sync.Atomic<u32>>,
     post_write_err_flag: std.sync.Shared<std.sync.Atomic<u32>>,
@@ -1211,7 +1424,7 @@ priv layer EditLuaHost(
         let arg_json_str = lua_to_json_str(args[1])?
         let arg_val = std.json.Value.parse(arg_json_str) ?? fail lua.Error.host("Malformed edit arguments")
 
-        // Snapshot live mirror briefly under mutex (NEVER hold live_mirror_slot across network I/O!)
+        // Snapshot live mirror briefly under mutex (never hold live_mirror_slot across network I/O)
         // and refuse immediately if site auth was already latched.
         let m_snap = std.sync.Shared.with_mutex<SiteMirror, SiteMirror>(live_mirror_slot) { m => clone_site_mirror(m) }
         if m_snap.registry.mirror_status == "auth_invalid" {
@@ -1223,13 +1436,13 @@ priv layer EditLuaHost(
             .Ok(v) => [json_to_lua(redact_json_value(v))?],
             .Err(msg) => {
                 if is_auth_invalid_error_text(msg) {
-                    latch_site_auth_invalid(live_mirror_slot, "Authentication rejected by Home Assistant during ha_edit (auth_invalid)")
+                    latch_site_auth_invalid(live_mirror_slot, event_bus, "Authentication rejected by Home Assistant during ha_edit (auth_invalid)")
                     fail lua.Error { kind: .Limit, message: msg }
                 }
                 let wrote_now = std.sync.Shared.with<std.sync.Atomic<u32>, u32>(wrote_flag) { a => a.load(.Acquire) } != 0u32
                 if wrote_now {
                     mark_write_attempted(post_write_err_flag)
-                    // Uncatchable .Limit prevents Lua pcall() from turning a post-write failure into JournalStatus.Confirmed!
+                    // Uncatchable .Limit prevents Lua pcall() from turning a post-write failure into JournalStatus.Confirmed.
                     fail lua.Error { kind: .Limit, message: msg }
                 }
                 fail lua.Error.host(msg)
@@ -1242,8 +1455,9 @@ pub fn execute_ha_edit(
     req: ControlExecRequest,
     live_mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
     journal_shared: std.sync.Shared<std.sync.Mutex<JournalStore>>,
+    event_bus: std.sync.Shared<std.sync.Mutex<EventBus>>,
 ) -> ToolEnvelope needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    // Re-check auth_invalid inside site_edit_locks BEFORE burning a journal intent (CAND-06).
+    // Re-check auth_invalid inside site_edit_locks before burning a journal intent.
     let auth_latched = std.sync.Shared.with_mutex<SiteMirror, bool>(live_mirror_slot) { m =>
         m.registry.mirror_status == "auth_invalid"
     }
@@ -1263,7 +1477,7 @@ pub fn execute_ha_edit(
 
     let begin_res = std.sync.Shared.with_mutex<JournalStore, Result<(BeginResult, Option<JournalRecord>), str>>(journal_shared) { mut j =>
         try { .Ok(begin_intent(req.data_dir, mut j, ikey, plan_hash)?) } catch {
-            std.sys.IoError { .. } => .Err("Failed to fsync mutation journal before ha_edit"),
+            std.sys.IoError { kind, path } => .Err(format_journal_io_error(kind, path, "Failed to fsync mutation journal before ha_edit")),
         }
     }
     match move begin_res {
@@ -1342,7 +1556,7 @@ pub fn execute_ha_edit(
 
     let start_ns = std.sys.Clock.now()
     let full_src = "${EDIT_LUA_PRELUDE}\n${req.code}"
-    provide { EditLuaHost(ep, live_mirror_slot, req.data_dir.clone(), wrote_flag, post_write_err_flag, start_ns) } {
+    provide { EditLuaHost(ep, live_mirror_slot, event_bus, req.data_dir.clone(), wrote_flag, post_write_err_flag, start_ns) } {
         let ret = try { vm.eval_with_host(std.bytes.of_str(full_src).view_of())? } catch {
             lua.Error { kind: .Limit, message } => {
                 let wrote = std.sync.Shared.with<std.sync.Atomic<u32>, u32>(wrote_flag) { a => a.load(.Acquire) } != 0u32
@@ -1421,7 +1635,7 @@ test "ha_edit enforces add-on slug and helper domain allowlists" {
     assert !is_config_flow_helper_domain("hassio")
 }
 
-test "invariants I2: restore allow_missing reverse-maps exclusions and config-flow helpers enforce menu_option and name exclusions" {
+test "ha_edit restore allow_missing reverse-maps exclusions and config-flow helpers enforce menu_option and name exclusions" {
     let m = SiteMirror {
         config: SiteConfig {
             name: "home",
@@ -1432,19 +1646,19 @@ test "invariants I2: restore allow_missing reverse-maps exclusions and config-fl
         },
     }
     let cfg_ok = std.json.Value.parse(r#"{"name":"Kitchen Lights"}"#)?
-    // Unready mirror must fail closed before opening a config flow!
+    // Unready mirror must fail closed before opening a config flow.
     assert validate_config_flow_helper_exclusions(m, "group", .Some("light"), cfg_ok) is .Err(_)
 
     m.registry.mirror_status = "ready"
-    // Excluded menu_option domain ("lock") must be blocked!
+    // Excluded menu_option domain ("lock") must be blocked.
     assert validate_config_flow_helper_exclusions(m, "group", .Some("lock"), cfg_ok) is .Err(_)
-    // Excluded generated name slug ("Secret Group" -> light.secret_group) must be blocked!
+    // Excluded generated name slug ("Secret Group" -> light.secret_group) must be blocked.
     let cfg_ex = std.json.Value.parse(r#"{"name":"Secret Group"}"#)?
     assert validate_config_flow_helper_exclusions(m, "group", .Some("light"), cfg_ex) is .Err(_)
-    // Allowed helper passes!
+    // Allowed helper passes.
     assert validate_config_flow_helper_exclusions(m, "group", .Some("light"), cfg_ok) is .Ok(())
 
-    // CAND-05: mapped numeric automation id must be blocked even under allow_missing=true!
+    // Mapped numeric automation id must be blocked even under allow_missing=true.
     let attrs_num = std.json.Value.parse(r#"{"id":1700001234567,"friendly_name":"Secret Alarm"}"#)?
     let _ = m.live.states.put("automation.secret_alarm", StateRecord {
         entity_id: "automation.secret_alarm",
@@ -1452,11 +1666,11 @@ test "invariants I2: restore allow_missing reverse-maps exclusions and config-fl
         attributes_redacted: move attrs_num,
     })
     assert is_existing_config_object_excluded_if_mapped(m, "automation", "1700001234567")
-    // Genuinely deleted/unmapped non-excluded id is allowed under allow_missing=true!
+    // Genuinely deleted/unmapped non-excluded id is allowed under allow_missing=true.
     assert !is_existing_config_object_excluded_if_mapped(m, "automation", "deleted_visible_auto")
 }
 
-test "invariants I3: external_modification marks write attempted and config-flow step classifier handles all outcomes" {
+test "ha_edit external_modification marks write attempted and config-flow step classifier handles all outcomes" {
     assert yaml_patch_error_marks_write("external_modification")
     assert yaml_patch_error_marks_write("rollback_conflict")
     assert yaml_patch_error_marks_write("rollback_failed")
@@ -1476,7 +1690,7 @@ test "invariants I3: external_modification marks write attempted and config-flow
     }
 }
 
-test "final review A-1: validate_rest_doc_id enforces top-level id binding on automation and scene writes" {
+test "ha_edit validate_rest_doc_id enforces top-level id binding on automation and scene writes" {
     let ok_auto = std.json.Value.parse(r#"{"id":"night_lights","alias":"Night"}"#)?
     let ok_num = std.json.Value.parse(r#"{"id":1700001234,"alias":"Num"}"#)?
     let ok_omit = std.json.Value.parse(r#"{"alias":"New Auto"}"#)?
@@ -1495,4 +1709,66 @@ test "final review A-1: validate_rest_doc_id enforces top-level id binding on au
     // Scripts use key-based storage without mandatory id binding, but root must still be an object.
     assert validate_rest_doc_id("script", "my_script", ok_omit, false) is .Ok(())
     assert validate_rest_doc_id("script", "my_script", bad_root, false) is .Err(_)
+}
+
+test "ha_edit post-write verification rejects unrelated changed read-back document C and accepts HA normalization" {
+    let doc_a = std.json.Value.parse(
+        r#"{"id":"night_lights","alias":"Night Lights","mode":"single","extra":"remove_me","actions":[{"action":"light.turn_on"}]}"#
+    )?
+    let ops = [
+        JsonPatchOp {
+            op: "replace",
+            path: "/alias",
+            expected: .Some(std.json.Value.Str { value: "Night Lights" }),
+            value: .Some(std.json.Value.Str { value: "Evening Lights" }),
+        },
+        JsonPatchOp {
+            op: "add",
+            path: "/max",
+            value: .Some(std.json.Value.from_i64(2i64)),
+        },
+        JsonPatchOp {
+            op: "remove",
+            path: "/extra",
+            expected: .Some(std.json.Value.Str { value: "remove_me" }),
+        },
+        JsonPatchOp {
+            op: "add",
+            path: "/actions/-",
+            value: .Some(std.json.Value.parse(r#"{"action":"light.turn_off"}"#)?),
+        },
+    ]
+    let doc_b = match apply_json_patches(doc_a, ops) {
+        .Ok(v) => move v,
+        .Err(_) => fail std.NotFound {},
+    }
+    assert verify_patch_postconditions(doc_b, ops) is .Ok(())
+
+    // Legitimate HA normalization (reordered keys + default empty description) changes revision but preserves all patched fields.
+    let doc_b_norm = std.json.Value.parse(
+        r#"{"description":"","mode":"single","max":2,"alias":"Evening Lights","id":"night_lights","actions":[{"action":"light.turn_on"},{"action":"light.turn_off"}]}"#
+    )?
+    assert compute_doc_revision(doc_b_norm) != compute_doc_revision(doc_b)
+    assert verify_patch_postconditions(doc_b_norm, ops) is .Ok(())
+
+    // Changed, valid, WRONG document C (different revision from A, but missing patched /alias and /max) must fail verification.
+    let doc_c_wrong = std.json.Value.parse(
+        r#"{"id":"night_lights","alias":"Corrupted Unrelated Alias","mode":"queued","actions":[{"action":"light.turn_on"}]}"#
+    )?
+    assert compute_doc_revision(doc_c_wrong) != compute_doc_revision(doc_a)
+    assert compute_doc_revision(doc_c_wrong) != compute_doc_revision(doc_b)
+    assert verify_patch_postconditions(doc_c_wrong, ops) is .Err(_)
+
+    // Document where removed key survived must fail verification.
+    let doc_c_unremoved = std.json.Value.parse(
+        r#"{"id":"night_lights","alias":"Evening Lights","mode":"single","max":2,"extra":"remove_me","actions":[{"action":"light.turn_on"},{"action":"light.turn_off"}]}"#
+    )?
+    assert verify_patch_postconditions(doc_c_unremoved, ops) is .Err(_)
+
+    // REST create/restore doc postconditions pass on normalized read-back and fail on corrupted alias or id.
+    let intended = std.json.Value.parse(r#"{"id":"night_lights","alias":"Evening Lights","mode":"single"}"#)?
+    let norm_readback = std.json.Value.parse(r#"{"id":"night_lights","alias":"Evening Lights","mode":"single","description":""}"#)?
+    let wrong_readback = std.json.Value.parse(r#"{"id":"night_lights","alias":"Wrong Doc","mode":"single"}"#)?
+    assert verify_doc_postconditions("automation", "night_lights", intended, norm_readback) is .Ok(())
+    assert verify_doc_postconditions("automation", "night_lights", intended, wrong_readback) is .Err(_)
 }

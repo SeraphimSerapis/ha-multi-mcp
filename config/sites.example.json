@@ -4,15 +4,15 @@
   "sites": [
     {
       "name": "home",
-      "url": "http://homeassistant.local:8123",
+      "url": "http://192.0.2.10:8123",
       "token_env": "HA_HOME_TOKEN",
-      "policy": "full_edit",
+      "policy": "read_only",
       "exclude_domains": [],
       "exclude_entities": []
     },
     {
       "name": "cabin",
-      "url": "http://ha-cabin.local:8123",
+      "url": "http://192.0.2.20:8123",
       "token_env": "HA_CABIN_TOKEN",
       "policy": "read_only",
       "exclude_domains": ["camera"],

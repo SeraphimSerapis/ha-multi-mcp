@@ -640,7 +640,7 @@ pub fn redact_yaml_content(text: str) -> str {
 
 // Fail-closed check rejecting echoed "[REDACTED]", "[DEPTH_LIMIT]", or "[EXCLUDED]" markers in keys OR values.
 pub fn json_contains_redacted_marker(v: std.json.Value, depth: u64 = 0u64) -> bool {
-    if depth > 24u64 { return true } // Fail closed past max depth!
+    if depth > 24u64 { return true } // Fail closed past max depth.
     match v {
         .Str { value } => value.contains(REDACTED_MARKER) || value.contains(DEPTH_LIMIT_MARKER) || value.contains(EXCLUDED_MARKER),
         .List { items } => {
@@ -659,6 +659,13 @@ pub fn json_contains_redacted_marker(v: std.json.Value, depth: u64 = 0u64) -> bo
         }
         _ => false,
     }
+}
+
+pub fn reject_echoed_redaction_markers(v: std.json.Value, context: str) -> Result<(), str> {
+    if json_contains_redacted_marker(v) {
+        return .Err("Refusing ${context} containing echoed '[REDACTED]', '[DEPTH_LIMIT]', or '[EXCLUDED]' placeholder.")
+    }
+    .Ok(())
 }
 
 test "canary: redaction catches JWTs, Basic/PGP/encoded params, camelCase keys, and fail-closed markers" {

@@ -84,6 +84,43 @@ def _resolve_bearer(bearer: str | None, bearer_file: str | None, bearer_env: str
     raise ValueError("Provide --bearer, --bearer-file, or set --bearer-env")
 
 
+def _json_object(text: str, what: str) -> dict[str, Any]:
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"Expected JSON object in {what}, got {type(parsed).__name__}")
+    return parsed
+
+
+def _tool_envelope(raw: str) -> dict[str, Any]:
+    """Decode the ha-multi JSON envelope carried in a tools/call text content block."""
+    text = _json_object(raw, "tools/call response")["result"]["content"][0]["text"]
+    if not isinstance(text, str):
+        raise RuntimeError("tools/call content[0].text is not a string")
+    return _json_object(text, "ha-multi tool envelope")
+
+
+def measure_tools_list(parsed: dict[str, Any], raw_body: bytes) -> dict[str, int]:
+    """Serializer-neutral tools/list sizes; keep identical to probe_ha_mcp.py.
+
+    raw_body_bytes is the HTTP body as sent (framing and whitespace vary per server),
+    compact_wire_bytes re-serializes the JSON-RPC response without whitespace, and
+    tools_json_bytes is json.dumps(tools) with default separators.
+    """
+    result = parsed.get("result")
+    tools = result.get("tools") if isinstance(result, dict) else None
+    if not isinstance(tools, list):
+        raise RuntimeError("tools/list response missing result.tools array")
+    compact = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    tools_json = json.dumps(tools).encode("utf-8")
+    return {
+        "tool_count": len(tools),
+        "raw_body_bytes": len(raw_body),
+        "compact_wire_bytes": len(compact),
+        "tools_json_bytes": len(tools_json),
+        "approx_tokens_div4": len(tools_json) // 4,
+    }
+
+
 def mcp_post(
     base_url: str,
     path: str,
@@ -144,12 +181,12 @@ def wait_mirror_ready(
     while time.monotonic() < deadline:
         st, _, raw = call_tool(base_url, "/mcp/ro", bearer, "ha_sdk", {"query": "sites"}, 1)
         if st == 200:
-            env = json.loads(json.loads(raw)["result"]["content"][0]["text"])
-            for s in env.get("data", {}).get("sites", []):
-                if s.get("name") == site:
-                    last_seen = s
-                    if s.get("mirror_status") == "ready":
-                        return s
+            env = _tool_envelope(raw)
+            for entry in env.get("data", {}).get("sites", []):
+                if isinstance(entry, dict) and entry.get("name") == site:
+                    last_seen = entry
+                    if entry.get("mirror_status") == "ready":
+                        return entry
         time.sleep(0.25)
     raise RuntimeError(
         f"Mirror for site '{site}' did not reach ready within {timeout_s}s; last_seen={last_seen}"
@@ -169,7 +206,7 @@ def bench_call(
         st, dt, raw = call_tool(base_url, "/mcp/ro", bearer, tool_name, arguments, 100 + i)
         if st != 200:
             raise RuntimeError(f"{tool_name} returned HTTP {st}: {raw[:300]}")
-        env = json.loads(json.loads(raw)["result"]["content"][0]["text"])
+        env = _tool_envelope(raw)
         if not env.get("ok"):
             raise RuntimeError(f"{tool_name} error: {env}")
         times.append(dt)
@@ -204,7 +241,7 @@ def main() -> None:
     ap.add_argument(
         "--diag",
         action="store_true",
-        help="Also run read-only Slice 3 live diagnostic wire probes",
+        help="Also run read-only live diagnostic probes (single-shot, N=1 each, not percentiles)",
     )
     args = ap.parse_args()
 
@@ -230,7 +267,7 @@ def main() -> None:
         {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {"_meta": meta}},
         "tools/list",
     )
-    tools = json.loads(raw_l)["result"]["tools"]
+    tools_list = measure_tools_list(_json_object(raw_l, "tools/list response"), raw_l.encode())
 
     site = args.site
     out: dict[str, Any] = {
@@ -246,13 +283,7 @@ def main() -> None:
         },
         "discover_ms": round(dt_d, 2),
         "discover_status": st_d,
-        "tools_list_ro": {
-            "status": st_l,
-            "ms": round(dt_l, 2),
-            "tool_count": len(tools),
-            "catalog_bytes": len(raw_l.encode("utf-8")),
-            "approx_tokens_div4": len(raw_l.encode("utf-8")) // 4,
-        },
+        "tools_list_ro": {"status": st_l, "ms": round(dt_l, 2), **tools_list},
         "calls": {
             "ha_overview": bench_call(
                 base_url,
@@ -316,18 +347,18 @@ def main() -> None:
                 {"site": site, "code": code},
                 300,
             )
-            env = (
-                json.loads(json.loads(raw)["result"]["content"][0]["text"])
-                if st == 200
-                else {"ok": False, "http": st}
-            )
+            env = _tool_envelope(raw) if st == 200 else {"ok": False, "http": st}
+            ok = env.get("ok") is True
+            error = env.get("error")
+            message = error.get("message") if isinstance(error, dict) else error
             diag_out[k] = {
-                "ok": bool(env.get("ok")),
+                "ok": ok,
+                "n": 1,
                 "ms": round(dt, 2),
                 "resp_bytes": len(raw.encode("utf-8")),
-                "error": env.get("error", {}).get("message") if not env.get("ok") else None,
+                "error": None if ok else message,
             }
-        out["live_diag_probes"] = diag_out
+        out["live_diag_probes"] = {"n": 1, "probes": diag_out}
     print(json.dumps(out, indent=2))
 
 

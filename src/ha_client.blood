@@ -2,12 +2,12 @@ namespace hamulti
 
 // Home Assistant WebSocket + REST client (32 MiB WS frame/message limits,
 // HTTP/HTTPS over LAN/VPN via pure-Blood tls.Unaudited + system CA roots, zero FFI).
-// Hardened per Helium audit:
+// Mirror lifecycle design:
 // - Per-site mirror mutex (no cross-site lock contention).
 // - Explicit RPC command tracking map (handles empty [] lists, get_entries nulls, old_entity_id renames).
 // - Clears stale states & bridge_available on reconnect initial subscribe_entities "a".
 // - Real 200ms debounce + deduplication on entity_registry_updated + dirty-flag coalescing for msg_id 3..6.
-// - JSON ping/pong liveness timeout (reconnects if silent > 60s).
+// - JSON ping/pong liveness timeout (reconnects if silent > 65s).
 // - Populates last_error on connect/auth/sync failures and emits SEP-3415 events onto EventBus.
 
 pub const HA_WS_MAX_BYTES: u64 = 33_554_432u64
@@ -24,10 +24,25 @@ pub enum HaRpcResult {
     TransportError(str)
 }
 
-pub fn latch_site_auth_invalid(mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>, detail: str) {
-    std.sync.Shared.with_mutex<SiteMirror, ()>(mirror_slot) { mut m =>
+pub fn latch_site_auth_invalid(
+    mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    event_bus: std.sync.Shared<std.sync.Mutex<EventBus>>,
+    detail: str,
+) needs { std.sys.Clock } {
+    let (site_name, prev_status) = std.sync.Shared.with_mutex<SiteMirror, (str, str)>(mirror_slot) { mut m =>
+        let prev = m.registry.mirror_status.clone()
         m.registry.mirror_status = "auth_invalid"
         m.registry.last_error = .Some(detail.clone())
+        (m.config.name.clone(), move prev)
+    }
+    if prev_status != "auth_invalid" {
+        emit_connectivity_event(
+            event_bus,
+            site_name,
+            prev_status,
+            "auth_invalid",
+            .Some(detail.clone()),
+        )
     }
 }
 
@@ -191,7 +206,7 @@ pub fn ha_ws_call(
     .TransportError("Did not receive matching HA WS result frame")
 }
 
-// Default REST client timeout preventing stalled HA sites from starving the 4-worker HTTP pool.
+// Default REST client timeout preventing stalled HA sites from starving the 8-worker HTTP pool.
 pub fn ha_rest_timeout() -> http.ClientTimeout {
     http.ClientTimeout {
         connect_ms: 5_000u64,
@@ -406,7 +421,7 @@ pub fn run_site_mirror_loop(
         let outcome = run_one_mirror_session(site_cfg, ws_url, mirror_slot, event_bus, stop)
         if is_stopped(stop) { break }
         if outcome == .AuthInvalid || is_site_auth_latched(mirror_slot) {
-            // NEVER retry invalid credentials — Home Assistant ip_ban_enabled bans the host after ~5 failures.
+            // Never retry invalid credentials; Home Assistant ip_ban_enabled bans the host after ~5 failures.
             let prev = std.sync.Shared.with_mutex<SiteMirror, str>(mirror_slot) { mut m =>
                 let (p, _) = try_transition_mirror_status(mut m.registry, "auth_invalid")
                 move p
@@ -491,7 +506,7 @@ priv fn run_one_mirror_session(
     }
     if !synced_ok { return .AuthInvalid }
 
-    // Track every outbound RPC id -> exact command kind (no field-sniffing guesswork!).
+    // Track every outbound RPC id -> exact command kind (no field-sniffing guesswork).
     let pending_cmds = std.Map.new<u64, str>()
     let _ = pending_cmds.put(10u64, "areas")
     let _ = pending_cmds.put(11u64, "floors")
@@ -550,7 +565,7 @@ priv fn run_one_mirror_session(
         }
         let now = std.sys.Clock.now()
 
-        // Liveness check: if zero frames/pongs arrived for 65s, force reconnect!
+        // Liveness check: if zero frames/pongs arrived for 65s, force reconnect.
         if now >= last_rx_ns + 65_000_000_000u64 {
             set_mirror_err(mirror_slot, "HA WebSocket heartbeat liveness timeout (>65s silence)")
             return session_outcome(reached_ready)
@@ -694,7 +709,7 @@ priv fn run_one_mirror_session(
                             }
                         }
                     } else if msg_id == 2u64 {
-                        // entity_registry_updated: handle remove AND old_entity_id renames!
+                        // entity_registry_updated: handle remove and old_entity_id renames.
                         let data_opt = ev_view.get_view("data")
                         if data_opt is .Some(data) {
                             let action = json_str_field(data.to_owned(), "action") ?? ""
@@ -918,11 +933,11 @@ test "http_to_ws_url converts http/https endpoints cleanly" {
     assert http_to_ws_url("ftp://bad").is_none()
 }
 
-test "invariants I1: auth_invalid latch is terminal and repair events filter excluded payloads" {
+test "ha_client auth_invalid latch is terminal and repair events filter excluded payloads" {
     let reg = RegistryStore { mirror_status: "ready" }
     let (p1, ok1) = try_transition_mirror_status(mut reg, "auth_invalid")
     assert p1 == "ready" && ok1 && reg.mirror_status == "auth_invalid"
-    // Subsequent background loop transitions MUST NOT clobber auth_invalid!
+    // Subsequent background loop transitions must not clobber auth_invalid.
     let (_, ok2) = try_transition_mirror_status(mut reg, "reconnecting")
     let (_, ok3) = try_transition_mirror_status(mut reg, "syncing")
     let (_, ok4) = try_transition_mirror_status(mut reg, "ready")
@@ -934,4 +949,40 @@ test "invariants I1: auth_invalid latch is terminal and repair events filter exc
     let ok_payload = std.json.Value.parse(r#"{"domain":"zha","issue_id":"offline_coord"}"#)?
     assert should_publish_repair_event(ex, "zha", .Some(move ok_payload))
     assert !should_publish_repair_event(ex, "lock", .None)
+}
+
+test "latch_site_auth_invalid emits ha.site_connectivity once on transition into auth_invalid" {
+    provide { std.sys.Host } {
+        let m = SiteMirror {
+            config: SiteConfig {
+                name: "home",
+                url: "http://192.0.2.10:8123",
+                token: "",
+                policy: .ReadOnly,
+                exclusions: SiteExclusionRules {},
+            },
+        }
+        m.registry.mirror_status = "ready"
+        let slot = std.sync.Shared.new_mutex<SiteMirror>(move m)
+        defer std.sync.Shared.release_mutex(move slot)
+        let bus = std.sync.Shared.new_mutex<EventBus>(new_event_bus([0x01u8; 8]))
+        defer std.sync.Shared.release_mutex(move bus)
+
+        latch_site_auth_invalid(slot, bus, "token rejected during ha_edit")
+        let st = std.sync.Shared.with_mutex<SiteMirror, str>(slot) { cur => cur.registry.mirror_status.clone() }
+        assert st == "auth_invalid"
+        let evs1 = std.sync.Shared.with_mutex<EventBus, mcp.events.PollResult>(bus) { b =>
+            poll_bus_events(b, PollFilterArgs { event_name: "ha.site_connectivity", site: .Some("home") })
+        }
+        assert evs1.events.len() == 1u64
+        let data1 = evs1.events[0].data.as_str()
+        assert data1.contains("\"previous_status\":\"ready\"") && data1.contains("\"status\":\"auth_invalid\"")
+
+        // Calling latch_site_auth_invalid again when already latched must not emit a duplicate event.
+        latch_site_auth_invalid(slot, bus, "repeat rejection")
+        let evs2 = std.sync.Shared.with_mutex<EventBus, mcp.events.PollResult>(bus) { b =>
+            poll_bus_events(b, PollFilterArgs { event_name: "ha.site_connectivity", site: .Some("home") })
+        }
+        assert evs2.events.len() == 1u64
+    }
 }

@@ -1,95 +1,78 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="HA Multi MCP with Blood">
-  <title>HA Multi MCP with Blood</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 230" width="1120" height="230" role="img" aria-label="HA Multi MCP - One MCP connection for all your Home Assistant sites, built with Blood">
+  <title>HA Multi MCP</title>
+  <metadata>
+    Blood drop and wordmark paths adapted from anomalyco/blood v0.0.30.
+    Copyright (c) 2026 Anomaly (MIT License). Not affiliated with Anomaly or Home Assistant.
+  </metadata>
+  <!-- Blood drop and wordmark paths sourced from anomalyco/blood v0.0.30: Copyright (c) 2026 Anomaly (MIT License) -->
   <defs>
     <linearGradient id="bg-dark" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0d1117"/>
-      <stop offset="55%" stop-color="#121822"/>
-      <stop offset="100%" stop-color="#1a1118"/>
+      <stop offset="58%" stop-color="#111722"/>
+      <stop offset="100%" stop-color="#19121a"/>
     </linearGradient>
-    <radialGradient id="glow-red" cx="80%" cy="46%" r="44%">
-      <stop offset="0%" stop-color="#dc1f3a" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#dc1f3a" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glow-ha" cx="15%" cy="50%" r="36%">
+    <radialGradient id="glow-ha-d" cx="12%" cy="48%" r="34%">
       <stop offset="0%" stop-color="#18bcf2" stop-opacity="0.16"/>
       <stop offset="100%" stop-color="#18bcf2" stop-opacity="0"/>
     </radialGradient>
-    <pattern id="grid-dark" width="32" height="32" patternUnits="userSpaceOnUse">
-      <circle cx="16" cy="16" r="1" fill="#30363d" fill-opacity="0.55"/>
+    <radialGradient id="glow-red-d" cx="76%" cy="62%" r="42%">
+      <stop offset="0%" stop-color="#f24e63" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#f24e63" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid-dark" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="14" cy="14" r="1" fill="#30363d" fill-opacity="0.5"/>
     </pattern>
-    <!-- Official Blood logo ink displacement filter (MIT, anomalyco/blood) -->
-    <filter id="blood-ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
-      <feTurbulence type="fractalNoise" baseFrequency="0.00346 0.00449" numOctaves="2" seed="3" result="n"/>
-      <feDisplacementMap in="SourceGraphic" in2="n" scale="13.74294" xChannelSelector="R" yChannelSelector="G"/>
-    </filter>
   </defs>
 
   <!-- Canvas -->
-  <rect x="1" y="1" width="1198" height="318" rx="18" fill="url(#bg-dark)" stroke="#30363d" stroke-width="1.5"/>
-  <rect x="2" y="2" width="1196" height="316" rx="17" fill="url(#grid-dark)"/>
-  <rect x="2" y="2" width="1196" height="316" rx="17" fill="url(#glow-ha)"/>
-  <rect x="2" y="2" width="1196" height="316" rx="17" fill="url(#glow-red)"/>
+  <rect x="1" y="1" width="1118" height="228" rx="16" fill="url(#bg-dark)" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="226" rx="15" fill="url(#grid-dark)"/>
+  <rect x="2" y="2" width="1116" height="226" rx="15" fill="url(#glow-ha-d)"/>
+  <rect x="2" y="2" width="1116" height="226" rx="15" fill="url(#glow-red-d)"/>
 
-  <!-- Left emblem: Multi-site Home Assistant nodes linked into MCP hub -->
-  <g transform="translate(56, 56)">
-    <!-- Outer frame -->
-    <rect x="0" y="0" width="208" height="208" rx="22" fill="#161b22" fill-opacity="0.92" stroke="#30363d" stroke-width="1.5"/>
-    <!-- Connection arcs between sites and center hub -->
-    <path d="M54 62 Q104 92 104 110" fill="none" stroke="#18bcf2" stroke-width="2.2" stroke-dasharray="4 4" stroke-opacity="0.85"/>
-    <path d="M154 62 Q104 92 104 110" fill="none" stroke="#18bcf2" stroke-width="2.2" stroke-dasharray="4 4" stroke-opacity="0.85"/>
-    <path d="M104 110 L104 156" fill="none" stroke="#dc1f3a" stroke-width="2.5" stroke-opacity="0.9"/>
+  <!-- Left emblem: Two Home Assistant sites linked into a single MCP hub -->
+  <g transform="translate(38, 30)">
+    <rect x="0" y="0" width="170" height="170" rx="20" fill="#161b22" fill-opacity="0.94" stroke="#30363d" stroke-width="1.5"/>
+
+    <!-- Clean converging links from both sites to central hub -->
+    <path d="M46 72 C46 90 85 84 85 98" fill="none" stroke="#18bcf2" stroke-width="2.2" stroke-linecap="round" stroke-opacity="0.88"/>
+    <path d="M124 72 C124 90 85 84 85 98" fill="none" stroke="#18bcf2" stroke-width="2.2" stroke-linecap="round" stroke-opacity="0.88"/>
 
     <!-- Site A house node -->
-    <circle cx="54" cy="56" r="24" fill="#0d1117" stroke="#18bcf2" stroke-width="2"/>
-    <path d="M43 58 L54 47 L65 58 M47 55 V66 H61 V55" fill="none" stroke="#58d1ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="46" cy="48" r="23" fill="#0d1117" stroke="#18bcf2" stroke-width="2"/>
+    <path d="M36 50 L46 40 L56 50 M39.5 47.5 V57 H52.5 V47.5" fill="none" stroke="#58d1ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
     <!-- Site B house node -->
-    <circle cx="154" cy="56" r="24" fill="#0d1117" stroke="#18bcf2" stroke-width="2"/>
-    <path d="M143 58 L154 47 L165 58 M147 55 V66 H161 V55" fill="none" stroke="#58d1ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="124" cy="48" r="23" fill="#0d1117" stroke="#18bcf2" stroke-width="2"/>
+    <path d="M114 50 L124 40 L134 50 M117.5 47.5 V57 H130.5 V47.5" fill="none" stroke="#58d1ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
 
-    <!-- Central crimson Blood drop emblem (exact path from anomalyco/blood) -->
-    <circle cx="104" cy="144" r="36" fill="#1e1116" stroke="#dc1f3a" stroke-width="2"/>
-    <g transform="translate(88, 119) scale(0.142)" fill="#dc1f3a" filter="url(#blood-ink)">
-      <path transform="translate(-272.80 -229.24) scale(0.7706)" d="M494.75 307.36a20 20 0 0 1 34.5 0L648.24 510a158 158 0 1 1-272.48 0Z"/>
-    </g>
-
-    <!-- Live pulse dots -->
-    <circle cx="54" cy="24" r="3.5" fill="#3fb950"/>
-    <circle cx="154" cy="24" r="3.5" fill="#3fb950"/>
+    <!-- Central unified MCP hub node -->
+    <circle cx="85" cy="124" r="26" fill="#141a24" stroke="#58d1ff" stroke-width="2"/>
+    <circle cx="85" cy="124" r="19" fill="none" stroke="#30363d" stroke-width="1.2"/>
+    <path d="M75 117 L85 127 L95 117 M85 127 V137" fill="none" stroke="#8b949e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="75" cy="117" r="3" fill="#58d1ff"/>
+    <circle cx="95" cy="117" r="3" fill="#58d1ff"/>
+    <circle cx="85" cy="137" r="2.2" fill="#8b949e"/>
+    <circle cx="85" cy="127" r="4.5" fill="#f24e63"/>
   </g>
 
-  <!-- Title lockup: HA MULTI MCP + official Blood logo -->
-  <g transform="translate(304, 62)">
+  <!-- Title lockup -->
+  <g transform="translate(244, 0)">
     <!-- Eyebrow -->
-    <text x="0" y="14" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600" letter-spacing="2.2" fill="#58d1ff">CODE MODE MCP SERVER FOR HOME ASSISTANT 2026.12+</text>
+    <text x="2" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700" letter-spacing="1.8" fill="#58d1ff">MULTI-SITE HOME ASSISTANT MCP SERVER</text>
 
-    <!-- Main headline row -->
-    <text x="0" y="88" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="60" font-weight="800" letter-spacing="-1.2" fill="#f0f6fc">HA MULTI MCP</text>
+    <!-- Dominant product title -->
+    <text x="0" y="116" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="62" font-weight="800" letter-spacing="-1.2" fill="#f0f6fc">HA MULTI MCP</text>
 
-    <!-- Second row: "with" + official Blood SVG logo -->
-    <text x="2" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="30" font-weight="500" fill="#8b949e">with</text>
-    <!-- Official Blood SVG drop + wordmark (MIT, anomalyco/blood) -->
-    <g transform="translate(76, 102) scale(0.158)" fill="#dc1f3a" filter="url(#blood-ink)">
+    <!-- Plain-English subtitle -->
+    <text x="2" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="500" fill="#c9d1d9">One MCP connection for all your Home Assistant sites</text>
+
+    <!-- Subordinate baseline-aligned "built with BLOOD" lockup -->
+    <text x="2" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="500" fill="#8b949e">built with</text>
+    <!-- Crisp vector Blood drop + wordmark (Copyright (c) 2026 Anomaly, MIT) -->
+    <g transform="translate(76, 171.2) scale(0.060)" fill="#f24e63">
       <path transform="translate(-272.80 -229.24) scale(0.7706)" d="M494.75 307.36a20 20 0 0 1 34.5 0L648.24 510a158 158 0 1 1-272.48 0Z"/>
       <path d="M312.9 347.2V0H412.4Q452.4 0 470.6 18.4Q488.9 36.9 488.9 79.3V94.5Q488.9 119 479.6 134.1Q470.3 149.3 451.4 154.1Q476.2 160 484.6 181.8Q493.1 203.6 493.1 234.9Q493.1 268.7 486.4 293.9Q479.7 319.2 462.2 333.2Q444.7 347.2 412.4 347.2ZM384.6 130.8H399.6Q409.9 130.8 412.8 123.3Q415.7 115.8 415.7 105.3V70.4Q415.7 53.7 400.1 53.7H384.6ZM391.9 286Q420.5 286 420.5 260.4V217Q420.5 202.2 415.8 193.6Q411.1 185 398.2 185H384.6V285.6Q389.2 286 391.9 286ZM517.2 347.2V0H590.6V288H666.1V347.2ZM774.5 350.3Q730.5 350.3 707.3 325.2Q684 300 684 252.5V87.6Q684 43 707.1 19.9Q730.1 -3.2 774.5 -3.2Q819 -3.2 842 19.9Q865 43 865 87.6V252.5Q865 300 841.8 325.2Q818.5 350.3 774.5 350.3ZM775.2 286.4Q791.8 286.4 791.8 255.9V86.4Q791.8 60.8 775.6 60.8Q757.2 60.8 757.2 87V256.3Q757.2 272.4 761.4 279.4Q765.6 286.4 775.2 286.4ZM982.2 350.3Q938.2 350.3 915 325.2Q891.7 300 891.7 252.5V87.6Q891.7 43 914.8 19.9Q937.8 -3.2 982.2 -3.2Q1026.6 -3.2 1049.7 19.9Q1072.7 43 1072.7 87.6V252.5Q1072.7 300 1049.5 325.2Q1026.2 350.3 982.2 350.3ZM982.8 286.4Q999.5 286.4 999.5 255.9V86.4Q999.5 60.8 983.3 60.8Q964.9 60.8 964.9 87V256.3Q964.9 272.4 969.1 279.4Q973.2 286.4 982.8 286.4ZM1102.3 347.2V0H1203.2Q1242.8 0 1262.9 20.8Q1282.9 41.6 1282.9 81.7V244.2Q1282.9 293.5 1264.6 320.4Q1246.4 347.2 1200.7 347.2ZM1176.1 285.8H1188.8Q1209.1 285.8 1209.1 267.3V88.2Q1209.1 70.8 1204.2 65.8Q1199.3 60.8 1184.3 60.8H1176.1Z"/>
-    </g>
-
-    <!-- Feature pills -->
-    <g transform="translate(0, 176)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="600">
-      <rect x="0" y="0" width="182" height="32" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-      <circle cx="16" cy="16" r="4" fill="#dc1f3a"/>
-      <text x="29" y="20.5" fill="#e6edf3">4 Code Mode Tools</text>
-
-      <rect x="194" y="0" width="194" height="32" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-      <circle cx="210" cy="16" r="4" fill="#18bcf2"/>
-      <text x="223" y="20.5" fill="#e6edf3">Multi-Site Mirrors</text>
-
-      <rect x="400" y="0" width="170" height="32" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-      <circle cx="416" cy="16" r="4" fill="#3fb950"/>
-      <text x="429" y="20.5" fill="#e6edf3">SEP-3415 Events</text>
-
-      <rect x="582" y="0" width="212" height="32" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-      <circle cx="598" cy="16" r="4" fill="#d2a8ff"/>
-      <text x="611" y="20.5" fill="#e6edf3">Zero-FFI Distroless</text>
     </g>
   </g>
 </svg>

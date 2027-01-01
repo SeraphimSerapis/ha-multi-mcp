@@ -2,7 +2,7 @@ namespace hamulti
 
 // SEP-3415 MCP Events bus (`io.modelcontextprotocol/events`) + `ha.events.recent` ring buffer.
 // Supports:
-// - `events/list` catalog of 6 Home Assistant operational event types
+// - `events/list` catalog of 4 Home Assistant operational event types
 // - `events/poll` with restart-safe `boot_id:seq` cursors (`truncated: true` on restart or eviction)
 // - `events/stream` SSE push framing with heartbeats and cursor resumption
 // - Webhook `events/subscribe` explicitly declined with `mcp.events.ERROR_UNSUPPORTED` (-32026) in v1.
@@ -325,11 +325,11 @@ test "SEP-3415 event bus handles catalog, boot_id:seq cursors, restart truncatio
     let p2 = poll_bus_events(bus, PollFilterArgs { event_name: "ha.entity_unavailable", site: .Some("home"), cursor: p1.cursor })
     assert p2.events.is_empty() && !p2.truncated
 
-    // Polling with a stale cursor from a previous boot_id MUST report truncated=true!
+    // Polling with a stale cursor from a previous boot_id must report truncated=true.
     let p3 = poll_bus_events(bus, PollFilterArgs { event_name: "ha.entity_unavailable", cursor: .Some("deadbeef00000000:42") })
     assert p3.truncated && p3.events.len() == 1u64
 
-    // CAND-09: Active.cursor starts BEFORE delivered events on fresh, resumed, and truncated streams.
+    // Active.cursor starts before delivered events on fresh, resumed, and truncated streams.
     assert compute_stream_active_cursor(bus, .None, false) == .Some("${bus.boot_id}:0")
     assert compute_stream_active_cursor(bus, .Some("${bus.boot_id}:1"), false) == .Some("${bus.boot_id}:1")
     assert compute_stream_active_cursor(bus, .Some("deadbeef00000000:42"), true) == .Some("${bus.boot_id}:0")
@@ -337,7 +337,7 @@ test "SEP-3415 event bus handles catalog, boot_id:seq cursors, restart truncatio
     assert compute_stream_active_cursor(bus, .Some("${bus.boot_id}:5"), true) == .Some("${bus.boot_id}:10")
 }
 
-test "resources RES-01: O(1) circular ring buffer preserves wrap-around ordering and eviction boundaries" {
+test "event bus O(1) circular ring buffer preserves wrap-around ordering and eviction boundaries" {
     let bus = new_event_bus([0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8])
     let total: u64 = 1_100u64
     for i in 0..total {

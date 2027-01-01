@@ -46,6 +46,9 @@ DANGEROUS_YAML_KEYS: frozenset[str] = frozenset(
         "auth_mfa_modules",
         "allowlist_external_dirs",
         "allowlist_external_urls",
+        # Legacy aliases still honored by Home Assistant 2026.12 core config.
+        "whitelist_external_dirs",
+        "whitelist_external_urls",
         "panel_custom",
         "extra_module_url",
         "extra_html_url",
@@ -55,7 +58,8 @@ DANGEROUS_YAML_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Service domains and exact domain.service targets rejected in patched YAML.
+# Service domains and exact domain.service targets rejected in patched YAML. Must stay 1:1
+# with `is_control_service_denied` in src/policy.blood (enforced by test_policy_parity.py).
 DENIED_YAML_SERVICE_DOMAINS: frozenset[str] = frozenset(
     {
         "shell_command",
@@ -69,6 +73,10 @@ DENIED_YAML_SERVICE_DOMAINS: frozenset[str] = frozenset(
         "appdaemon",
         "nodered",
         "backup",
+        "logger",
+        "mqtt",
+        "conversation",
+        "assist_satellite",
     }
 )
 DENIED_YAML_SERVICES: frozenset[str] = frozenset(
@@ -80,11 +88,20 @@ DENIED_YAML_SERVICES: frozenset[str] = frozenset(
         "hassio.restore_partial",
         "homeassistant.stop",
         "homeassistant.restart",
+        "homeassistant.reload_all",
+        "homeassistant.reload_core_config",
+        "homeassistant.reload_config_entry",
+        "homeassistant.reload_custom_templates",
+        "homeassistant.set_location",
         "recorder.purge",
         "recorder.purge_entities",
+        "recorder.disable",
+        "system_log.clear",
         "group.set",
         "group.remove",
         "scene.create",
+        "camera.snapshot",
+        "camera.record",
     }
 )
 

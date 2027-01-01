@@ -117,6 +117,28 @@ def validate_call_response(
     return parsed
 
 
+def measure_tools_list(parsed: dict[str, Any], raw_body: bytes) -> dict[str, int]:
+    """Serializer-neutral tools/list sizes; keep identical to probe_ha_multi.py.
+
+    raw_body_bytes is the HTTP body as sent (framing and whitespace vary per server),
+    compact_wire_bytes re-serializes the JSON-RPC response without whitespace, and
+    tools_json_bytes is json.dumps(tools) with default separators.
+    """
+    result = parsed.get("result")
+    tools = result.get("tools") if isinstance(result, dict) else None
+    if not isinstance(tools, list):
+        raise RuntimeError("tools/list response missing result.tools array")
+    compact = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    tools_json = json.dumps(tools).encode("utf-8")
+    return {
+        "tool_count": len(tools),
+        "raw_body_bytes": len(raw_body),
+        "compact_wire_bytes": len(compact),
+        "tools_json_bytes": len(tools_json),
+        "approx_tokens_div4": len(tools_json) // 4,
+    }
+
+
 def post_json(
     url: str,
     payload: dict[str, Any],
@@ -213,15 +235,7 @@ def probe_server(
     parsed = validate_call_response(
         st, raw_bytes, expected_id=2, mode="protocol", task_id="tools/list"
     )
-    tools = parsed.get("result", {}).get("tools", [])
-    catalog_json = json.dumps(tools)
-    out["tools_list"] = {
-        "status": st,
-        "ms": round(dt, 2),
-        "tool_count": len(tools),
-        "catalog_bytes": len(catalog_json.encode("utf-8")),
-        "approx_tokens_div4": len(catalog_json) // 4,
-    }
+    out["tools_list"] = {"status": st, "ms": round(dt, 2), **measure_tools_list(parsed, raw_bytes)}
 
     req_id = 100
     for task_id, tool_name, arguments in calls:

@@ -2,74 +2,441 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/header-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/header-light.svg">
-    <img src="docs/assets/header-dark.svg" alt="HA Multi MCP with Blood" width="100%">
+    <img src="docs/assets/header-dark.svg" alt="" width="100%">
   </picture>
 </p>
 
 # HA Multi MCP with Blood
 
-A multi-site Home Assistant Code Mode MCP server written in [Blood](https://blood-lang.org/) (`v0.0.30`), paired with an optional Home Assistant `2026.12+` companion custom component (`ha_multi_bridge`).
+Connect an AI coding or automation client to **1 to 16 Home Assistant instances** through a single hardened container and a compact **4-tool Code Mode** interface (`ha_sdk`, `ha_read`, `ha_control`, `ha_edit`).
 
-## What it does
+Instead of loading dozens of per-action tool schemas into every prompt, HA Multi MCP keeps a live in-memory WebSocket mirror of each Home Assistant site and lets the model run short, sandboxed Lua 5.1 queries across one site or all sites at once.
 
-* **Compact Code Mode catalog.** Exposes 4 tools (`ha_sdk`, `ha_read`, `ha_control`, `ha_edit`) with a ~1.6 KB read-only schema instead of dozens of flat tools.
-* **Multi-site live WebSocket mirrors.** Connects to 1 to 16 Home Assistant instances over `http://` or `https://` from a mounted read-only `/config/sites.json`, maintaining per-site in-memory entity, device, area, floor, label, config-entry, and live state mirrors. HTTPS connections use Blood's zero-FFI `tls.Unaudited` TLS 1.3 stack verifying against `/etc/ssl/certs/ca-certificates.crt` (bind-mount a custom CA bundle there for private CAs). Because `tls.Unaudited` is pre-alpha and unaudited, use it on private LAN, VPN, or Tailscale links rather than the public internet.
-* **Dual-era MCP HTTP and SEP-3415 Events.** Serves both stateless `2026-07-28` and sessionful `2025-11-25` MCP HTTP clients (Claude Code, Codex, Antigravity, Pi Agent, LiteLLM, Executor) plus `events/list`, `events/poll`, and `events/stream` backed by an O(1) ring buffer with restart-safe `boot_id:seq` cursors.
-* **Defense-in-depth safety.** Enforces fail-closed `HA_MULTI_MODE=ro|rw`, split `/mcp/ro` and `/mcp/rw` bearer routes with constant-time SHA-256 auth, per-site policies (`read_only`, `safe_control`, `full_edit`), entity/domain/device/group/scene/helper exclusions, service denylists, `fsync` mutation journaling, lossless JSON Pointer patching with `if_revision`, `expected`, and top-level `id` binding, atomic pre-edit backups, unified secret and exclusion masking, and a zero-FFI `distroless/cc-debian13:nonroot` container image (~32.6 MB).
+### Example: one `ha_read` call across two Home Assistant sites
 
-## Quick start
+Your MCP client calls `ha_read` with a single Lua expression:
 
-1. Copy [config/sites.example.json](config/sites.example.json) to `config/sites.json` and set your site URLs, `token_env` names (`HA_*`, never raw tokens), policies, and exclusions.
-2. Copy [.env.example](.env.example) to `.env` and populate bearer and Home Assistant tokens.
-3. Build, verify, and run in a hardened container:
+```lua
+return ha.broken { site = "all", group_by = "integration", limit = 50 }
+```
+
+The server scans both in-memory mirrors in roughly 2 ms with zero Home Assistant round trips and returns a redacted, bounded JSON envelope:
+
+```json
+{
+  "ok": true,
+  "site": "all",
+  "data": {
+    "sites": [
+      {
+        "site": "home",
+        "group_by": "integration",
+        "unavailable_total": 3,
+        "unknown_total": 0,
+        "grouped": {
+          "zigbee2mqtt": [
+            "sensor.garage_door_battery (unavailable)",
+            "light.patio_string (unavailable)"
+          ],
+          "esphome": [
+            "sensor.attic_humidity (unavailable)"
+          ]
+        },
+        "failing_entries": [
+          {
+            "entry_id": "01J8EXAMPLEENTRY0001",
+            "domain": "esphome",
+            "title": "Attic Sensor Node",
+            "state": "setup_retry",
+            "reason": "Connection refused"
+          }
+        ]
+      },
+      {
+        "site": "cabin",
+        "group_by": "integration",
+        "unavailable_total": 0,
+        "unknown_total": 0,
+        "grouped": {},
+        "failing_entries": []
+      }
+    ]
+  },
+  "warnings": [],
+  "truncated": false
+}
+```
+
+### How it works
+
+```text
+MCP Client (2026-07-28 or 2025-11-25 HTTP + Bearer)
+  -> /mcp/ro (ha_sdk, ha_read) | /mcp/rw (ha_control, ha_edit) | /mcp (all 4)
+  -> Sandboxed Lua 5.1 VM (step, memory, depth, table, wall-clock, host-call caps)
+  -> In-RAM per-site WebSocket mirrors (entities, devices, areas, floors, labels, states)
+  -> Live HA WS/REST calls for traces, logs, history, control, and revision-checked edits
+  -> Optional ha_multi_bridge custom component (allowlisted YAML + Supervisor logs)
+```
+
+HA Multi MCP is written in [Blood](https://blood-lang.org/) (`v0.0.30`) and ships as a `32.6 MB` (`linux/amd64`, multi-arch `linux/amd64` + `linux/arm64`) distroless container with zero FFI dependencies. Blood and its built-in Lua 5.1 and `tls.Unaudited` packages are pre-alpha and unaudited; read [SECURITY.md](SECURITY.md) before exposing write access.
+
+---
+
+## 5-minute quick start
+
+### Option A: Multi-site with Docker Compose (recommended)
+
+1. Copy the example configuration files:
 
 ```sh
-docker buildx build -f Dockerfile.build --target tests .
-docker buildx build -f Dockerfile.build --target runtime --load -t ha-multi-mcp:v0.1 .
-./tests/spike_smoke.sh ha-multi-mcp:v0.1
-./tests/harness_matrix.sh ha-multi-mcp:v0.1
-./tests/e2e_mock_ha.sh ha-multi-mcp:v0.1
+cp config/sites.example.json config/sites.json
+cp .env.example .env
+```
 
+2. Generate two distinct 32-byte bearer tokens and paste them into `.env` alongside your Home Assistant Long-Lived Access Tokens (`HA_HOME_TOKEN`, `HA_CABIN_TOKEN`):
+
+```sh
+openssl rand -hex 32   # HA_MULTI_RO_BEARER_TOKEN
+openssl rand -hex 32   # HA_MULTI_RW_BEARER_TOKEN
+```
+
+3. Edit `config/sites.json` with your Home Assistant URLs (`http://<ip>:8123` or `https://<host>:8123`). Both sites default to `"policy": "read_only"`, and [docker-compose.yml](docker-compose.yml) defaults to `HA_MULTI_MODE=ro` with a read-only root filesystem, `cap_drop: [ALL]`, `no-new-privileges:true`, loopback port binding (`127.0.0.1:8765`), and a named `/data` volume.
+
+4. Start the server:
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+### Option B: Single-site environment shortcut (no `sites.json`)
+
+If you have one Home Assistant instance and do not mount `/config/sites.json`, pass `HA_URL` and `HA_TOKEN` directly:
+
+```sh
+RO_TOKEN=$(openssl rand -hex 32)
 docker run -d --name ha-multi-mcp \
   --read-only \
   --cap-drop=ALL \
   --security-opt=no-new-privileges:true \
   --memory=512m \
+  --tmpfs /data:rw,noexec,nosuid,size=16m \
   -p 127.0.0.1:8765:8765 \
-  -v ./config/sites.json:/config/sites.json:ro \
-  -v ./data:/data \
-  --env-file .env \
-  ha-multi-mcp:v0.1
+  -e HA_MULTI_MODE=ro \
+  -e HA_MULTI_RO_BEARER_TOKEN="$RO_TOKEN" \
+  -e HA_URL="http://192.0.2.10:8123" \
+  -e HA_TOKEN="your-home-assistant-long-lived-token" \
+  -e HA_SITE_NAME="home" \
+  -e HA_POLICY="read_only" \
+  ghcr.io/seraphimserapis/ha-multi-mcp:v0.1.0
 ```
 
-Make sure `./data` is writable by container nonroot uid `65532`. For read-only `HA_MULTI_MODE=ro`, you can substitute `--tmpfs /data:rw,noexec,nosuid,size=16m`.
+Optional single-site env filters: `HA_EXCLUDE_DOMAINS` (comma-separated, e.g. `camera,alarm_control_panel`) and `HA_EXCLUDE_ENTITIES` (comma-separated exact IDs or trailing `*` prefix globs). For write mode (`HA_MULTI_MODE=rw`), mount a persistent `/data` volume instead of `--tmpfs` so the mutation journal and pre-edit backups survive restarts.
+
+### Verify with your first query
+
+Check container readiness (unauthenticated):
+
+```sh
+curl -s http://127.0.0.1:8765/healthz
+```
+
+Run a read-only `ha_read` call against `/mcp/ro`:
+
+```sh
+curl -s http://127.0.0.1:8765/mcp/ro \
+  -H "Authorization: Bearer $HA_MULTI_RO_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2026-07-28" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+      "name": "ha_read",
+      "arguments": {
+        "code": "return ha.overview { site = \"all\" }"
+      }
+    }
+  }'
+```
+
+---
+
+## Client setup and compatibility
+
+HA Multi MCP serves both stateless `2026-07-28` and sessionful `2025-11-25` Streamable HTTP MCP clients on `/mcp/ro`, `/mcp/rw`, and `/mcp`. Point read-only agents at `/mcp/ro` with `HA_MULTI_RO_BEARER_TOKEN`; use `/mcp` or `/mcp/rw` with `HA_MULTI_RW_BEARER_TOKEN` only when `HA_MULTI_MODE=rw` and mutations are intended.
+
+### Compatibility matrix
+
+| Client / Gateway | Status | Notes |
+|---|---|---|
+| Direct Streamable HTTP (`2026-07-28` & `2025-11-25` probes) | **Live-Tested** | Exercised against two live Home Assistant `2026.12.4` sites in `benchmarks/` |
+| Claude Code | **Protocol-Simulated** | HTTP/JSON-RPC envelope verified in `tests/harness_matrix.sh` |
+| Codex | **Protocol-Simulated** | HTTP/JSON-RPC envelope verified in `tests/harness_matrix.sh` |
+| Antigravity | **Protocol-Simulated** | HTTP/JSON-RPC envelope verified in `tests/harness_matrix.sh` |
+| Pi | **Protocol-Simulated** | HTTP/JSON-RPC envelope verified in `tests/harness_matrix.sh` |
+| LiteLLM | **Protocol-Simulated** | Split `/mcp/ro` and `/mcp/rw` route envelopes verified in `tests/harness_matrix.sh` |
+| Cursor | **Untested** | Standard Streamable HTTP config below; community reports welcome |
+
+### Client configuration examples
+
+<details>
+<summary><strong>Claude Code</strong> (<code>claude mcp add</code>)</summary>
+
+```sh
+claude mcp add --transport http ha-multi-ro http://127.0.0.1:8765/mcp/ro \
+  --header "Authorization: Bearer ${HA_MULTI_RO_BEARER_TOKEN}"
+```
+
+</details>
+
+<details>
+<summary><strong>Codex</strong> (<code>~/.codex/config.toml</code>)</summary>
+
+```toml
+[mcp_servers.ha_multi_ro]
+url = "http://127.0.0.1:8765/mcp/ro"
+bearer_token_env_var = "HA_MULTI_RO_BEARER_TOKEN"
+```
+
+</details>
+
+<details>
+<summary><strong>Antigravity</strong> (<code>mcp_config.json</code>)</summary>
+
+```json
+{
+  "mcpServers": {
+    "ha-multi-ro": {
+      "serverUrl": "http://127.0.0.1:8765/mcp/ro",
+      "headers": {
+        "Authorization": "Bearer YOUR_RO_BEARER_TOKEN"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Pi</strong> (MCP server configuration)</summary>
+
+```json
+{
+  "mcpServers": {
+    "ha-multi-ro": {
+      "url": "http://127.0.0.1:8765/mcp/ro",
+      "headers": {
+        "Authorization": "Bearer YOUR_RO_BEARER_TOKEN"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Cursor</strong> (<code>.cursor/mcp.json</code>)</summary>
+
+```json
+{
+  "mcpServers": {
+    "ha-multi-ro": {
+      "url": "http://127.0.0.1:8765/mcp/ro",
+      "headers": {
+        "Authorization": "Bearer YOUR_RO_BEARER_TOKEN"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>LiteLLM</strong> (<code>mcp.yaml</code> split RO/RW servers)</summary>
+
+```yaml
+mcp_servers:
+  ha_multi_ro:
+    url: "http://ha-multi-mcp:8765/mcp/ro"
+    transport: "http"
+    auth_type: "bearer_token"
+    auth_value: "os.environ/HA_MULTI_RO_BEARER_TOKEN"
+  ha_multi_rw:
+    url: "http://ha-multi-mcp:8765/mcp/rw"
+    transport: "http"
+    auth_type: "bearer_token"
+    auth_value: "os.environ/HA_MULTI_RW_BEARER_TOKEN"
+```
+
+</details>
+
+---
+
+## Routes, authentication, and site policy matrix
+
+Every authorization layer (process mode, HTTP route, bearer token, per-site policy, entity/domain exclusions, and service denylist) can only narrow access, never widen it. All 432 combinations of mode, auth profile, site policy, action kind, entity exclusion, and service denylist are exhaustively checked in `src/policy_verify.blood`.
+
+### HTTP routes
+
+| Route | Auth required | `HA_MULTI_MODE=ro` | `HA_MULTI_MODE=rw` | SEP-3415 events (`events/*`) |
+|---|---|---|---|---|
+| `GET /healthz` | None | `200 OK` JSON readiness | `200 OK` JSON readiness | No |
+| `POST /mcp/ro` | RO or RW bearer | `ha_sdk`, `ha_read` | `ha_sdk`, `ha_read` | Yes (`list`, `poll`, `stream`) |
+| `POST /mcp/rw` | RW bearer only | Rejected (`403`) | `ha_control`, `ha_edit` | No |
+| `POST /mcp` | RO or RW bearer | `ha_sdk`, `ha_read` (even with RW token) | RO bearer: `ha_sdk`, `ha_read`; RW bearer: all 4 tools | Yes (`list`, `poll`, `stream`) |
+
+Missing or invalid bearer tokens return HTTP `401 Unauthorized` with `WWW-Authenticate: Bearer`. Valid RO tokens hitting `/mcp/rw`, requests containing an `Origin` header, or requests with a `Host` outside `HA_MULTI_ALLOWED_HOSTS` return HTTP `403 Forbidden`.
+
+### Per-site policies (`config/sites.json`)
+
+| Site policy | Allowed tools | Scope and safeguards |
+|---|---|---|
+| `read_only` | `ha_sdk`, `ha_read` | Mirror queries, traces, logs, history, repairs, references, config reads. Zero mutations. |
+| `control` | `ha_sdk`, `ha_read`, `ha_control` | Adds single-site journaled service calls (`ha.power`, `ha.call`). Blocks denied domains/services (`hassio`, `shell_command`, `python_script`, `rest_command`, `command_line`, `camera.snapshot`, `camera.record`, etc.). Physical domains including non-idempotent domains (`lock`, `cover`, `alarm_control_panel`, `siren`, `valve`, `script`, `scene`, `button`, `automation`, `notify`, `remote`, `vacuum`, and any `toggle`) are allowed unless excluded, capped to 1 step and 1 target entity per call. |
+| `full_edit` | All 4 tools | Adds `ha_edit`: configuration authoring, dashboards, helpers, registries, calendars, to-dos, energy preferences, allowlisted Supervisor add-on ops (`start`, `stop`, `restart`, `update`, `options`), and opt-in `ha_multi_bridge` YAML patches. |
+
+### `ha_edit` safety guarantees by operation type
+
+| Operation group | `if_revision` + `expected` | Top-level `id` binding | Pre-edit atomic backup | Post-write verification & reload |
+|---|---|---|---|---|
+| Automations, scenes (`patch`/`create`/`delete`/`restore`) | Yes (`patch`, `delete`, `restore`) | Yes (automations & scenes) | Yes (`/data/backups/`) | Yes (postcondition verify + domain reload) |
+| Scripts (`patch`/`create`/`delete`/`restore`) | Yes (`patch`, `delete`, `restore`) | No | Yes (`/data/backups/`) | Yes (postcondition verify + domain reload) |
+| Lovelace dashboards (`patch`/`restore`) | Yes | No | Yes (`/data/backups/`) | Yes (postcondition verify; WS save) |
+| YAML files (`ha.yaml.patch` via `ha_multi_bridge`) | Yes (`sha256:` revision) | No | Yes (`.ha_multi_bridge_backups/`) | Yes (HA config check + automatic rollback on error) |
+| Helpers, registries, calendars, to-dos, energy, Supervisor add-ons | No | No | No | Mutation journaled (`fsync`); direct HA API verification |
+
+**Important exclusion rule:** Configuring any `exclude_domains` or `exclude_entities` entry on a site disables `ha.yaml.list`, `ha.yaml.read`, and `ha.yaml.patch` on that site so excluded entities or secrets cannot leak through raw YAML files.
+
+### Environment variables reference
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `HA_MULTI_MODE` | *(required)* | Process ceiling: `ro` or `rw` (fails closed if unset) |
+| `HA_MULTI_RO_BEARER_TOKEN` | *(empty)* | Bearer token for `/mcp/ro` (`>= 16` chars, non-placeholder, distinct from RW) |
+| `HA_MULTI_RW_BEARER_TOKEN` | *(empty)* | Bearer token for `/mcp/rw` and `/mcp` (`>= 16` chars, non-placeholder) |
+| `HA_MULTI_PORT` | `8765` | HTTP listen port |
+| `HA_MULTI_DATA_DIR` | `/data` | Directory for `mutation_journal.json` and `backups/` |
+| `HA_MULTI_SITES_CONFIG` | `/config/sites.json` | Absolute path to multi-site config file (`HA_SITES_JSON` inline JSON takes precedence) |
+| `HA_MULTI_ALLOWED_HOSTS` | `ha-multi-mcp,ha-multi-mcp:8765,localhost,localhost:8765,127.0.0.1,127.0.0.1:8765` | Comma-separated exact `Host` allowlist |
+| `HA_MULTI_SESSION_TTL_SECS` | `900` | Session TTL in seconds for `2025-11-25` MCP HTTP sessions (`1` to `86400`) |
+| `HA_MULTI_MAX_IN_FLIGHT` | `16` | Maximum queued/active HTTP requests before returning `503` (`1` to `64`) |
+| `HA_URL` / `HA_TOKEN` / `HA_SITE_NAME` / `HA_POLICY` / `HA_EXCLUDE_DOMAINS` / `HA_EXCLUDE_ENTITIES` | `http://homeassistant.local:8123` / empty / `home` / `read_only` | Single-site fallback when no `sites.json` or `HA_SITES_JSON` is provided |
+
+---
+
+## Performance snapshot and choosing between `ha-multi-mcp` and `ha-mcp`
+
+### Performance snapshot
+
+Measured on an Intel Core i9-13900H (10 vCPUs, Linux 7.0, Docker 29.10) running `ha-multi-mcp:v0.1` (`32.6 MB` distroless `linux/amd64` image, `4.9 MB` native binary, 256 MiB memory limit) over same-host Docker bridge HTTP/1.1 keep-alive (fresh-TCP `N=100` latencies were typically within +0.03 to +0.9 ms at p50 aside from shared-host jitter). Both sites ran Home Assistant `2026.12.4` with policy `full_edit` and empty exclusion lists: **Site A** (7,431 entities, 684 devices, 3,908 live states, LAN, `ha_multi_bridge` enabled) and **Site B** (337 entities, 40 devices, 219 live states, site-to-site VPN, no bridge). Slower boards (Raspberry Pi, Intel N100) will see proportionally higher mirror-query latencies.
+
+**In-RAM mirror and local endpoints (`N=100` warm, zero HA network hops at query time)**
+
+| Operation | Scope | p50 | p95 | p99 | Max | Notes |
+|---|---|---:|---:|---:|---:|---|
+| `GET /healthz` | Local HTTP | `0.06 ms` | `0.11 ms` | `0.17 ms` | `0.19 ms` | Fresh-TCP p50 `0.12 ms` |
+| `tools/list` (`/mcp/ro`) | Local HTTP | `0.11 ms` | `0.16 ms` | `0.19 ms` | `0.24 ms` | `1,612 B` RPC |
+| `events/poll` (`ha.site_connectivity`) | Ring buffer | `0.15 ms` | `0.34 ms` | `0.42 ms` | `0.57 ms` | SEP-3415 |
+| `ha_sdk("sites")` | Mirror metadata | `0.51 ms` | `2.29 ms` | `3.23 ms` | `3.84 ms` | Live site health + counts |
+| `ha.find{domain="light", limit=20}` | Site A mirror | `1.96 ms` | `5.18 ms` | `6.56 ms` | `7.88 ms` | 7,431 entities (fresh-TCP p50 `0.92 ms`) |
+| `ha.find{query="kitchen light", limit=10}` | Site A mirror | `1.68 ms` | `2.51 ms` | `2.72 ms` | `2.74 ms` | Fuzzy search over 7,431 entities |
+| `ha.overview{}` (interleaved `N=100`) | Site A mirror | `1.30 ms` | `6.89 ms` | `8.60 ms` | `10.23 ms` | Tail reflects live WS mirror updates |
+| `ha.overview{site="all"}` (interleaved `N=100`) | Both mirrors | `1.54 ms` | `7.83 ms` | `9.36 ms` | `10.15 ms` | 7,768 entities combined |
+| `ha.broken{site="all"}` | Both mirrors | `1.83 ms` | `6.36 ms` | `8.09 ms` | `10.92 ms` | Grouped health scan across both sites |
+
+**Live Home Assistant-bound calls (`N=20` warm, `p99` omitted for small `N`)**
+
+Each live WebSocket call (`ha_ws_call`) opens a dedicated Home Assistant WebSocket connection and auth handshake, so latency is governed by Home Assistant response time and link RTT.
+
+| Operation | Transport | p50 | p95 | Max | Notes |
+|---|---|---:|---:|---:|---|
+| `ha.repairs.list()` (Site A) | Core WS (LAN) | `1.79 ms` | `2.93 ms` | `3.51 ms` | First warmup `7.67 ms` |
+| `ha.yaml.read{path="configuration.yaml"}` (Site A) | `ha_multi_bridge` WS (LAN) | `2.26 ms` | `2.68 ms` | `3.16 ms` | Redacted YAML read |
+| `ha.logs.supervisor{service="core", lines=20}` (Site A) | `ha_multi_bridge` WS (LAN) | `5.00 ms` | `5.85 ms` | `7.79 ms` | Redacted Supervisor logs |
+| `ha.supervisor.addons.list()` (Site A) | Core WS `supervisor/api` (LAN) | `2.58 ms` | `4.36 ms` | `4.91 ms` | No companion bridge required |
+| `ha.repairs.list()` (Site B) | Core WS (site-to-site VPN) | `94.31 ms` | `108.58 ms` | `115.49 ms` | Multi-RTT WS handshake over VPN |
+| `ha.supervisor.addons.list()` (Site B) | Core WS `supervisor/api` (VPN) | `104.12 ms` | `121.03 ms` | `168.01 ms` | No companion bridge required |
+
+* **Memory and cold start:** `1.6 MiB` cgroup baseline idle (`6.8 MiB` `VmRSS`), rising to `55.1 MiB` cgroup (`59.9 MiB` `VmRSS`, `60.4 MiB` cgroup peak) with both full mirrors active (about `53.5 MiB` for 7,768 entities and 4,127 live states). Cold container boot (`docker start` to `/healthz` 200 with stub sites, 1 ms poll) is `248 ms` median (`181` to `274 ms`); initial Home Assistant mirror hydration runs asynchronously after boot and scales with entity count and link RTT.
+* **Sustained concurrency (`HA_MULTI_MAX_IN_FLIGHT=16`):** 16 workers executing 2,000 mixed `ha.find`/`ha.overview` requests sustained `3,983 req/s` (`0` errors, `ha_read` p50 `3.67 ms`, p99 `9.57 ms`, concurrent `/healthz` `n=136` p50 `0.63 ms`, p99 `5.81 ms`) with zero `VmHWM` growth. Overload `503` backpressure above 16 in-flight requests was not exercised against the live instance.
+* **Schema size vs end-to-end tokens:** `tools/list` (`json.dumps(tools)`) is `1,478 B` (~369 tokens) on `/mcp/ro` (2 tools) and `3,160 B` (~790 tokens) on `/mcp` (4 tools), plus on-demand `ha_sdk` docs (`552` to `4,248 B`). Token estimates use `chars / 4` (actual BPE counts on JSON and code can be 15 to 35% higher). End-to-end multi-turn LLM task accuracy and full-conversation token benchmarks ([benchmarks/suite.md](benchmarks/suite.md)) have not yet been run.
+
+### Choosing between `ha-multi-mcp` and `homeassistant-ai/ha-mcp`
+
+Both `ha-multi-mcp` and [homeassistant-ai/ha-mcp](https://github.com/homeassistant-ai/ha-mcp) solve Home Assistant MCP integration well with different architectural tradeoffs:
+
+| Dimension | `ha-multi-mcp` (Code Mode + Live Mirror) | [`homeassistant-ai/ha-mcp`](https://github.com/homeassistant-ai/ha-mcp) (Per-Action Catalog) |
+|---|---|---|
+| **Upfront schema vs discovery** | 2 tools (`/mcp/ro`, `1.5 KB`) or 4 tools (`/mcp`, `3.2 KB`); extra `ha_sdk` lookup turn (`0.6` to `4.2 KB`) when exploring unfamiliar APIs | Flat per-action catalog (`78` tools / `392 KB` measured on v10.0.1); clients with deferred tool search reduce upfront prompt cost |
+| **Model ergonomics** | Strong coding models that compose short Lua queries and batch multiple reads in one call (small risk of Lua syntax retries on weaker models) | Simpler for smaller or non-coding models and clients expecting typed per-action JSON schemas and granular per-tool approval UIs |
+| **Multi-site and scale** | Native multi-site (`1` to `16` instances) with in-RAM mirrors; fast cross-site queries even over high-RTT VPN links (trades ~53 MiB RAM for ~7.8k entities) | Single-instance direct HA queries with no persistent entity mirror RAM overhead |
+| **Maturity and ecosystem** | Early v0.1 in pre-alpha Blood (`v0.0.30`), `linux/amd64` + `linux/arm64` containers, self-hosted HTTP behind your own TLS/proxy | Mature, widely adopted Python project with broad Home Assistant community support and add-on/OAuth/cloud-friendly options |
+| **When to choose it** | Multiple HA sites, large entity registries (5k+), clients without deferred tool loading, or strict RO/RW split and blast-radius controls | Single HA instance, quick plug-and-play setup, smaller models, per-tool approval prompts, or preferring a battle-tested Python ecosystem |
+
+---
 
 ## Optional companion component (`ha_multi_bridge`)
 
-Install `custom_components/ha_multi_bridge/` into Home Assistant `2026.12+` if you want admin-only WebSocket access to allowlisted `/config/*.yaml` reads, opt-in raw YAML text patching (`allow_file_edits` defaults to `false`, with transactional config check and rollback), and bounded redacted Supervisor journal logs.
+You do **not** need `ha_multi_bridge` for mirrors, search, traces, history, repairs, Core logs, device control, automation/script/dashboard/registry/helper edits, or Supervisor add-on management. Install `ha_multi_bridge` on Home Assistant `2026.12+` only if you want:
 
-Run the companion checks locally with Python 3.14 and `uv`:
+* Allowlisted `/config/*.yaml` reads (`ha.yaml.list`, `ha.yaml.read`)
+* Opt-in raw YAML text patching (`ha.yaml.patch`) with transactional Home Assistant config validation and automatic rollback
+* Bounded, redacted Supervisor journal logs (`ha.logs.supervisor`)
 
-```sh
-uv venv .venv
-uv pip install --python .venv/bin/python \
-  "homeassistant==2026.12.4" "aiohasupervisor==0.12.0" \
-  "pytest>=8.0" "pytest-asyncio>=1.0" "ruff>=0.9" "mypy>=1.14"
-.venv/bin/ruff check .
-.venv/bin/mypy --strict custom_components/ha_multi_bridge tests/ha_multi_bridge benchmarks/probe_ha_mcp.py
-.venv/bin/pytest -q tests/ha_multi_bridge
-```
+### Installation via HACS
 
-## Operational notes and v0.1 limitations
+1. In Home Assistant, open **HACS -> Custom repositories**, add `https://github.com/SeraphimSerapis/ha-multi-mcp` with category **Integration**, and download **HA Multi MCP Bridge**.
+2. Restart Home Assistant.
+3. Open **Settings -> Devices & Services -> Add Integration**, search for **HA Multi MCP Bridge**, and complete the UI setup.
+4. Keep **Allow YAML file edits** (`allow_file_edits`) disabled unless you explicitly need `ha.yaml.patch`. You can toggle it later under **Settings -> Devices & Services -> HA Multi MCP Bridge -> Configure**.
+5. Confirm the server detected the companion component by calling `ha_sdk` with `{"query": "sites"}` and checking `"bridge_available": true` for that site.
 
-* **Admin token requirement.** Home Assistant REST config, reload, log, and `ha_multi_bridge` endpoints require an admin Long-Lived Access Token. Non-admin tokens receive HTTP 401 on admin-only endpoints; a REST 401 rejects that request without latching the site offline.
-* **Bounded `events/stream` SSE.** In v0.1, `events/stream` is a bounded snapshot-and-close SSE stream that emits available events since the requested cursor and then closes. Use `events/poll` with `boot_id:seq` cursors for continuous polling.
-* **Target selectors.** `ha_control` follows Home Assistant `2026.12` indirect selector rules (skipping disabled, hidden, and `config`/`diagnostic` entities on area, floor, device, and inherited label selectors). `target.exclude` is rejected in v0.1 rather than silently ignored; resolve and pass explicit `entity_id` lists instead.
-* **Empty JSON arrays in Lua.** Empty JSON arrays (`[]`) appear as empty tables (`{}`) inside Lua `ha_read`/`ha_edit` scripts. Use `ha.array()` when asserting or writing an empty JSON array in `ha_edit`.
-* **Concurrency and external edits.** Concurrent `ha_edit` mutations are serialized per site in-process and guarded with revision checks, top-level ID binding, and atomic backups. Out-of-band Home Assistant UI edits or external filesystem editors still have an inherent TOCTOU window because Home Assistant's upstream REST config endpoints lack atomic compare-and-swap.
+Even with `allow_file_edits` enabled, `ha_multi_bridge` always blocks UI-owned files (`automations.yaml`, `scripts.yaml`, `scenes.yaml`), `secrets.yaml`, `.storage/*`, symlinks, dangerous YAML keys (`shell_command`, `command_line`, `python_script`, `rest_command`, `http`, `auth_providers`, `resources`, `whitelist_external_dirs`, etc.), adding or modifying `!secret`/`!env_var`/`!include*`/`!input` tags, and denied services (validated across the full patched document, so existing files containing denied services such as `mqtt.publish` or `logger.set_level` cannot be patched via `ha.yaml.patch`).
 
-## Architecture, invariants, and benchmarks
+---
 
-* [docs/state-machines.md](docs/state-machines.md): audited state machines, source-tagged invariants, and transition tables across the Blood server and `ha_multi_bridge`.
-* [benchmarks/suite.md](benchmarks/suite.md): frozen 10-task benchmark protocol and live head-to-head LAN and VPN measurements against `homeassistant-ai/ha-mcp`.
-* [AGENTS.md](AGENTS.md): repository verification gates and safety invariants for coding agents.
+## Operational FAQ
+
+* **How do I check mirror health?**
+  Hit `GET /healthz` for container readiness, or call `ha_sdk` with `{"query": "sites"}` to see each site's `mirror_status` (`standby`, `syncing`, `ready`, `reconnecting`, `auth_invalid`), `entity_count`, `state_count`, `ha_version`, `bridge_available`, and `last_error`.
+* **A site entered `auth_invalid`. How do I recover?**
+  A WebSocket authentication failure latches `mirror_status: "auth_invalid"` permanently for the process lifetime so the server never hammers Home Assistant with bad credentials (note: a REST HTTP `401` on an admin-only endpoint with a non-admin token rejects only that request and does not latch `auth_invalid`). Replace the site's `HA_*` token in `.env` and restart the container (`docker compose up -d --force-recreate`).
+* **How do I inspect or clear unresolved mutation journal records?**
+  Unresolved records (`pending`, `outcome_unknown`, `timed_out`) are never evicted automatically so ambiguous mutations are never silently replayed. If the journal fills up (512 records), inspect and reconcile unresolved entries with the built-in CLI subcommands:
+  ```sh
+  docker compose exec ha-multi-mcp /ha-multi-mcp journal-status
+  docker compose exec ha-multi-mcp /ha-multi-mcp journal-reconcile <site> <operation_id> confirmed
+  # or mark as failed after verifying Home Assistant was not changed:
+  docker compose exec ha-multi-mcp /ha-multi-mcp journal-reconcile <site> <operation_id> failed
+  ```
+* **How do I rotate MCP bearer tokens?**
+  Generate a new token with `openssl rand -hex 32`, update `HA_MULTI_RO_BEARER_TOKEN` or `HA_MULTI_RW_BEARER_TOKEN` in `.env`, recreate the container, and update your MCP clients. Note that mutation journal principals are scoped by a SHA-256 prefix of the bearer credential (`cred:<hex>`), so rotating the RW token starts a fresh idempotency principal.
+* **My reverse proxy returns HTTP `403` (`Host header is not in HA_MULTI_ALLOWED_HOSTS`).**
+  Add the exact `Host` header your reverse proxy forwards (for example `ha-mcp.example.internal` or `ha-mcp.example.internal:8765`) to `HA_MULTI_ALLOWED_HOSTS` in `.env`. The server ignores `X-Forwarded-Host` and rejects requests that send a browser `Origin` header.
+* **How do I connect to Home Assistant with HTTPS and a private CA?**
+  Use `https://...` in `config/sites.json` and bind-mount your CA bundle read-only to `/etc/ssl/certs/ca-certificates.crt:ro`. Remember that HTTPS uses Blood's pre-alpha `tls.Unaudited` TLS 1.3 stack; keep HA links on a private LAN, WireGuard, or Tailscale network.
+* **What are the known v0.1 limitations?**
+  * `events/stream` is a bounded snapshot-and-close SSE stream that emits available events since the requested cursor and closes. Use `events/poll` with `boot_id:seq` cursors for continuous polling.
+  * `ha_control` follows Home Assistant `2026.12` indirect selector rules (skipping disabled, hidden, and `config`/`diagnostic` entities) and rejects `target.exclude` rather than silently ignoring it; pass explicit `entity_id` lists instead.
+  * Empty JSON arrays (`[]`) appear as empty tables (`{}`) inside Lua `ha_read` and `ha_edit` scripts. Use `ha.array()` when asserting or writing an empty JSON array in `ha_edit`.
+  * Out-of-band Home Assistant UI edits or external filesystem edits retain an inherent TOCTOU window because upstream Home Assistant REST config endpoints lack atomic compare-and-swap.
+
+---
+
+## Documentation and governance
+
+* [SECURITY.md](SECURITY.md): private vulnerability disclosure and deployment threat model.
+* [CONTRIBUTING.md](CONTRIBUTING.md): building from source, Blood and Python test suites, and policy parity checks.
+* [CHANGELOG.md](CHANGELOG.md): release history.
+* [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md): Blood (`anomalyco/blood` v0.0.30, MIT) license notice and non-affiliation disclaimer.
+* [docs/state-machines.md](docs/state-machines.md): audited state machines, invariants, and transition tables.
+* [benchmarks/suite.md](benchmarks/suite.md): completed direct-call microbenchmarks and planned 10-task LLM evaluation protocol.
+* [AGENTS.md](AGENTS.md): verification gates and safety invariants for coding agents.
+
+*HA Multi MCP is an independent open-source project and is not affiliated with Anomaly (Blood) or Home Assistant / the Open Home Foundation.*

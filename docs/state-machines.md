@@ -73,7 +73,8 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 
 **State Space:**
 - Persisted at `<data_dir>/mutation_journal.json` (`version: u64 = 2`, `records: Vec<JournalRecord>`) and mirrored behind `std.sync.Shared<std.sync.Mutex<JournalStore>>`.
-- Explicit `JournalStatus` enum per `(principal, site, operation_id)`: `Pending` | `Confirmed` | `AlreadySatisfied` | `Accepted` | `TimedOut` | `Failed` | `OutcomeUnknown` | `NotAttempted`.
+- Explicit `JournalStatus` enum per `(principal, site, operation_id)`: `Pending` | `Confirmed` | `AlreadySatisfied` | `Accepted` | `TimedOut` | `Failed` | `OutcomeUnknown` | `NotAttempted`. Note: `AlreadySatisfied` and `NotAttempted` are defined in the enum and handled cleanly on replay, but `execute_ha_control` and `execute_ha_edit` never persist them to the journal (an all-`already_satisfied` control batch persists as `Confirmed`; `not_attempted` appears only on per-step outcomes).
+- Operator reconciliation CLI subcommands: `journal-status` reports unresolved records in `<data_dir>/mutation_journal.json`, and `journal-reconcile <site> <operation_id> <confirmed|failed>` durably transitions matching unresolved records to `Confirmed` or `Failed` via atomic fsync.
 - **Enforced vs assumed:** Mutex serializes reads and writes; `std.sys.Fs.write_atomic` enforces atomic fsync and rename; `JournalStatus` enum constrains status values.
 
 **Invariants:**
@@ -113,7 +114,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 - **M3-I1 (`documented`, `enforced`):** Lua proposes plans only; zero HA network calls happen during `vm.eval_with_host`.
 - **M3-I2 (`documented`, `enforced`):** Durable `begin_intent` (`Pending`) completes before any `call_service` is sent to HA.
 - **M3-I3 (`documented`, `enforced`):** Non-idempotent services/domains are capped to 1 step and 1 expanded target (skipping the `already_satisfied` fast path); denied services, unsupported `target` keys (`exclude`), excluded entities/groups/scenes, and unready mirrors under active exclusions (`expand_group_members`) fail closed before dispatch. `expand_group_members` keeps `scene.*` as its own target while still enforcing member exclusion checks.
-- **M3-I4 (`documented`, `enforced`):** `expand_control_targets` skips disabled, hidden, and `config`/`diagnostic` entities on indirect selectors (including inherited device and area labels), matches HA `2026.12` target semantics, and sorts expanded targets deterministically (`sort_strings_asc`) so `plan_hash` stays stable across entity additions/deletions.
+- **M3-I4 (`documented`, `enforced`):** `expand_control_targets` skips disabled, hidden, and `config`/`diagnostic` entities on indirect selectors (including inherited device and area labels), matches HA `2026.12` target semantics, and sorts expanded targets deterministically (`sort_strings_asc`) so `plan_hash` stays stable across map iteration order whenever expanded target membership is identical (adding or removing matching entities intentionally changes `plan_hash`).
 - **M3-I5 (`documented`):** When `wait == true && expected_state.is_some()`, `subscribe_entities` (`id: 1`) is sent on the same WS connection before `call_service` (`id: 2`). `ha.power` routes `group.*` through `homeassistant` and only defaults to `"on"`/`"off"` on binary power domains.
 - **M3-I6 (`documented`, `enforced`):** Any `timed_out` or `outcome_unknown` step (including multi-entity `call_service` `home_assistant_error`/`unknown_error` replies), OR any `failed`/budget-exhausted step after an earlier step mutated Home Assistant (`confirmed` or `accepted`), halts subsequent steps (`not_attempted`) and maps the journal record to `OutcomeUnknown` (`classify_control_batch_status`), matching `ha_edit` partial-write semantics.
 
@@ -129,7 +130,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 | Step `Init` | Fast-path match (`i == 0`, `mirror_status == "ready"`, empty `service_data`) | Step `already_satisfied` | All target states match `expected_state` | Zero WS traffic |
 | Step `Init` | Connect/auth/subscribe fails before `call_service` | Step `failed` | Before `call_service` sent | Returns `outcome="failed"` |
 | Step `CallSent` | `call_service` send fails | Step `outcome_unknown` | Transport/protocol error | Returns `outcome="outcome_unknown"` |
-| Step `Waiting` | `result id=2 success=false` | Step `failed` | HA rejected service call | Returns `outcome="failed"` |
+| Step `Waiting` | `result id=2 success=false` | Step `outcome_unknown` (multi-entity `home_assistant_error`/`unknown_error`) or Step `failed` (otherwise) | Multi-entity batch + ambiguous HA error code vs definite rejection | Returns `outcome="outcome_unknown"` on ambiguous multi-entity failure, else `outcome="failed"` |
 | Step `Waiting` | `result id=2 success=true` & (`!want_wait \|\| sub_failed`) | Step `accepted` | No waiter needed or subscribe failed | Returns `outcome="accepted"` |
 | Step `Waiting` | `event id=1` confirms all targets match `expected_state` & `call_accepted` | Step `confirmed` | `call_accepted && want_wait` | Returns `outcome="confirmed"` |
 | Step `Waiting` | `wait_deadline` expires or WS closes | `timed_out` / `accepted` / `outcome_unknown` | Depends on `call_accepted` and `want_wait` | Aborts WS via `defer conn.abort()` |
@@ -237,7 +238,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 **Invariants:**
 - **M7-I1 (`documented`, `enforced`):** All YAML writes require `allow_file_edits == True` (re-checked after acquiring `yaml_write_lock`), admin user, valid `sha256:` `if_revision`, allowlisted non-UI-owned non-symlink `.yaml`/`.yml` path, valid YAML AST without new duplicate keys, unchanged dangerous keys (`resources`, `resource_mode`, `extra_module_url`, etc.) and guarded HA tags, and no denied services (including `hassio.*` and Jinja `{{`/`{%` templated service calls).
 - **M7-I2 (`enforced`):** Atomic backup under `.ha_multi_bridge_backups` (mode `0600`, max 20 per file) is fsynced before `os.replace` mutates the target file.
-- **M7-I3 (`documented`, `enforced`):** On config-check failure or coroutine cancellation during prep/check, rollback runs uninterruptibly to completion before `yaml_write_lock` is released.
+- **M7-I3 (`documented`, `enforced`):** On config-check failure or asyncio coroutine cancellation during prep/check, rollback runs uninterruptibly to completion before `yaml_write_lock` is released. Crash-recovery bound: a hard process kill (`SIGKILL`) or host power loss after `os.replace` and before rollback leaves the patched file on disk, while the pre-edit fsynced backup remains preserved under `.ha_multi_bridge_backups` for manual restoration.
 - **M7-I4 (`documented`, `enforced`):** Rollback never clobbers external modifications made during config check (aborts with `rollback_conflict`, preserving backup).
 - **M7-I5 (`enforced`):** At most one `async_patch_yaml_file` transaction mutates `config_dir` at a time, even across `async_unload_entry`, `async_remove_entry`, and immediate entry re-addition (`_config_dir_lock_key` retains locked locks in `hass.data[DOMAIN]`).
 
@@ -266,7 +267,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 
 **Invariants:**
 - **M8-I1 (`documented`, `enforced`):** Every `/mcp*` request passes `validate_http_request_headers`, exact `Host` allowlist (ignoring `X-Forwarded-*`), `Origin` rejection, and constant-time SHA-256 bearer auth before touching any `mcp.http.Server`.
-- **M8-I2 (`enforced`, formally proved in `policy_verify.blood`):** 432/432 exhaustive policy proofs verify `ReadOnly`, RO bearer, `/mcp/ro`, and `/mcp/rw` isolation ceilings.
+- **M8-I2 (`enforced`, exhaustively checked (432 combinations) in `policy_verify.blood`):** All 432 combinations of `ServerMode`, `AuthProfile`, `SitePolicy` (`read_only`, `control`, `full_edit`), `ActionKind`, entity exclusion, and service denylist verify `ReadOnly`, RO bearer, `/mcp/ro`, and `/mcp/rw` isolation ceilings.
 - **M8-I3 (`enforced`):** Sessions created under one `AuthProfile` cannot be used under another `AuthProfile`.
 - **M8-I4 (`documented`, `enforced`):** `srv_slot` mutex is never held across Lua execution or HA network I/O (`Phase2Unlocked`). In `Phase3Locked`, `dispatch_mcp_unlocked` inspects `srv.reply_tool(sid, tool_res)`: `.Unknown` (session evicted by `evict_expired` or closed by `DELETE` mid-call) returns HTTP `404` JSON and `.Cancelled` calls `finish_stream(sid)` and returns HTTP `409` JSON instead of letting `finish_http_response` emit an empty `200 text/event-stream` body.
 
@@ -278,7 +279,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 | `Incoming` | Worker queue full | `503 Service Unavailable` | `max_in_flight` reached | `Retry-After: 2` |
 | `HttpGuard` | Framing error, duplicate singleton, CL+TE, missing Host | `400 Bad Request` | `validate_http_request_headers` | Rejects before auth |
 | `HttpGuard` | Any `Origin` header or non-allowlisted `Host` | `403 Forbidden` | `ForbiddenOrigin` / `host_matches_allowlist` | Rejects before auth |
-| `Auth` | Missing/invalid bearer or route ceiling denied | `401` / `403` | Constant-time SHA-256 `authorize_request` | `WWW-Authenticate: Bearer` on 401 |
+| `Auth` | Missing/invalid bearer (`401`) or valid RO bearer on `/mcp/rw` (`403`) | `401` / `403` | Constant-time SHA-256 `authorize_request` | `WWW-Authenticate: Bearer` on `401`; `403` on route ceiling refusal |
 | `Phase1Locked` | Fast MCP method or `events/*` | Finished `http.Response` | Non-tool event | Finishes response and releases `srv_slot` |
 | `Phase1Locked` | `.CallTool { call }` | `Phase2Unlocked` | Moves `(response, call, stream_id)` out | Releases `srv_slot` |
 | `Phase3Locked` | Re-acquire `srv_slot` | Finished `http.Response` | Inspects `srv.reply_tool`: `.Queued` -> `finish_http_response`; `.Unknown` -> HTTP `404` JSON; `.Cancelled` -> `finish_stream` + HTTP `409` JSON | Prevents empty `200 text/event-stream` on mid-flight eviction/DELETE/cancel |
@@ -288,4 +289,4 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 
 ## 3. Remaining Coverage Gaps
 
-- **Uninspected Lower-Impact Machines:** Machines 9 through 17 in Section 1 were inventoried and verified where they interact with Machines 1 through 8, but were not exhaustively modeled independently. All high-impact findings from Machines 1 through 8 (including `CAND-13` partial batch failure classification and Machine 8 mid-flight session eviction/deletion) are fixed and covered by unit and container integration tests.
+- **Uninspected Lower-Impact Machines:** Machines 9 through 17 in Section 1 were inventoried and verified where they interact with Machines 1 through 8, but were not exhaustively modeled independently. All high-impact findings from Machines 1 through 8 (including partial batch failure classification and Machine 8 mid-flight session eviction/deletion) are fixed and covered by unit and container integration tests.

@@ -40,7 +40,7 @@ test "spike: host ErrorKind.Limit cannot be caught by Lua pcall or xpcall" {
         let soft = vm.eval_with_host("local ok, msg = pcall(function() return _soft_err() end) return ok == false")?
         assert soft == .Bool(true)
 
-        // Two allowed calls succeed, third raises ErrorKind.Limit which MUST escape pcall!
+        // Two allowed calls succeed; the third raises ErrorKind.Limit which escapes pcall.
         let trapped = try vm.eval_with_host(
             "local ok, err = pcall(function() _call(); _call(); _call() end) return 'escaped_bug'"
         )

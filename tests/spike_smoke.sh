@@ -35,6 +35,22 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true
     -v "$TMPDATA:/data" "$IMAGE" spike-check-journal /data
 echo "PASS: trap exited 101 and restart recovered pending intent to outcome_unknown"
 
+echo "=== 2b. Operator journal-status and journal-reconcile CLI subcommands ==="
+JSTAT_BEFORE=$(docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+    -v "$TMPDATA:/data" "$IMAGE" journal-status)
+JRECON=$(docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+    -v "$TMPDATA:/data" "$IMAGE" journal-reconcile home trap-op-1 failed)
+JSTAT_AFTER=$(docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+    -v "$TMPDATA:/data" "$IMAGE" journal-status)
+python3 - "$JSTAT_BEFORE" "$JRECON" "$JSTAT_AFTER" <<'PY'
+import json, sys
+b, r, a = json.loads(sys.argv[1]), json.loads(sys.argv[2]), json.loads(sys.argv[3])
+assert b["total_records"] == 2 and b["unresolved_count"] == 1 and b["unresolved"][0]["operation_id"] == "trap-op-1", b
+assert r["reconciled"] == 1 and r["status"] == "failed", r
+assert a["total_records"] == 2 and a["unresolved_count"] == 0, a
+print("PASS: journal-status & journal-reconcile durably cleared unresolved intent")
+PY
+
 echo "=== 3. Start hardened container (read-only, cap-drop=ALL, 512M, nonroot) ==="
 HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 RO_TOK="ro-spike-token-0123456789abcdef"
@@ -106,11 +122,15 @@ st, dt, _, body = req("/healthz", "GET")
 assert st == 200 and '"status":"ok"' in body, (st, body)
 print(f"PASS /healthz: HTTP {st} in {dt:.2f} ms")
 
-# Unauthenticated -> 401
-st, _, _, _ = req("/mcp/ro", "POST", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-assert st == 401, f"expected 401, got {st}"
+# Unauthenticated -> 401 with WWW-Authenticate: Bearer
+st, _, hdrs, _ = req("/mcp/ro", "POST", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+assert st == 401 and "bearer" in (hdrs.get("WWW-Authenticate") or hdrs.get("www-authenticate") or "").lower(), (st, hdrs)
 
-# RO token on /mcp/rw -> 403
+# Invalid bearer token -> 401 with WWW-Authenticate: Bearer
+st, _, hdrs, _ = req("/mcp/ro", "POST", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {"Authorization": "Bearer invalid-token-value"})
+assert st == 401 and "bearer" in (hdrs.get("WWW-Authenticate") or hdrs.get("www-authenticate") or "").lower(), (st, hdrs)
+
+# Valid RO token on /mcp/rw -> 403
 st, _, _, _ = req("/mcp/rw", "POST", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {"Authorization": f"Bearer {ro_tok}"})
 assert st == 403, f"expected 403, got {st}"
 

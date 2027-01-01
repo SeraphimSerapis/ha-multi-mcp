@@ -421,7 +421,7 @@ def test_log_redactor_strips_all_secret_classes_and_preserves_safe_text() -> Non
 def test_log_redactor_strips_pgp_blocks_cookies_basic_digest_and_known_tokens() -> None:
     """Redactor strips PGP blocks, Cookie/Basic/Digest auth, and known token prefixes."""
     raw_lines = [
-        "2026-12-31 INFO Timezone Asia/Berlin task-runner ready",
+        "2026-12-31 INFO Timezone Europe/London task-runner ready",
         "2026-12-31 DEBUG Cookie: session=CANARY_COOKIE_A; csrf=CANARY_COOKIE_B",
         "2026-12-31 DEBUG Set-Cookie: sid=CANARY_SET_COOKIE; Path=/; HttpOnly",
         "2026-12-31 DEBUG standalone Basic CANARY_BASIC_B64 done",
@@ -463,7 +463,7 @@ def test_log_redactor_strips_pgp_blocks_cookies_basic_digest_and_known_tokens() 
     ):
         assert canary not in joined
 
-    assert out[0] == "2026-12-31 INFO Timezone Asia/Berlin task-runner ready"
+    assert out[0] == "2026-12-31 INFO Timezone Europe/London task-runner ready"
     assert out[1] == "2026-12-31 DEBUG Cookie: [REDACTED]"
     assert out[2] == "2026-12-31 DEBUG Set-Cookie: [REDACTED]"
     assert out[3] == "2026-12-31 DEBUG standalone Basic [REDACTED] done"
@@ -471,6 +471,47 @@ def test_log_redactor_strips_pgp_blocks_cookies_basic_digest_and_known_tokens() 
     assert out[9:13] == ["[REDACTED]", "[REDACTED]", "[REDACTED]", "[REDACTED]"]
     assert out[13] == "2026-12-31 INFO Recovered after PGP dump"
     assert redactor.redacted_count >= 17
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "2026-12-31 INFO Turned on Basic Lights in the hallway",
+        "2026-12-31 INFO Sonoff Basic Kitchen reconnected",
+        "2026-12-31 INFO Sonoff Basic Controller firmware 3.4 ready",
+        "2026-12-31 INFO Daily Digest Sensor updated",
+        "2026-12-31 INFO Digest of overnight events sent",
+    ],
+)
+def test_log_redactor_preserves_basic_and_digest_prose(line: str) -> None:
+    """Device names like "Basic Lights" or "Daily Digest Sensor" are not auth credentials."""
+    redactor = LogRedactor()
+    assert redactor.redact_line(line) == line
+    assert redactor.redacted_count == 0
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (
+            "2026-12-31 DEBUG upstream sent Basic dXNlcjpwYXNz to proxy",
+            "2026-12-31 DEBUG upstream sent Basic [REDACTED] to proxy",
+        ),
+        (
+            "2026-12-31 DEBUG header Basic YWRtaW46aHVudGVyMg== rejected",
+            "2026-12-31 DEBUG header Basic [REDACTED] rejected",
+        ),
+        (
+            "2026-12-31 DEBUG Authorization: Basic Lights",
+            "2026-12-31 DEBUG Authorization: Basic [REDACTED]",
+        ),
+    ],
+)
+def test_log_redactor_redacts_real_basic_credentials(line: str, expected: str) -> None:
+    """Base64-shaped Basic credentials are redacted, matching src/redact.blood."""
+    redactor = LogRedactor()
+    assert redactor.redact_line(line) == expected
+    assert redactor.redacted_count == 1
 
 
 async def test_json_secrets_multi_at_urls_and_error_redaction(config_dir: Any) -> None:

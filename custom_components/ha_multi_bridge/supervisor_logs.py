@@ -45,12 +45,18 @@ _AUTH_HEADER_RE = re.compile(
     r"\b(Authorization\s*:\s*(?:Basic|Token|ApiKey)[\t ]+)(\S+)",
     re.IGNORECASE,
 )
+# Mirrors `contains_auth_scheme_secret` in src/redact.blood: a bare "Basic" token counts as a
+# credential only if it is at least 8 token bytes long and has a credential shape (a digit,
+# one of `=+/_:`, or an uppercase letter after the first byte). Prose such as "Basic Lights"
+# or "Sonoff Basic Controller" survives; "Basic dXNlcjpwYXNz" is redacted.
 _BASIC_AUTH_RE = re.compile(
-    r"\b(Basic[\t ]+)([A-Za-z0-9._~+/=-]{4,})",
+    r"\b(Basic[\t ]+)([A-Za-z0-9+/=_.:-]{8,})",
     re.IGNORECASE,
 )
+_BASIC_CRED_SHAPE_RE = re.compile(r"[0-9=+/_:]|.[A-Z]", re.ASCII)
+# "Digest" counts only when followed by RFC 7616 parameters, so "Daily Digest Sensor" survives.
 _DIGEST_AUTH_RE = re.compile(
-    r"\b(Digest[\t ]+)(\S[^\r\n]*)",
+    r"\b(Digest[\t ]+)(?=[^\r\n]*\b(?:username|realm|response|nonce)=)(\S[^\r\n]*)",
     re.IGNORECASE,
 )
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
@@ -207,7 +213,7 @@ class LogRedactor:
         redacted = self._sub_keep_prefix(_COOKIE_HEADER_RE, redacted)
         redacted = self._sub_keep_prefix(_BEARER_RE, redacted)
         redacted = self._sub_keep_prefix(_AUTH_HEADER_RE, redacted)
-        redacted = self._sub_keep_prefix(_BASIC_AUTH_RE, redacted)
+        redacted = self._sub_basic_auth(redacted)
         redacted = self._sub_keep_prefix(_DIGEST_AUTH_RE, redacted)
         redacted = self._sub_full(_JWT_RE, redacted)
         redacted = self._sub_full(_KNOWN_TOKEN_RE, redacted)
@@ -234,6 +240,16 @@ class LogRedactor:
             return f"{match.group(1)}{REDACTED_MARKER}"
 
         return pattern.sub(_repl, text)
+
+    def _sub_basic_auth(self, text: str) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            token = match.group(2)
+            if _BASIC_CRED_SHAPE_RE.search(token) is None:
+                return match.group(0)
+            self.redacted_count += 1
+            return f"{match.group(1)}{REDACTED_MARKER}"
+
+        return _BASIC_AUTH_RE.sub(_repl, text)
 
     def _sub_url_userinfo(self, text: str) -> str:
         def _repl(match: re.Match[str]) -> str:

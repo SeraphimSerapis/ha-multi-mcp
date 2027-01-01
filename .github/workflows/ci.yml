@@ -90,7 +90,8 @@ jobs:
             "pytest>=8.0" \
             "pytest-asyncio>=1.0" \
             "ruff>=0.9" \
-            "mypy>=1.14"
+            "mypy>=1.14" \
+            "types-PyYAML"
 
       - name: Lint, typecheck & test companion bridge
         run: |
@@ -99,5 +100,6 @@ jobs:
           .venv/bin/mypy --strict \
             custom_components/ha_multi_bridge \
             tests/ha_multi_bridge \
-            benchmarks/probe_ha_mcp.py
+            benchmarks/probe_ha_mcp.py \
+            benchmarks/probe_ha_multi.py
           .venv/bin/pytest -q tests/ha_multi_bridge

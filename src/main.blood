@@ -1,11 +1,11 @@
 namespace hamulti
 
-// Multi-site Home Assistant Code Mode MCP server in Blood v0.0.28:
+// Multi-site Home Assistant Code Mode MCP server in Blood v0.0.30:
 // - Data-driven N-site config from mounted `/config/sites.json` (or `HA_MULTI_SITES_CONFIG`)
 //   with `HA_*` `token_env` indirection and dynamic MCP tool schema enums.
 // - Hardened dual-era MCP HTTP (`2026-07-28` + `2025-11-25`) + SEP-3415 `io.modelcontextprotocol/events`
 //   (`events/list`, `events/poll`, `events/stream` SSE, webhook `events/subscribe` -> -32026).
-// - Per-profile split MCP server mutexes released around tool execution (zero cross-request blocking!).
+// - Per-profile split MCP server mutexes released around tool execution (zero cross-request blocking).
 // - Per-site isolated subscribe-before-fetch WebSocket mirrors (1..N sites) running on real `std.sys.Net`
 //   outside `ForcePollNet` so outbound `WsConn` sockets poll cleanly inside Docker seccomp.
 // - Full `ha_sdk`, `ha_read`, `ha_control`, and `ha_edit` engines wired end-to-end.
@@ -291,12 +291,25 @@ priv fn handle_tool_call(
                 retry_safe: .Some(false),
             }))
         }
-        if call.name == "ha_edit" && json_contains_redacted_marker(std.json.Value.Str { value: args.code.clone() }) {
-            return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
-                code: "REDACTED_ECHO_BLOCKED",
-                message: "Refusing ha_edit script containing literal '[REDACTED]' placeholder.",
-                retry_safe: .Some(false),
-            }))
+        match reject_echoed_redaction_markers(std.json.Value.Str { value: args.code.clone() }, "${call.name} script") {
+            .Ok(()) => (),
+            .Err(msg) => {
+                return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
+                    code: "REDACTED_ECHO_BLOCKED",
+                    message: move msg,
+                    retry_safe: .Some(false),
+                }))
+            }
+        }
+        match reject_echoed_redaction_markers(std.json.Value.Str { value: args.operation_id.clone() }, "${call.name} operation_id") {
+            .Ok(()) => (),
+            .Err(msg) => {
+                return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
+                    code: "REDACTED_ECHO_BLOCKED",
+                    message: move msg,
+                    retry_safe: .Some(false),
+                }))
+            }
         }
         let seed = match random_sip_seed() {
             .Ok(s) => s,
@@ -319,7 +332,7 @@ priv fn handle_tool_call(
             let site_slot = app.mirror_slots[site_idx].share()
             defer std.sync.Shared.release_mutex(move site_slot)
             std.sync.Shared.with_mutex<u64, ToolEnvelope>(edit_lock) { _ =>
-                execute_ha_edit(exec_req, site_slot, app.journal)
+                execute_ha_edit(exec_req, site_slot, app.journal, app.event_bus)
             }
         }
         // Latch auth_invalid onto the live site mirror on explicit HA_AUTH_INVALID sentinel errors
@@ -340,7 +353,7 @@ priv fn handle_tool_call(
         if saw_auth_err {
             let s = app.mirror_slots[site_idx].share()
             defer std.sync.Shared.release_mutex(move s)
-            latch_site_auth_invalid(s, "Authentication rejected by Home Assistant during ${call.name} (auth_invalid)")
+            latch_site_auth_invalid(s, app.event_bus, "Authentication rejected by Home Assistant during ${call.name} (auth_invalid)")
         }
         return envelope_to_tool_result(move env)
     }
@@ -466,15 +479,15 @@ priv fn handle_events_request(
     }
 }
 
-// Lock-split MCP dispatch: acquires the profile's server mutex ONLY for fast HTTP/JSON-RPC
-// parsing and reply framing — RELEASES the lock during Lua execution and HA network I/O!
+// Lock-split MCP dispatch: acquires the profile's server mutex only for fast HTTP/JSON-RPC
+// parsing and reply framing, releasing the lock during Lua execution and HA network I/O.
 priv fn dispatch_mcp_unlocked(
     srv_slot: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>,
     profile: AuthProfile,
     req: http.Request,
     app: SharedApp,
 ) -> http.Response needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    // Phase 1: short lock — parse HTTP/MCP request and handle fast non-tool methods inline.
+    // Phase 1: short lock to parse HTTP/MCP request and handle fast non-tool methods inline.
     let phase1 = std.sync.Shared.with_mutex<mcp.http.Server, Result<(mcp.http.Response, Option<mcp.Tool.Call>, Option<u64>), http.Response>>(srv_slot) { mut srv =>
         try {
             let outcome = srv.handle_http(req)?
@@ -506,12 +519,12 @@ priv fn dispatch_mcp_unlocked(
     match move phase1 {
         .Err(ready_resp) => move ready_resp,
         .Ok((pending_resp, call_opt, stream_id_opt)) => {
-            // Phase 2: UNLOCKED — run Lua VM / HA WS / HA REST completely concurrently across workers!
+            // Phase 2: unlocked execution of Lua VM, HA WS, and HA REST concurrently across workers.
             let tool_res = match move call_opt {
                 .Some(call) => handle_tool_call(app, profile, call),
                 .None => mcp.Tool.Result.error("Missing tool call"),
             }
-            // Phase 3: short lock — attach tool result and finalize HTTP response.
+            // Phase 3: short lock to attach tool result and finalize HTTP response.
             // If the session expired (`evict_expired`) or was closed (`DELETE`) or cancelled while
             // Phase 2 ran unlocked, `reply_tool` returns `.Unknown` or `.Cancelled`; return an
             // explicit JSON error instead of letting `finish_http_response` emit an empty 200 SSE body.
@@ -564,10 +577,17 @@ priv layer McpWorker(app: SharedApp): http.WorkerHandler
                     .with_content_type("application/json")
             )
         }
-        let bearer = req.bearer() ?? return http.Outcome.Reply(
-            http.Response.status(401u16).with_header("WWW-Authenticate", "Bearer")
-        )
-        let profile = authorize_request(app.auth, rk, bearer) ?? return http.Outcome.Reply(http.Response.status(403u16))
+        let profile = match check_request_auth(app.auth, rk, req.bearer()) {
+            .Authorized(p) => p,
+            .Unauthorized => {
+                return http.Outcome.Reply(
+                    http.Response.status(401u16).with_header("WWW-Authenticate", "Bearer")
+                )
+            }
+            .Forbidden => {
+                return http.Outcome.Reply(http.Response.status(403u16))
+            }
+        }
 
         let reply = match profile {
             .Ro => dispatch_mcp_unlocked(app.ro_server, .Ro, req, app),
@@ -591,8 +611,8 @@ priv layer ServerTicker(app: SharedApp): http.Ticker {
     }
 }
 
-// Keep Poll reactor explicitly ONLY on the inbound HTTP listener (Docker default seccomp blocks io_uring).
-// Outbound WebSocket mirrors and HTTP clients run on real `std.sys.Net.Live` so `native_fd` works!
+// Keep Poll reactor explicitly only on the inbound HTTP listener (Docker default seccomp blocks io_uring).
+// Outbound WebSocket mirrors and HTTP clients run on real `std.sys.Net.Live` so `native_fd` works.
 priv layer ForcePollNet: std.sys.Net needs { std.sys.Net } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     ..
@@ -710,10 +730,34 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.E
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let port = parse_port(std.sys.Env.var("HA_MULTI_PORT") ?? "8765")
+        let data_dir = std.sys.Env.var("HA_MULTI_DATA_DIR") ?? "/data"
         if std.sys.Env.arg(0u64) is .Some(cmd) {
             if cmd == "healthcheck" {
                 if run_healthcheck(port) { return }
                 fail std.sys.io(.Invalid, "healthcheck failed")
+            }
+            if cmd == "journal-status" {
+                let dir = std.sys.Env.arg(1u64) ?? data_dir.clone()
+                let summary = journal_status_json(dir)?
+                let out_bytes = std.bytes.of_str("${summary.encode()}\n")
+                std.sys.Stdio.write_out(out_bytes.view_of())?
+                return
+            }
+            if cmd == "journal-reconcile" {
+                let site_arg = std.sys.Env.arg(1u64) ?? fail std.sys.io(.Invalid, "Usage: journal-reconcile <site> <operation_id> <confirmed|failed>")
+                let op_arg = std.sys.Env.arg(2u64) ?? fail std.sys.io(.Invalid, "Usage: journal-reconcile <site> <operation_id> <confirmed|failed>")
+                let st_arg = std.sys.Env.arg(3u64) ?? fail std.sys.io(.Invalid, "Usage: journal-reconcile <site> <operation_id> <confirmed|failed>")
+                let target = parse_reconcile_status(st_arg) ?? fail std.sys.io(.Invalid, "Target status must be 'confirmed' or 'failed' (got '${st_arg}')")
+                let updated = reconcile_unresolved_intent(data_dir, site_arg, op_arg, target)?
+                let resp = std.json.object()
+                resp.push("reconciled", std.json.Value.from_u64(updated))
+                resp.push("site", std.json.Value.Str { value: std.text.ascii_lower_str(site_arg.trim()) })
+                resp.push("operation_id", std.json.Value.Str { value: op_arg.trim().clone() })
+                resp.push("status", std.json.Value.Str { value: journal_status_label(target) })
+                resp.push("journal_path", std.json.Value.Str { value: journal_file_path(data_dir) })
+                let out_bytes = std.bytes.of_str("${resp.finish().encode()}\n")
+                std.sys.Stdio.write_out(out_bytes.view_of())?
+                return
             }
             if cmd == "spike-trap-test" {
                 if std.sys.Env.var("HA_MULTI_ALLOW_SPIKE_SUBCMDS") != .Some("1") {
@@ -747,7 +791,6 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.E
         )
         let session_ttl_secs = parse_u64_clamped(std.sys.Env.var("HA_MULTI_SESSION_TTL_SECS") ?? "900", 900u64, 1u64, 86_400u64)
         let max_in_flight = parse_u64_clamped(std.sys.Env.var("HA_MULTI_MAX_IN_FLIGHT") ?? "16", 16u64, 1u64, 64u64)
-        let data_dir = std.sys.Env.var("HA_MULTI_DATA_DIR") ?? "/data"
         let (journal_val, _recovered_on_boot) = recover_journal_on_boot(data_dir)?
 
         let loaded = load_sites_config()?
@@ -814,7 +857,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.E
 
         let wcfg = http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight, retry_after_secs: .Some(2u64) },
-            workers: 4u64,
+            workers: 8u64,
             max_response_bytes: 2_097_152u64,
         }
         let pool = http.WorkerPool.new(wcfg)?
@@ -822,7 +865,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.E
 
         provide { HttpExchange, McpWorker(app), ServerTicker(app), http.SseHub.None, http.PipeLane.None } {
             scope {
-                // WorkerPool and site WebSocket mirrors run on real std.sys.Net.Live (native_fd enabled!).
+                // WorkerPool and site WebSocket mirrors run on real std.sys.Net.Live (native_fd enabled).
                 let t_pool = fork { pool.run() }
                 let t_mirrors = fork { run_all_mirrors(0u64, mirror_slots.view_of(), bus_shared, stop_flag) }
                 defer {

@@ -247,7 +247,7 @@ priv fn select_site_indices_pool(
     outer_scope: Option<str>,
     default_site: Option<str>,
 ) -> Vec<u64> fails { lua.Error } {
-    // If caller set an explicit single-site outer `site`, enforce it as a scope ceiling!
+    // If caller set an explicit single-site outer `site`, enforce it as a scope ceiling.
     if outer_scope is .Some(os) {
         let os_l = std.text.ascii_lower_str(os.trim())
         if !os_l.is_empty() && os_l != "all" {
@@ -315,21 +315,23 @@ priv fn unwrap_diag(res: Result<std.json.Value, str>) -> std.json.Value fails { 
 
 priv fn latch_if_auth_error(
     mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    event_bus: std.sync.Shared<std.sync.Mutex<EventBus>>,
     msg: str,
-) {
+) needs { std.sys.Clock } {
     if is_auth_invalid_error_text(msg) {
-        latch_site_auth_invalid(mirror_slot, msg)
+        latch_site_auth_invalid(mirror_slot, event_bus, msg)
     }
 }
 
 priv fn unwrap_diag_for_site(
     mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    event_bus: std.sync.Shared<std.sync.Mutex<EventBus>>,
     res: Result<std.json.Value, str>,
-) -> std.json.Value fails { lua.Error } {
+) -> std.json.Value needs { std.sys.Clock } fails { lua.Error } {
     match res {
         .Ok(v) => v.clone(),
         .Err(msg) => {
-            latch_if_auth_error(mirror_slot, msg)
+            latch_if_auth_error(mirror_slot, event_bus, msg)
             fail lua.Error.host(msg)
         }
     }
@@ -345,7 +347,7 @@ priv fn dispatch_read_op(
 ) -> std.json.Value needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { lua.Error } {
     let req_site = lua_table_str(arg, "site")
 
-    // --- Mirror-backed in-memory queries (per-site mutex held only briefly!) ---
+    // --- Mirror-backed in-memory queries (per-site mutex held only briefly) ---
     if op == "sites" {
         let list: Vec<SiteInfoSummary> = []
         for i in 0..pool.slots.len() {
@@ -462,96 +464,123 @@ priv fn dispatch_read_op(
     }
     if op == "areas" || op == "floors" || op == "labels" || op == "devices" || op == "integrations" {
         let lim = lua_table_u64(arg, "limit") ?? 100u64
-        let cap = if lim == 0u64 { 100u64 } else if lim > 250u64 { 250u64 } else { lim }
+        let cap = if lim == 0u64 { 100u64 } else if lim > 500u64 { 500u64 } else { lim }
+        let offset = lua_table_u64(arg, "offset") ?? 0u64
         let area_f = std.text.ascii_lower_str((lua_table_str(arg, "area") ?? "").trim())
         let idxs = select_site_indices_pool(pool.names.view_of(), req_site, outer_scope, default_site)?
+        let total: u64 = 0u64
         let out_rows: Vec<std.json.Value> = []
         for k in 0..idxs.len() {
-            if out_rows.len() >= cap { break }
-            let rem = cap - out_rows.len()
+            let base_total = total
+            let rem = if cap > out_rows.len() { cap - out_rows.len() } else { 0u64 }
             let s = pool.slots[idxs[k]].share()
             defer std.sync.Shared.release_mutex(move s)
-            let batch = std.sync.Shared.with_mutex<SiteMirror, Vec<std.json.Value>>(s) { m =>
+            let (batch, matched) = std.sync.Shared.with_mutex<SiteMirror, (Vec<std.json.Value>, u64)>(s) { m =>
                 let chunk: Vec<std.json.Value> = []
+                let seen: u64 = 0u64
                 if op == "areas" {
                     let keys = m.registry.areas.keys()
                     for i in 0..keys.len() {
-                        if chunk.len() >= rem { break }
                         if m.registry.areas.get_view_str(keys[i]) is .Some(a) {
-                            let row = std.json.object()
-                            row.push("site", std.json.Value.Str { value: m.config.name.clone() })
-                            row.push("area_id", std.json.Value.Str { value: a.area_id.clone() })
-                            row.push("name", std.json.Value.Str { value: a.name.clone() })
-                            if a.floor_id is .Some(fid) { row.push("floor_id", std.json.Value.Str { value: fid.clone() }) }
-                            chunk.push(row.finish())
+                            let global_idx = base_total + seen
+                            seen += 1u64
+                            if global_idx >= offset && chunk.len() < rem {
+                                let row = std.json.object()
+                                row.push("site", std.json.Value.Str { value: m.config.name.clone() })
+                                row.push("area_id", std.json.Value.Str { value: a.area_id.clone() })
+                                row.push("name", std.json.Value.Str { value: a.name.clone() })
+                                if a.floor_id is .Some(fid) { row.push("floor_id", std.json.Value.Str { value: fid.clone() }) }
+                                chunk.push(row.finish())
+                            }
                         }
                     }
                 } else if op == "floors" {
                     let keys = m.registry.floors.keys()
                     for i in 0..keys.len() {
-                        if chunk.len() >= rem { break }
                         if m.registry.floors.get_view_str(keys[i]) is .Some(fl) {
-                            let row = std.json.object()
-                            row.push("site", std.json.Value.Str { value: m.config.name.clone() })
-                            row.push("floor_id", std.json.Value.Str { value: fl.floor_id.clone() })
-                            row.push("name", std.json.Value.Str { value: fl.name.clone() })
-                            if fl.level is .Some(lvl) { row.push("level", std.json.Value.from_i64(lvl)) }
-                            chunk.push(row.finish())
+                            let global_idx = base_total + seen
+                            seen += 1u64
+                            if global_idx >= offset && chunk.len() < rem {
+                                let row = std.json.object()
+                                row.push("site", std.json.Value.Str { value: m.config.name.clone() })
+                                row.push("floor_id", std.json.Value.Str { value: fl.floor_id.clone() })
+                                row.push("name", std.json.Value.Str { value: fl.name.clone() })
+                                if fl.level is .Some(lvl) { row.push("level", std.json.Value.from_i64(lvl)) }
+                                chunk.push(row.finish())
+                            }
                         }
                     }
                 } else if op == "labels" {
                     let keys = m.registry.labels.keys()
                     for i in 0..keys.len() {
-                        if chunk.len() >= rem { break }
                         if m.registry.labels.get_view_str(keys[i]) is .Some(lb) {
-                            let row = std.json.object()
-                            row.push("site", std.json.Value.Str { value: m.config.name.clone() })
-                            row.push("label_id", std.json.Value.Str { value: lb.label_id.clone() })
-                            row.push("name", std.json.Value.Str { value: lb.name.clone() })
-                            chunk.push(row.finish())
+                            let global_idx = base_total + seen
+                            seen += 1u64
+                            if global_idx >= offset && chunk.len() < rem {
+                                let row = std.json.object()
+                                row.push("site", std.json.Value.Str { value: m.config.name.clone() })
+                                row.push("label_id", std.json.Value.Str { value: lb.label_id.clone() })
+                                row.push("name", std.json.Value.Str { value: lb.name.clone() })
+                                chunk.push(row.finish())
+                            }
                         }
                     }
                 } else if op == "devices" {
                     if excluded_device_ids_map(m) is .Some(ex_map) {
                         let keys = m.registry.devices.keys()
                         for i in 0..keys.len() {
-                            if chunk.len() >= rem { break }
                             if m.registry.devices.get_view_str(keys[i]) is .Some(d) {
                                 let d_norm = std.text.ascii_lower_str(d.id.trim())
                                 if !d_norm.is_empty() && ex_map.contains_str(d_norm) { continue }
                                 if !area_f.is_empty() && std.text.ascii_lower_str(d.area_id.clone() ?? "") != area_f { continue }
-                                let row = std.json.object()
-                                row.push("site", std.json.Value.Str { value: m.config.name.clone() })
-                                row.push("id", std.json.Value.Str { value: d.id.clone() })
-                                row.push("name", std.json.Value.Str { value: d.name.clone() })
-                                if d.area_id is .Some(aid) { row.push("area_id", std.json.Value.Str { value: aid.clone() }) }
-                                if d.manufacturer is .Some(mf) { row.push("manufacturer", std.json.Value.Str { value: mf.clone() }) }
-                                if d.model is .Some(md) { row.push("model", std.json.Value.Str { value: md.clone() }) }
-                                chunk.push(row.finish())
+                                let global_idx = base_total + seen
+                                seen += 1u64
+                                if global_idx >= offset && chunk.len() < rem {
+                                    let row = std.json.object()
+                                    row.push("site", std.json.Value.Str { value: m.config.name.clone() })
+                                    row.push("id", std.json.Value.Str { value: d.id.clone() })
+                                    row.push("name", std.json.Value.Str { value: d.name.clone() })
+                                    if d.area_id is .Some(aid) { row.push("area_id", std.json.Value.Str { value: aid.clone() }) }
+                                    if d.manufacturer is .Some(mf) { row.push("manufacturer", std.json.Value.Str { value: mf.clone() }) }
+                                    if d.model is .Some(md) { row.push("model", std.json.Value.Str { value: md.clone() }) }
+                                    chunk.push(row.finish())
+                                }
                             }
                         }
                     }
                 } else {
                     for i in 0..m.registry.config_entries.len() {
-                        if chunk.len() >= rem { break }
                         let ce = m.registry.config_entries[i]
                         if is_domain_excluded(m.config.exclusions, ce.domain) { continue }
-                        let row = std.json.object()
-                        row.push("site", std.json.Value.Str { value: m.config.name.clone() })
-                        row.push("entry_id", std.json.Value.Str { value: ce.entry_id.clone() })
-                        row.push("domain", std.json.Value.Str { value: ce.domain.clone() })
-                        row.push("title", std.json.Value.Str { value: ce.title.clone() })
-                        row.push("state", std.json.Value.Str { value: ce.state.clone() })
-                        if ce.disabled_by is .Some(db) { row.push("disabled_by", std.json.Value.Str { value: db.clone() }) }
-                        if ce.reason is .Some(rs) { row.push("reason", std.json.Value.Str { value: rs.clone() }) }
-                        chunk.push(row.finish())
+                        let global_idx = base_total + seen
+                        seen += 1u64
+                        if global_idx >= offset && chunk.len() < rem {
+                            let row = std.json.object()
+                            row.push("site", std.json.Value.Str { value: m.config.name.clone() })
+                            row.push("entry_id", std.json.Value.Str { value: ce.entry_id.clone() })
+                            row.push("domain", std.json.Value.Str { value: ce.domain.clone() })
+                            row.push("title", std.json.Value.Str { value: ce.title.clone() })
+                            row.push("state", std.json.Value.Str { value: ce.state.clone() })
+                            if ce.disabled_by is .Some(db) { row.push("disabled_by", std.json.Value.Str { value: db.clone() }) }
+                            if ce.reason is .Some(rs) { row.push("reason", std.json.Value.Str { value: rs.clone() }) }
+                            chunk.push(row.finish())
+                        }
                     }
                 }
-                move chunk
+                (move chunk, seen)
             }
+            total += matched
             for b_i in 0..batch.len() { out_rows.push(batch[b_i].clone()) }
         }
-        return to_json_value(out_rows)
+        let has_more = offset < total && out_rows.len() < (total - offset)
+        let out = std.json.object()
+        out.push("items", to_json_value(out_rows))
+        out.push("total", std.json.Value.from_u64(total))
+        out.push("truncated", std.json.Value.Bool { value: has_more })
+        if has_more {
+            out.push("next_offset", std.json.Value.from_u64(offset + out_rows.len()))
+        }
+        return out.finish()
     }
     if op == "check_service" {
         let dom = lua_table_str(arg, "domain") ?? ""
@@ -580,7 +609,7 @@ priv fn dispatch_read_op(
         }
     }
 
-    // --- Live network diagnostic & config read calls (ZERO mirror lock held across I/O!) ---
+    // --- Live network diagnostic & config read calls (no mirror lock held across I/O) ---
     let (site_idx, site_name, ep, exclusions) = extract_single_site_ctx(pool, req_site, outer_scope, default_site)?
     let site_slot = pool.slots[site_idx].share()
     defer std.sync.Shared.release_mutex(move site_slot)
@@ -590,20 +619,20 @@ priv fn dispatch_read_op(
         let iid_a = lua_table_str(arg, "item_id")
         let iid: Option<str> = if iid_a.is_some() { iid_a } else { lua_table_str(arg, "id") }
         let lim = lua_table_u64(arg, "limit") ?? 10u64
-        return unwrap_diag_for_site(site_slot, diag_traces_list(ep, site_slot, dom, iid, lim))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_traces_list(ep, site_slot, dom, iid, lim))?
     }
     if op == "traces.summary" {
         let dom = lua_table_str(arg, "domain") ?? "automation"
         let iid = lua_table_str(arg, "item_id") ?? (lua_table_str(arg, "id") ?? fail lua.Error.host("traces.summary requires 'item_id'"))
         let rid = lua_table_str(arg, "run_id") ?? fail lua.Error.host("traces.summary requires 'run_id'")
-        return unwrap_diag_for_site(site_slot, diag_traces_summary(ep, site_slot, TraceLookup { domain: dom, item_id: iid, run_id: rid }))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_traces_summary(ep, site_slot, TraceLookup { domain: dom, item_id: iid, run_id: rid }))?
     }
     if op == "traces.step" {
         let dom = lua_table_str(arg, "domain") ?? "automation"
         let iid = lua_table_str(arg, "item_id") ?? (lua_table_str(arg, "id") ?? fail lua.Error.host("traces.step requires 'item_id'"))
         let rid = lua_table_str(arg, "run_id") ?? fail lua.Error.host("traces.step requires 'run_id'")
         let path = lua_table_str(arg, "path") ?? fail lua.Error.host("traces.step requires 'path'")
-        return unwrap_diag_for_site(site_slot, diag_traces_step(ep, site_slot, TraceLookup { domain: dom, item_id: iid, run_id: rid }, path))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_traces_step(ep, site_slot, TraceLookup { domain: dom, item_id: iid, run_id: rid }, path))?
     }
     if op == "logs.get" {
         let f = LogFilter {
@@ -611,45 +640,45 @@ priv fn dispatch_read_op(
             search: lua_table_str(arg, "search") ?? "",
             limit: lua_table_u64(arg, "limit") ?? 50u64,
         }
-        return unwrap_diag_for_site(site_slot, diag_logs_core(ep, exclusions, f))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_logs_core(ep, exclusions, f))?
     }
     if op == "logs.system" {
         let lim = lua_table_u64(arg, "limit") ?? 30u64
-        return unwrap_diag_for_site(site_slot, diag_logs_system(ep, exclusions, lim))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_logs_system(ep, exclusions, lim))?
     }
     if op == "logs.supervisor" {
         let svc = lua_table_str(arg, "service") ?? "core"
         let lines = lua_table_u64(arg, "lines") ?? 100u64
-        return unwrap_diag_for_site(site_slot, diag_logs_supervisor(ep, exclusions, svc, lines))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_logs_supervisor(ep, exclusions, svc, lines))?
     }
     if op == "history.get" {
         let ids = lua_table_str_list(arg, "ids")
         if ids.is_empty() { fail lua.Error.host("history.get requires 'ids' (entity_id or table of entity_ids)") }
         let hrs = lua_table_u64(arg, "hours") ?? 24u64
         let ms = lua_table_u64(arg, "max_samples") ?? 100u64
-        return unwrap_diag_for_site(site_slot, diag_history_get(ep, exclusions, ids.view_of(), hrs, ms))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_history_get(ep, exclusions, ids.view_of(), hrs, ms))?
     }
     if op == "stats.get" {
         let ids = lua_table_str_list(arg, "ids")
         if ids.is_empty() { fail lua.Error.host("stats.get requires 'ids'") }
         let per = lua_table_str(arg, "period") ?? "hour"
         let hrs = lua_table_u64(arg, "hours") ?? 24u64
-        return unwrap_diag_for_site(site_slot, diag_stats_get(ep, exclusions, ids.view_of(), per, hrs))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_stats_get(ep, exclusions, ids.view_of(), per, hrs))?
     }
     if op == "repairs.list" {
-        return unwrap_diag_for_site(site_slot, diag_repairs_list(ep, exclusions))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_repairs_list(ep, exclusions))?
     }
     if op == "config.check" {
-        return unwrap_diag_for_site(site_slot, diag_config_check(ep))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_config_check(ep))?
     }
     if op == "related" {
         let itype = lua_table_str(arg, "type") ?? "entity"
         let iid = lua_table_str(arg, "id") ?? fail lua.Error.host("ha.related requires 'id'")
-        return unwrap_diag_for_site(site_slot, diag_related(ep, site_slot, itype, iid))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_related(ep, site_slot, itype, iid))?
     }
     if op == "references" {
         let eid = lua_table_str(arg, "entity_id") ?? (lua_table_str(arg, "id") ?? fail lua.Error.host("ha.references requires 'entity_id'"))
-        return unwrap_diag_for_site(site_slot, diag_references(ep, site_slot, eid))?
+        return unwrap_diag_for_site(site_slot, event_bus, diag_references(ep, site_slot, eid))?
     }
 
     // --- Config reads returning exact SHA-256 `revision` for ha_edit ---
@@ -681,7 +710,7 @@ priv fn dispatch_read_op(
         let raw_txt = match ha_rest_get(ep, "${prefix}/${resolved_id}", 2_097_152u64) {
             .Ok(t) => move t,
             .Err(m) => {
-                latch_if_auth_error(site_slot, m)
+                latch_if_auth_error(site_slot, event_bus, m)
                 fail lua.Error.host(m)
             }
         }
@@ -698,7 +727,7 @@ priv fn dispatch_read_op(
         return match ha_ws_call(ep, r#"{"type":"lovelace/dashboards/list"}"#, 10_000u64) {
             .Ok(v) => redact_json_value(v),
             .HaError { code, message } => fail lua.Error.host("lovelace/dashboards/list failed (${code}): ${message}"),
-            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
+            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, event_bus, m); fail lua.Error.host(m) }
             .TransportError(m) => fail lua.Error.host(m),
         }
     }
@@ -715,13 +744,13 @@ priv fn dispatch_read_op(
         let doc = match ha_ws_call(ep, cmd, 12_000u64) {
             .Ok(v) => move v,
             .HaError { code, message } => fail lua.Error.host("lovelace/config failed (${code}): ${message}"),
-            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
+            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, event_bus, m); fail lua.Error.host(m) }
             .TransportError(m) => fail lua.Error.host(m),
         }
         let rev = compute_doc_revision(doc)
         let out = std.json.object()
         out.push("site", std.json.Value.Str { value: move site_name })
-        // Return null when default Overview dashboard was read so round-tripping d.url_path into ha.dashboards.patch works!
+        // Return null when default Overview dashboard was read so round-tripping d.url_path into ha.dashboards.patch works.
         out.push("url_path", match up {
             .Some(u) => std.json.Value.Str { value: move u },
             .None => std.json.Value.Null,
@@ -740,7 +769,7 @@ priv fn dispatch_read_op(
             let raw_list = match ha_ws_call(ep, "{\"type\":\"${htype}/list\"}", 10_000u64) {
                 .Ok(v) => move v,
                 .HaError { code, message } => fail lua.Error.host("${htype}/list failed (${code}): ${message}"),
-                .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
+                .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, event_bus, m); fail lua.Error.host(m) }
                 .TransportError(m) => fail lua.Error.host(m),
             }
             if raw_list is .List { items } {
@@ -763,7 +792,7 @@ priv fn dispatch_read_op(
             let entries_raw = match ha_ws_call(ep, "{\"type\":\"config_entries/get\",\"domain\":${std.json.encode(htype)}}", 10_000u64) {
                 .Ok(v) => move v,
                 .HaError { code, message } => fail lua.Error.host("config_entries/get failed (${code}): ${message}"),
-                .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
+                .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, event_bus, m); fail lua.Error.host(m) }
                 .TransportError(m) => fail lua.Error.host(m),
             }
             if entries_raw is .List { items } {
@@ -816,7 +845,7 @@ priv fn dispatch_read_op(
         let raw_txt = match ha_rest_get(ep, "/api/calendars/${eid}?start=${start_q}&end=${end_q}", 1_048_576u64) {
             .Ok(t) => move t,
             .Err(m) => {
-                latch_if_auth_error(site_slot, m)
+                latch_if_auth_error(site_slot, event_bus, m)
                 fail lua.Error.host(m)
             }
         }
@@ -832,7 +861,7 @@ priv fn dispatch_read_op(
         return match ha_ws_call(ep, cmd, 10_000u64) {
             .Ok(v) => redact_json_value(v),
             .HaError { code, message } => fail lua.Error.host("todo/item/list failed (${code}): ${message}"),
-            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
+            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, event_bus, m); fail lua.Error.host(m) }
             .TransportError(m) => fail lua.Error.host(m),
         }
     }
@@ -840,22 +869,22 @@ priv fn dispatch_read_op(
         return match ha_ws_call(ep, r#"{"type":"energy/get_prefs"}"#, 10_000u64) {
             .Ok(v) => scrub_excluded_json(exclusions, redact_json_value(v)),
             .HaError { code, message } => fail lua.Error.host("energy/get_prefs failed (${code}): ${message}"),
-            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
+            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, event_bus, m); fail lua.Error.host(m) }
             .TransportError(m) => fail lua.Error.host(m),
         }
     }
     if op == "supervisor.addons.list" {
-        return unwrap_diag_for_site(site_slot, supervisor_api_call(ep, "get", "/addons", .None))?
+        return unwrap_diag_for_site(site_slot, event_bus, supervisor_api_call(ep, "get", "/addons", .None))?
     }
     if op == "supervisor.addons.info" {
         let slug = lua_table_str(arg, "slug") ?? fail lua.Error.host("supervisor.addons.info requires 'slug'")
         if !is_valid_addon_slug(slug) { fail lua.Error.host("Invalid add-on slug '${slug}'") }
-        return unwrap_diag_for_site(site_slot, supervisor_api_call(ep, "get", "/addons/${slug}/info", .None))?
+        return unwrap_diag_for_site(site_slot, event_bus, supervisor_api_call(ep, "get", "/addons/${slug}/info", .None))?
     }
     if op == "supervisor.jobs.get" {
         let jid = lua_table_str(arg, "id") ?? fail lua.Error.host("supervisor.jobs.get requires 'id'")
         if !is_valid_addon_slug(jid) { fail lua.Error.host("Invalid job id '${jid}'") }
-        return unwrap_diag_for_site(site_slot, supervisor_api_call(ep, "get", "/jobs/${jid}", .None))?
+        return unwrap_diag_for_site(site_slot, event_bus, supervisor_api_call(ep, "get", "/jobs/${jid}", .None))?
     }
     if op == "yaml.list" {
         if site_has_exclusions(exclusions) {
@@ -867,7 +896,7 @@ priv fn dispatch_read_op(
                 if code == "unknown_command" { fail lua.Error.host("YAML listing requires optional ha_multi_bridge custom component.") }
                 fail lua.Error.host("Bridge error (${code}): ${message}")
             }
-            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
+            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, event_bus, m); fail lua.Error.host(m) }
             .TransportError(m) => fail lua.Error.host(m),
         }
     }
@@ -880,7 +909,7 @@ priv fn dispatch_read_op(
         return match ha_ws_call(ep, cmd, 10_000u64) {
             .Ok(v) => {
                 // Redact YAML content line-by-line preserving safe `!secret`/`!env_var` references
-                // while keeping `sha256:` revision intact!
+                // while keeping `sha256:` revision intact.
                 if v is .Object { keys, values } {
                     let obj = std.json.object()
                     for i in 0..keys.len() {
@@ -902,7 +931,7 @@ priv fn dispatch_read_op(
                 if code == "unknown_command" { fail lua.Error.host("YAML read requires optional ha_multi_bridge custom component.") }
                 fail lua.Error.host("Bridge error (${code}): ${message}")
             }
-            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
+            .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, event_bus, m); fail lua.Error.host(m) }
             .TransportError(m) => fail lua.Error.host(m),
         }
     }
@@ -1104,7 +1133,7 @@ test "ha_read Lua engine queries multi-site pool, enforces outer site ceiling, c
             ReadExecRequest {
                 outer_site: .Some("all"),
                 default_site: .Some("home"),
-                code: "print('diag_note'); local k = ha.get{site='home', id='light.kitchen_main'}; local cam = ha.get{site='home', id='camera.front'}; local s = ha.get{site='cabin', id='sun.sun'}; local i = ha.integrations.list{site='home'}; return {kitchen_state = k.state, cam_hidden = (cam == nil), cabin_sun = s.state, token_val = k.attributes.access_token, int_count = #i}",
+                code: "print('diag_note'); local k = ha.get{site='home', id='light.kitchen_main'}; local cam = ha.get{site='home', id='camera.front'}; local s = ha.get{site='cabin', id='sun.sun'}; local i = ha.integrations.list{site='home'}; return {kitchen_state = k.state, cam_hidden = (cam == nil), cabin_sun = s.state, token_val = k.attributes.access_token, int_count = i.total, int_trunc = i.truncated}",
                 sip_seed: [7u8; 16],
             },
         )
@@ -1113,11 +1142,12 @@ test "ha_read Lua engine queries multi-site pool, enforces outer site ceiling, c
         assert enc.contains("\"kitchen_state\":\"on\"")
         assert enc.contains("\"cam_hidden\":true")
         assert enc.contains("\"cabin_sun\":\"above_horizon\"")
+        assert enc.contains("\"int_count\":0") && enc.contains("\"int_trunc\":false")
         assert !enc.contains("CANARY_SECRET")
         assert enc.contains("[REDACTED]")
         assert !env.warnings.is_empty() && env.warnings[0].contains("diag_note")
 
-        // Outer single-site scope MUST reject cross-site inner request!
+        // Outer single-site scope must reject cross-site inner request.
         let env_scope = execute_ha_read_lua(
             pool,
             bus,
@@ -1130,7 +1160,7 @@ test "ha_read Lua engine queries multi-site pool, enforces outer site ceiling, c
         )
         assert !env_scope.ok && (env_scope.error ?? fail std.NotFound {}).code == "LUA_ERROR"
 
-        // Explicit outer_site="all" MUST fan out across all sites even when default_site is set!
+        // Explicit outer_site="all" must fan out across all sites even when default_site is set.
         let env_all = execute_ha_read_lua(
             pool,
             bus,
@@ -1145,7 +1175,7 @@ test "ha_read Lua engine queries multi-site pool, enforces outer site ceiling, c
         let all_enc = env_all.data.encode()
         assert all_enc.contains("\"home\"") && all_enc.contains("\"cabin\"")
 
-        // Omitted outer_site MUST still fall back to default_site ("home").
+        // Omitted outer_site must still fall back to default_site ("home").
         let env_def = execute_ha_read_lua(
             pool,
             bus,
@@ -1160,7 +1190,7 @@ test "ha_read Lua engine queries multi-site pool, enforces outer site ceiling, c
         let def_enc = env_def.data.encode()
         assert def_enc.contains("\"site\":\"home\"") && !def_enc.contains("\"cabin\"")
 
-        // Host call budget MUST escape pcall and return LUA_LIMIT_EXCEEDED!
+        // Host call budget must escape pcall and return LUA_LIMIT_EXCEEDED.
         let env_lim = execute_ha_read_lua(
             pool,
             bus,
@@ -1174,5 +1204,62 @@ test "ha_read Lua engine queries multi-site pool, enforces outer site ceiling, c
         )
         assert !env_lim.ok
         assert (env_lim.error ?? fail std.NotFound {}).code == "LUA_LIMIT_EXCEEDED"
+    }
+}
+
+test "ha_read registry list ops support limit and offset pagination without silent truncation" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let m = SiteMirror {
+            config: SiteConfig {
+                name: "home",
+                url: "http://192.0.2.10:8123",
+                token: "",
+                policy: .ReadOnly,
+                exclusions: SiteExclusionRules {},
+            },
+        }
+        m.registry.mirror_status = "ready"
+        apply_areas_json(mut m.registry, std.json.Value.parse(
+            r#"[{"area_id":"a1","name":"Area 1"},{"area_id":"a2","name":"Area 2"},{"area_id":"a3","name":"Area 3"}]"#
+        )?)
+        apply_labels_json(mut m.registry, std.json.Value.parse(
+            r#"[{"label_id":"l1","name":"L1"},{"label_id":"l2","name":"L2"},{"label_id":"l3","name":"L3"}]"#
+        )?)
+        apply_devices_json(mut m.registry, std.json.Value.parse(
+            r#"[{"id":"d1","name":"Dev 1"},{"id":"d2","name":"Dev 2"},{"id":"d3","name":"Dev 3"}]"#
+        )?)
+        apply_config_entries_json(mut m.registry, std.json.Value.parse(
+            r#"[{"entry_id":"e1","domain":"hue","title":"Hue","state":"loaded"},{"entry_id":"e2","domain":"mqtt","title":"MQTT","state":"loaded"},{"entry_id":"e3","domain":"zha","title":"ZHA","state":"loaded"}]"#
+        )?)
+
+        let slot = std.sync.Shared.new_mutex<SiteMirror>(move m)
+        defer std.sync.Shared.release_mutex(move slot)
+        let bus = std.sync.Shared.new_mutex<EventBus>(new_event_bus([2u8; 8]))
+        defer std.sync.Shared.release_mutex(move bus)
+        let pool = SitePool { names: ["home"], slots: [slot.share()] }
+        defer {
+            let slots = pool.slots
+            std.Vec.drain_with<std.sync.Shared<std.sync.Mutex<SiteMirror>>>(move slots) { move s =>
+                std.sync.Shared.release_mutex<SiteMirror>(move s)
+            }
+        }
+
+        let env = execute_ha_read_lua(
+            pool,
+            bus,
+            ReadExecRequest {
+                outer_site: .Some("home"),
+                default_site: .Some("home"),
+                code: "local p1 = ha.devices{limit=2, offset=0}; local p2 = ha.devices{limit=2, offset=p1.next_offset}; local ar = ha.areas{limit=1, offset=1}; local lb = ha.labels{limit=2}; local ig = ha.integrations.list{limit=2, offset=0}; local ov = ha.devices{limit=2, offset=999999}; return {p1_n=#p1.items, p1_tot=p1.total, p1_tr=p1.truncated, p1_next=p1.next_offset, p2_n=#p2.items, p2_tr=p2.truncated, p2_next=p2.next_offset, ar_tot=ar.total, ar_tr=ar.truncated, ar_next=ar.next_offset, lb_tr=lb.truncated, ig_tr=ig.truncated, ov_n=#ov.items, ov_tr=ov.truncated}",
+                sip_seed: [12u8; 16],
+            },
+        )
+        assert env.ok
+        let enc = env.data.encode()
+        assert enc.contains("\"p1_n\":2") && enc.contains("\"p1_tot\":3") && enc.contains("\"p1_tr\":true") && enc.contains("\"p1_next\":2")
+        assert enc.contains("\"p2_n\":1") && enc.contains("\"p2_tr\":false") && !enc.contains("\"p2_next\":")
+        assert enc.contains("\"ar_tot\":3") && enc.contains("\"ar_tr\":true") && enc.contains("\"ar_next\":2")
+        assert enc.contains("\"lb_tr\":true") && enc.contains("\"ig_tr\":true")
+        assert enc.contains("\"ov_n\":0") && enc.contains("\"ov_tr\":false")
     }
 }

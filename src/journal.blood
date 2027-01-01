@@ -100,6 +100,87 @@ priv fn journal_path(dir: str) -> str {
     "${dir}/mutation_journal.json"
 }
 
+pub fn journal_file_path(dir: str) -> str {
+    journal_path(dir)
+}
+
+pub fn format_journal_io_error(kind: std.sys.IoKind, path: str, fallback_prefix: str) -> str {
+    if kind is .Invalid && !path.is_empty() && !path.starts_with("/") {
+        return path.clone()
+    }
+    if !path.is_empty() {
+        return "${fallback_prefix} (${path}): ${kind}"
+    }
+    "${fallback_prefix}: ${kind}"
+}
+
+pub fn parse_reconcile_status(raw: str) -> Option<JournalStatus> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    match s {
+        "confirmed" => .Some(.Confirmed),
+        "failed" => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+pub fn journal_status_json(dir: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let store = load_journal(dir)?
+    let unresolved: Vec<std.json.Value> = []
+    for i in 0..store.records.len() {
+        let rec = store.records[i]
+        if !is_unresolved_status(rec.status) { continue }
+        let row = std.json.object()
+        row.push("site", std.json.Value.Str { value: rec.site.clone() })
+        row.push("operation_id", std.json.Value.Str { value: rec.operation_id.clone() })
+        row.push("status", std.json.Value.Str { value: journal_status_label(rec.status) })
+        row.push("updated_at", std.json.Value.Str { value: format_iso_utc_from_epoch_secs(rec.updated_ms / 1_000i64) })
+        unresolved.push(row.finish())
+    }
+    let out = std.json.object()
+    out.push("journal_path", std.json.Value.Str { value: journal_path(dir) })
+    out.push("total_records", std.json.Value.from_u64(store.records.len()))
+    out.push("max_records", std.json.Value.from_u64(MAX_JOURNAL_RECORDS))
+    out.push("unresolved_count", std.json.Value.from_u64(unresolved.len()))
+    out.push("unresolved", to_json_value(unresolved))
+    out.finish()
+}
+
+pub fn reconcile_unresolved_intent(
+    dir: str,
+    site: str,
+    operation_id: str,
+    target_status: JournalStatus,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if target_status != .Confirmed && target_status != .Failed {
+        fail std.sys.io(.Invalid, "Reconcile target status must be 'confirmed' or 'failed'")
+    }
+    let want_site = std.text.ascii_lower_str(site.trim())
+    let want_op = operation_id.trim()
+    if want_site.is_empty() || want_op.is_empty() {
+        fail std.sys.io(.Invalid, "Both site and operation_id are required")
+    }
+    let store = load_journal(dir)?
+    let staged = clone_journal_store(store)
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let updated: u64 = 0u64
+    for i in 0..staged.records.len() {
+        if staged.records[i].site == want_site
+            && staged.records[i].operation_id == want_op
+            && is_unresolved_status(staged.records[i].status) {
+            staged.records[i].status = target_status
+            staged.records[i].retry_safe = false
+            staged.records[i].updated_ms = now_ms
+            staged.records[i].summary = "Manually reconciled to ${journal_status_label(target_status)} via operator CLI."
+            updated += 1u64
+        }
+    }
+    if updated == 0u64 {
+        fail std.sys.io(.NotFound, "No unresolved journal record matched site='${want_site}' operation_id='${want_op}'")
+    }
+    persist_journal(dir, staged)?
+    updated
+}
+
 priv fn clone_journal_store(store: JournalStore) -> JournalStore {
     let recs: Vec<JournalRecord> = []
     for i in 0..store.records.len() {
@@ -259,7 +340,7 @@ test "journal treats TimedOut as ReplayUnknown and refuses to evict unresolved r
             let (r2, _) = begin_intent("/data", mut store, k1, "hash-1")?
             assert r2 == .ReplayUnknown
             assert journal_status_label(.OutcomeUnknown) == "outcome_unknown"
-            // Fill remaining slots with aged OutcomeUnknown records (>24h old) and verify eviction is refused!
+            // Fill remaining slots with aged OutcomeUnknown records (>24h old) and verify eviction is refused.
             for idx in 1..MAX_JOURNAL_RECORDS {
                 store.records.push(JournalRecord {
                     operation_id: "aged-${idx}",
@@ -272,8 +353,38 @@ test "journal treats TimedOut as ReplayUnknown and refuses to evict unresolved r
                     updated_ms: 1_000i64,
                 })
             }
+            persist_journal("/data", store)?
             let k_overflow = IntentKey { principal: "cred:test", site: "home", operation_id: "op-overflow" }
-            assert (try begin_intent("/data", mut store, k_overflow, "hash-ovf")).is_err()
+            let overflow_msg = try {
+                let _ = begin_intent("/data", mut store, k_overflow, "hash-ovf")?
+                ""
+            } catch {
+                std.sys.IoError { kind, path } => format_journal_io_error(kind, path, "fallback"),
+            }
+            assert overflow_msg.contains("Mutation journal full of unresolved intents")
+
+            // journal_status_json reports path, counts, and unresolved record metadata.
+            let status_doc = journal_status_json("/data")?
+            let status_enc = status_doc.encode()
+            assert status_enc.contains("\"total_records\":512")
+            assert status_enc.contains("\"unresolved_count\":512")
+            assert status_enc.contains("\"operation_id\":\"op-timeout\"")
+            assert status_enc.contains("\"updated_at\":")
+
+            // Reconciling one unresolved record durably unblocks subsequent intents without deleting /data.
+            assert parse_reconcile_status("confirmed") == .Some(.Confirmed)
+            assert parse_reconcile_status("failed") == .Some(.Failed)
+            assert parse_reconcile_status("pending").is_none()
+            assert (try reconcile_unresolved_intent("/data", "home", "op-timeout", .Pending)).is_err()
+            assert reconcile_unresolved_intent("/data", "home", "op-timeout", .Failed)? == 1u64
+            assert (try reconcile_unresolved_intent("/data", "home", "op-timeout", .Confirmed)).is_err()
+
+            let after_status = journal_status_json("/data")?
+            assert after_status.encode().contains("\"unresolved_count\":511")
+            let reloaded = load_journal("/data")?
+            assert reloaded.records[0].status == .Failed
+            let (r_unblocked, _) = begin_intent("/data", mut reloaded, k_overflow, "hash-ovf")?
+            assert r_unblocked == .Proceed
         }
     }
 }

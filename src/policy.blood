@@ -6,7 +6,7 @@ namespace hamulti
 @derive(Copy, std.Eq, std.Hash, std.Show)
 pub enum SitePolicy {
     ReadOnly
-    SafeControl
+    Control
     FullEdit
 }
 
@@ -33,7 +33,7 @@ pub fn parse_site_policy(raw: str) -> Option<SitePolicy> {
     let s = std.text.ascii_lower_str(raw.trim())
     match s {
         "read_only" | "ro" => .Some(.ReadOnly),
-        "safe_control" | "control" => .Some(.SafeControl),
+        "control" => .Some(.Control),
         "full_edit" | "rw" => .Some(.FullEdit),
         _ => .None,
     }
@@ -42,7 +42,7 @@ pub fn parse_site_policy(raw: str) -> Option<SitePolicy> {
 pub fn site_policy_label(p: SitePolicy) -> str {
     match p {
         .ReadOnly => "read_only",
-        .SafeControl => "safe_control",
+        .Control => "control",
         .FullEdit => "full_edit",
     }
 }
@@ -223,6 +223,9 @@ pub fn is_control_service_denied(domain: str, service: str) -> bool {
     if d == "scene" && s == "create" {
         return true
     }
+    if d == "camera" && (s == "snapshot" || s == "record") {
+        return true
+    }
     false
 }
 
@@ -272,8 +275,17 @@ test "policy rules enforce exclusions, malformed entity ids, expanded denylist, 
     assert is_control_service_denied("group", "set")
     assert is_control_service_denied("group", "remove")
     assert is_control_service_denied("scene", "create")
+    assert is_control_service_denied("camera", "snapshot")
+    assert is_control_service_denied("camera", "record")
+    assert !is_control_service_denied("camera", "turn_on")
     assert !is_control_service_denied("light", "turn_on")
     assert !is_control_service_denied("input_boolean", "turn_on")
+
+    assert parse_site_policy("read_only") == .Some(.ReadOnly)
+    assert parse_site_policy("control") == .Some(.Control)
+    assert parse_site_policy("full_edit") == .Some(.FullEdit)
+    assert parse_site_policy("safe_control").is_none()
+    assert site_policy_label(.Control) == "control"
 
     assert is_non_idempotent_service("light", "toggle")
     assert is_non_idempotent_service("lock", "unlock")

@@ -325,6 +325,12 @@ priv layer ControlPlanHost(
         }
         let op = args[0].to_str() ?? fail lua.Error.host("Control op must be a string")
         let tbl = args[1].clone()
+        let tbl_json = lua_to_json_str(tbl)?
+        let tbl_val = std.json.Value.parse(tbl_json) ?? std.json.Value.Null
+        match reject_echoed_redaction_markers(tbl_val, "ha_control arguments") {
+            .Ok(()) => (),
+            .Err(msg) => fail lua.Error.host(msg),
+        }
 
         let domain = ""
         let service = ""
@@ -392,7 +398,7 @@ priv layer ControlPlanHost(
                 data_json = strip_target_keys_from_service_data(lua_to_json_str(dv.to_owned())?)
             }
             if tbl.get_view("target") is .Some(tv) {
-                // Fail closed on `exclude` or any unrecognized target key (prevents silent over-actuation!).
+                // Fail closed on `exclude` or any unrecognized target key (prevents silent over-actuation).
                 if tv.to_owned() is .Table(entries) {
                     for ti in 0..entries.len() {
                         let tk = entries[ti].key.to_str() ?? fail lua.Error.host("target keys must be strings")
@@ -585,6 +591,7 @@ pub fn validate_control_plan(plan: [PlannedControlCall]) -> Result<(), str> {
     let has_non_idempotent = false
     for i in 0..plan.len() {
         let step = plan[i]
+        reject_echoed_redaction_markers(to_json_value(step.clone()), "ha_control plan")?
         if is_control_service_denied(step.domain, step.service) {
             return .Err("Service '${step.domain}.${step.service}' is denied by policy.")
         }
@@ -671,7 +678,7 @@ priv fn dispatch_single_control_step(
     }
 
     let want_wait = step.wait && step.expected_state.is_some() && !step.entity_ids.is_empty()
-    // Pre-register subscribe_entities waiter BEFORE sending call_service!
+    // Pre-register subscribe_entities waiter before sending call_service.
     if want_wait {
         let sub_cmd = "{\"id\":1,\"type\":\"subscribe_entities\",\"entity_ids\":${std.json.encode(step.entity_ids)}}"
         try { conn.send_text(sub_cmd, deadline)? } catch {
@@ -746,7 +753,7 @@ priv fn dispatch_single_control_step(
                         let ecode = json_str_field(eobj, "code") ?? ""
                         let emsg = redact_error_message(json_str_field(eobj, "message") ?? "HA call_service rejected")
                         // HA executes multi-entity service calls concurrently and returns home_assistant_error/unknown_error
-                        // even if sibling entities already mutated -> record outcome_unknown (O-P1-3).
+                        // even if sibling entities already mutated -> record outcome_unknown.
                         let outcome = if step.entity_ids.len() > 1u64 && (ecode == "home_assistant_error" || ecode == "unknown_error") {
                             "outcome_unknown"
                         } else {
@@ -842,7 +849,7 @@ pub struct ControlBatchFlags {
 
 // Classify final mutation journal status for a multi-step ha_control batch.
 // Once any earlier step mutated HA (confirmed/accepted), a subsequent failure or batch-budget
-// exhaustion MUST record OutcomeUnknown (matching ha_edit partial-write semantics, CAND-13).
+// exhaustion must record OutcomeUnknown (matching ha_edit partial-write semantics).
 pub fn classify_control_batch_status(f: ControlBatchFlags) -> JournalStatus {
     if f.unknown_any || (f.mutated_any && f.failed_any) {
         .OutcomeUnknown
@@ -861,6 +868,22 @@ pub fn execute_ha_control(
     move mirror_snapshot: SiteMirror,
     journal_shared: std.sync.Shared<std.sync.Mutex<JournalStore>>,
 ) -> ToolEnvelope needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    match reject_echoed_redaction_markers(std.json.Value.Str { value: req.code.clone() }, "ha_control script") {
+        .Ok(()) => (),
+        .Err(msg) => return err_envelope(.Some(req.site.clone()), ToolError {
+            code: "REDACTED_ECHO_BLOCKED",
+            message: move msg,
+            retry_safe: .Some(false),
+        }),
+    }
+    match reject_echoed_redaction_markers(std.json.Value.Str { value: req.operation_id.clone() }, "ha_control operation_id") {
+        .Ok(()) => (),
+        .Err(msg) => return err_envelope(.Some(req.site.clone()), ToolError {
+            code: "REDACTED_ECHO_BLOCKED",
+            message: move msg,
+            retry_safe: .Some(false),
+        }),
+    }
     let limits = lua.Limits {
         max_steps: 200_000,
         max_depth: 32,
@@ -916,10 +939,10 @@ pub fn execute_ha_control(
         operation_id: req.operation_id.clone(),
     }
 
-    // Durable fsync intent write BEFORE dispatching upstream.
+    // Durable fsync intent write before dispatching upstream.
     let begin_res = std.sync.Shared.with_mutex<JournalStore, Result<(BeginResult, Option<JournalRecord>), str>>(journal_shared) { mut j =>
         try { .Ok(begin_intent(req.data_dir, mut j, ikey, plan_hash)?) } catch {
-            std.sys.IoError { .. } => .Err("Failed to fsync mutation journal before dispatch"),
+            std.sys.IoError { kind, path } => .Err(format_journal_io_error(kind, path, "Failed to fsync mutation journal before dispatch")),
         }
     }
     match move begin_res {
@@ -1061,7 +1084,7 @@ test "control plan expands area targets, blocks excluded/denied services, and ca
             name: "home",
             url: "http://192.0.2.10:8123",
             token: "",
-            policy: .SafeControl,
+            policy: .Control,
             exclusions: parse_exclusion_rules("lock", "light.secret_lamp")?,
         },
     }
@@ -1085,31 +1108,106 @@ test "control plan expands area targets, blocks excluded/denied services, and ca
     let ex_err = expand_control_targets(m, "light", ["light.secret_lamp"], [], [], [], [])
     assert ex_err is .Err(_)
 
-    // Non-idempotent batch > 1 MUST be rejected by validate_control_plan.
+    // Non-idempotent batch > 1 must be rejected by validate_control_plan.
     let bad_batch = [
         PlannedControlCall { domain: "light", service: "toggle", entity_ids: ["light.kitchen_1"], non_idempotent: true },
         PlannedControlCall { domain: "light", service: "turn_on", entity_ids: ["light.kitchen_1"], non_idempotent: false },
     ]
     assert validate_control_plan(bad_batch) is .Err(_)
 
-    // Denied service MUST be rejected.
+    // Denied services (including camera.snapshot and camera.record) must be rejected.
     let denied = [
         PlannedControlCall { domain: "hassio", service: "addon_restart", entity_ids: [] },
     ]
     assert validate_control_plan(denied) is .Err(_)
+    let denied_snap = [
+        PlannedControlCall { domain: "camera", service: "snapshot", entity_ids: ["camera.front"] },
+    ]
+    assert validate_control_plan(denied_snap) is .Err(_)
+    let denied_rec = [
+        PlannedControlCall { domain: "camera", service: "record", entity_ids: ["camera.front"] },
+    ]
+    assert validate_control_plan(denied_rec) is .Err(_)
+
+    // Echoed redaction markers in service_data must be rejected.
+    let redacted_step = [
+        PlannedControlCall { domain: "input_text", service: "set_value", entity_ids: ["input_text.note"], service_data_json: r#"{"value":"[REDACTED]"}"# },
+    ]
+    assert validate_control_plan(redacted_step) is .Err(_)
 }
 
-test "invariants I2: unready mirror fails closed on platform groups and selector targets stay sorted" {
+test "control rejects echoed redaction markers in code and Lua-constructed arguments" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir_mode("/data", 448u32)?
+            let j_shared = std.sync.Shared.new_mutex<JournalStore>(JournalStore {})
+            defer std.sync.Shared.release_mutex(move j_shared)
+
+            let make_mirror = SiteMirror {
+                config: SiteConfig {
+                    name: "home",
+                    url: "http://192.0.2.10:8123",
+                    token: "",
+                    policy: .Control,
+                    exclusions: SiteExclusionRules {},
+                },
+            }
+            let r_lit = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "op-red-1",
+                    code: r#"return ha.call{service='input_text.set_value', data={entity_id='input_text.note', value='[REDACTED]'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [3u8; 16],
+                },
+                clone_site_mirror(make_mirror),
+                j_shared,
+            )
+            assert !r_lit.ok && (r_lit.error ?? fail std.NotFound {}).code == "REDACTED_ECHO_BLOCKED"
+
+            let r_excl = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "op-red-2",
+                    code: r#"return ha.call{service='input_text.set_value', data={entity_id='input_text.note', value='[EXCLUDED]'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [4u8; 16],
+                },
+                clone_site_mirror(make_mirror),
+                j_shared,
+            )
+            assert !r_excl.ok && (r_excl.error ?? fail std.NotFound {}).code == "REDACTED_ECHO_BLOCKED"
+
+            let r_dyn = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "op-red-3",
+                    code: r#"return ha.call{service='input_text.set_value', data={entity_id='input_text.note', value='[DEPTH' .. '_LIMIT]'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [5u8; 16],
+                },
+                clone_site_mirror(make_mirror),
+                j_shared,
+            )
+            assert !r_dyn.ok && (r_dyn.error ?? fail std.NotFound {}).message.contains("REDACTED")
+        }
+    }
+}
+
+test "control unready mirror fails closed on platform groups and selector targets stay sorted" {
     let m = SiteMirror {
         config: SiteConfig {
             name: "home",
             url: "http://192.0.2.10:8123",
             token: "",
-            policy: .SafeControl,
+            policy: .Control,
             exclusions: parse_exclusion_rules("lock", "light.secret_lamp")?,
         },
     }
-    // Unready mirror ("standby") MUST fail closed on platform group light.all_lights!
+    // Unready mirror ("standby") must fail closed on platform group light.all_lights.
     let unready_members: Vec<str> = []
     assert expand_group_members(m, "light.all_lights", mut unready_members) is .Err(_)
 
@@ -1129,7 +1227,7 @@ test "invariants I2: unready mirror fails closed on platform groups and selector
     }
 }
 
-test "invariants CAND-13: partial ha_control batch mutation followed by failure records OutcomeUnknown" {
+test "control partial batch mutation followed by failure records OutcomeUnknown" {
     // Pure failure before any mutation -> Failed.
     assert classify_control_batch_status(ControlBatchFlags { failed_any: true }) == .Failed
     // Earlier step mutated HA (confirmed or accepted) and a later step failed -> OutcomeUnknown.
@@ -1143,13 +1241,13 @@ test "invariants CAND-13: partial ha_control batch mutation followed by failure 
     assert classify_control_batch_status(ControlBatchFlags {}) == .Confirmed
 }
 
-test "final review O-P1-1: indirect selectors skip hidden and config/diagnostic entities and inherit device/area labels" {
+test "control indirect selectors skip hidden and config/diagnostic entities and inherit device/area labels" {
     let m = SiteMirror {
         config: SiteConfig {
             name: "home",
             url: "http://192.0.2.10:8123",
             token: "",
-            policy: .SafeControl,
+            policy: .Control,
             exclusions: SiteExclusionRules {},
         },
     }

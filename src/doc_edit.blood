@@ -197,7 +197,7 @@ priv fn patch_recursive(
                 }
                 return .Ok(obj.finish())
             }
-            // Recurse into matching child without touching sibling keys/values!
+            // Recurse into matching child without touching sibling keys/values.
             let obj = std.json.object()
             let found = false
             for i in 0..keys.len() {
@@ -584,7 +584,7 @@ priv fn validate_value_tree(mirror: SiteMirror, v: std.json.Value, mut rep: Vali
                             rep.errors.push("Service '${svc}' in '${k}' must be a static 'domain.service' identifier.")
                         }
                     } else {
-                        // Classic HA automation `action: [ ... ]` list MUST be traversed!
+                        // Classic HA automation `action: [ ... ]` list must be traversed.
                         validate_value_tree(mirror, val, mut rep, depth + 1u64)
                     }
                 } else if k == "device_id" {
@@ -816,7 +816,7 @@ test "lossless JSON Pointer patch preserves untouched nulls, empty arrays/object
     assert enc.contains(r#""nullable_opt":null"#)
     assert enc.contains(r#""big_int":9007199254740993"#)
 
-    // Wrong expected value MUST fail cleanly!
+    // Wrong expected value must fail cleanly.
     let bad_exp = [
         JsonPatchOp {
             op: "replace",
@@ -827,7 +827,7 @@ test "lossless JSON Pointer patch preserves untouched nulls, empty arrays/object
     ]
     assert apply_json_patches(dash, bad_exp) is .Err(_)
 
-    // Writing [REDACTED] MUST fail cleanly!
+    // Writing [REDACTED] must fail cleanly.
     let red_op = [
         JsonPatchOp {
             op: "replace",
@@ -866,7 +866,7 @@ test "pre-edit validator blocks Jinja service dispatch, service_template, exclud
     let j4 = std.json.Value.parse(r#"{"actions":[{"action":"light.turn_on","target":{"entity_id":"{{ 'lock.front' }}"}}]}"#)?
     assert !validate_ha_config_object(m_ex, j4).errors.is_empty()
 
-    // Concrete area/device/floor/label selectors covering an excluded entity MUST fail validation!
+    // Concrete area/device/floor/label selectors covering an excluded entity must fail validation.
     m_ex.registry.mirror_status = "ready"
     apply_areas_json(mut m_ex.registry, std.json.Value.parse(r#"[{"area_id":"office","name":"Office","floor_id":"upstairs"}]"#)?)
     apply_entities_json(mut m_ex.registry, std.json.Value.parse(r#"[{"id":"11111111111111111111111111111111","entity_id":"lock.office_safe","name":"Safe","area_id":"office","device_id":"dev_safe","labels":["sec"]},{"id":"22222222222222222222222222222222","entity_id":"light.office_lamp","name":"Lamp","area_id":"office"}]"#)?)
@@ -878,7 +878,7 @@ test "pre-edit validator blocks Jinja service dispatch, service_template, exclud
     assert !validate_ha_config_object(m_ex, j4c).errors.is_empty()
     let j4d = std.json.Value.parse(r#"{"actions":[{"action":"homeassistant.turn_on","target":{"device_id":"dev_safe"}}]}"#)?
     assert !validate_ha_config_object(m_ex, j4d).errors.is_empty()
-    // Non-entity_id keys, Jinja state exfiltration, dashboard perform_action, and excluded device UUID MUST fail!
+    // Non-entity_id keys, Jinja state exfiltration, dashboard perform_action, and excluded device UUID must fail.
     let j4e = std.json.Value.parse(r#"{"source":"lock.office_safe"}"#)?
     assert !validate_ha_config_object(m_ex, j4e).errors.is_empty()
     let j4f = std.json.Value.parse(r#"{"state":"{{ states('lock.office_safe') }}"}"#)?
@@ -887,10 +887,10 @@ test "pre-edit validator blocks Jinja service dispatch, service_template, exclud
     assert !validate_ha_config_object(m_ex, j4g).errors.is_empty()
     let j4h = std.json.Value.parse(r#"{"triggers":[{"type":"turned_on","entity_id":"11111111111111111111111111111111"}]}"#)?
     assert !validate_ha_config_object(m_ex, j4h).errors.is_empty()
-    // Visible UI device trigger UUID MUST succeed!
+    // Visible UI device trigger UUID must succeed.
     let j4i = std.json.Value.parse(r#"{"triggers":[{"type":"turned_on","entity_id":"22222222222222222222222222222222"}]}"#)?
     assert validate_ha_config_object(m_ex, j4i).errors.is_empty()
-    // Group containing excluded entity MUST fail!
+    // Group containing excluded entity must fail.
     let _ = m_ex.live.states.put("group.mixed", StateRecord {
         entity_id: "group.mixed",
         state: "on",
@@ -899,7 +899,7 @@ test "pre-edit validator blocks Jinja service dispatch, service_template, exclud
     let j4j = std.json.Value.parse(r#"{"actions":[{"action":"homeassistant.turn_off","target":{"entity_id":"group.mixed"}}]}"#)?
     assert !validate_ha_config_object(m_ex, j4j).errors.is_empty()
 
-    // Sites with zero exclusions still allow Jinja entity_id, area_id, entity_id='all', and unresolved device UUIDs!
+    // Sites with zero exclusions still allow Jinja entity_id, area_id, entity_id='all', and unresolved device UUIDs.
     let m_open = SiteMirror {
         config: SiteConfig {
             name: "open",
@@ -912,8 +912,8 @@ test "pre-edit validator blocks Jinja service dispatch, service_template, exclud
     let j5 = std.json.Value.parse(r#"{"triggers":[{"type":"turned_on","entity_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"actions":[{"action":"light.turn_on","target":{"entity_id":"all","area_id":"{{ target_area }}"}}]}"#)?
     assert validate_ha_config_object(m_open, j5).errors.is_empty()
 
-    // O-P2-3: open site allows "none", comma-separated entity_id lists, and custom:button-card JS templates;
-    // excluded site rejects unparseable refs and catches excluded entries inside comma lists!
+    // Open site allows "none", comma-separated entity_id lists, and custom:button-card JS templates;
+    // excluded site rejects unparseable refs and catches excluded entries inside comma lists.
     let j6 = std.json.Value.parse(r#"{"cards":[{"entity":"none"},{"entity":"[[[ return entity.state ]]]"},{"entity_id":"light.a, light.b"}]}"#)?
     assert validate_ha_config_object(m_open, j6).errors.is_empty()
     let j7_bad = std.json.Value.parse(r#"{"actions":[{"action":"light.turn_on","target":{"entity_id":"light.office_lamp, lock.office_safe"}}]}"#)?

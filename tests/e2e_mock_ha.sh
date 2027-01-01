@@ -600,9 +600,9 @@ env, raw = call_tool(RW_BASE, "/mcp/ro", ro_tok, "ha_read", {
 assert env["ok"] and canary not in raw, (env, raw)
 assert len(env["data"]["traces"]["runs"]) == 1, env["data"]["traces"]
 assert len(env["data"]["repairs"]["issues"]) == 1 and env["data"]["repairs"]["issues"][0]["domain"] == "zha", env["data"]["repairs"]
-# Excluded device dev-lock-1 must be filtered from ha.devices() AND blocked on registries.update_device!
+# Excluded device dev-lock-1 must be filtered from ha.devices() AND blocked on registries.update_device.
 dev_env, _ = call_tool(RW_BASE, "/mcp/ro", ro_tok, "ha_read", {"site": "home", "code": "return ha.devices()"})
-assert dev_env["ok"] and all(d["id"] != "dev-lock-1" for d in dev_env["data"]), dev_env
+assert dev_env["ok"] and dev_env["data"]["total"] == 1 and dev_env["data"]["truncated"] is False and all(d["id"] != "dev-lock-1" for d in dev_env["data"]["items"]), dev_env
 dev_mut, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {"site": "home", "operation_id": "edit-dev-excl", "code": 'return ha.registries.update_device{device_id = "dev-lock-1", disabled_by = "user"}'})
 assert not dev_mut["ok"], dev_mut
 assert "default" in env["data"]["refs"]["dashboards"], env["data"]["refs"]
@@ -629,7 +629,7 @@ assert canary not in poll_raw
 # Stale boot_id cursor must report truncated=True!
 st, stale_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/poll", {"name": "ha.entity_unavailable", "cursor": "0000000000000000:5"}, mcp_name="ha.entity_unavailable")
 assert st == 200 and json.loads(stale_raw)["result"]["truncated"] is True, stale_raw
-# SEP-3415 events/stream: Active.cursor MUST precede delivered Event cursors (monotonicity, CAND-09)!
+# SEP-3415 events/stream: Active.cursor must precede delivered Event cursors (monotonicity).
 st_str, stream_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/stream", {"name": "ha.entity_unavailable"}, mcp_name="ha.entity_unavailable")
 assert st_str == 200, (st_str, stream_raw)
 stream_msgs = [json.loads(line[5:].strip()) for line in stream_raw.splitlines() if line.startswith("data:")]
@@ -682,6 +682,9 @@ for op_id, code in [
     ("ctrl-deny-10", 'return ha.call{service = "scene.create", data = {scene_id = "snap", snapshot_entities = {"light.kitchen_main"}}}'),
     ("ctrl-deny-11", 'return ha.call{service = "tts.speak", data = {media_player_entity_id = "lock.front_door"}}'),
     ("ctrl-deny-12", 'return ha.call{service = "light.turn_off", target = {area_id = "kitchen", exclude = {entity_id = "light.kitchen_main"}}}'),
+    ("ctrl-deny-13", 'return ha.call{service = "camera.snapshot", data = {entity_id = "camera.front", filename = "/config/www/snap.jpg"}}'),
+    ("ctrl-deny-14", 'return ha.call{service = "camera.record", data = {entity_id = "camera.front", filename = "/config/www/rec.mp4"}}'),
+    ("ctrl-deny-15", 'return ha.call{service = "input_text.set_value", data = {entity_id = "input_text.note", value = "[REDACTED]"}}'),
 ]:
     env_den, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {"site": "home", "operation_id": op_id, "code": code})
     assert not env_den["ok"], (op_id, env_den)
@@ -801,7 +804,7 @@ add_exist, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
     "code": f'return ha.automations.patch{{id = "night_lights", if_revision = "{rev}", ops = {{{{op = "add", path = "/alias", value = "Clobbered"}}}}}}',
 })
 assert not add_exist["ok"] and "already exists" in add_exist["error"]["message"].lower(), add_exist
-# Reject [REDACTED] and [EXCLUDED] values, and reject top-level /id mutation (A-1)!
+# Reject [REDACTED] and [EXCLUDED] values, and reject top-level /id mutation.
 red_edit, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
     "site": "home",
     "operation_id": "edit-red-1",
@@ -857,16 +860,22 @@ stats_rb = json.loads(urllib.request.urlopen(MOCK_BASE + "/__mock/stats").read()
 assert stats_rb["automations"]["night_lights"]["alias"] == "Night Lights", stats_rb
 print("PASS 5: Slice 5 ha_edit lossless patch, order-independent expected, WS smuggling/traversal/leak guards, YAML bridge & rollback")
 
-# 6. HA_MULTI_MODE=ro server refuses /mcp/rw AND refuses writes on /mcp even with rw_token!
+# 6. HA_MULTI_MODE=ro server refuses /mcp/rw (403), invalid bearer gets 401, and /mcp strips write tools even with rw_token.
+st_bad_tok, _ = rpc(RW_BASE, "/mcp/ro", "invalid-bearer-token-0123456789", "tools/list", {})
+assert st_bad_tok == 401, f"Invalid bearer must return 401, got {st_bad_tok}"
+st_bad_rw, _ = rpc(RW_BASE, "/mcp/rw", "invalid-bearer-token-0123456789", "tools/list", {})
+assert st_bad_rw == 401, f"Invalid bearer on /mcp/rw must return 401, got {st_bad_rw}"
+st_ro_on_rw, _ = rpc(RW_BASE, "/mcp/rw", ro_tok, "tools/list", {})
+assert st_ro_on_rw == 403, f"Valid RO token on /mcp/rw must return 403, got {st_ro_on_rw}"
 st_rw, _ = rpc(RO_BASE, "/mcp/rw", rw_tok, "tools/list", {})
 assert st_rw == 403, f"RO server must reject /mcp/rw with 403, got {st_rw}"
 st_full, full_raw = rpc(RO_BASE, "/mcp", rw_tok, "tools/list", {})
 assert st_full == 200 and '"ha_sdk"' in full_raw and '"ha_edit"' not in full_raw and '"ha_control"' not in full_raw, (st_full, full_raw)
 st_ro, ro_raw = rpc(RO_BASE, "/mcp/ro", ro_tok, "tools/list", {})
 assert st_ro == 200 and '"ha_sdk"' in ro_raw and '"ha_read"' in ro_raw, (st_ro, ro_raw)
-print("PASS 6: HA_MULTI_MODE=ro refuses /mcp/rw (403) and strips write tools from /mcp even with RW token")
+print("PASS 6: HTTP 401 on invalid tokens, 403 on RO-on-RW, and HA_MULTI_MODE=ro strips write tools from /mcp")
 
-# 7. M8: Mid-flight DELETE /mcp on a legacy 2025-11-25 session while Phase 2 is unlocked MUST return HTTP 404 JSON (never empty 200 SSE)!
+# 7. Mid-flight DELETE /mcp on a legacy 2025-11-25 session while Phase 2 is unlocked returns HTTP 404 JSON instead of empty 200 SSE.
 import threading
 def legacy_req(method, path, body_obj=None, extra_hdrs=None):
     data = json.dumps(body_obj).encode() if body_obj is not None else None
@@ -914,6 +923,6 @@ assert not t_m8.is_alive(), "M8 in-flight tool thread hung!"
 assert inflight_res.get("status") == 404 and "expired or closed" in inflight_res.get("body", ""), inflight_res
 with urllib.request.urlopen(RW_BASE + "/healthz", timeout=5) as hr:
     assert hr.status == 200
-print("PASS 7: M8 mid-flight DELETE /mcp returns clean HTTP 404 JSON instead of empty 200 SSE")
+print("PASS 7: Mid-flight DELETE /mcp returns clean HTTP 404 JSON instead of empty 200 SSE")
 print("ALL E2E MOCK-HA TESTS PASSED")
 PY

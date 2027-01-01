@@ -21,22 +21,22 @@ Run every applicable gate before committing or opening a PR:
   ```sh
   for s in install-blood.sh benchmarks/run_live_ro.sh benchmarks/run_live_multi_ro.sh tests/spike_smoke.sh tests/harness_matrix.sh tests/e2e_mock_ha.sh; do sh -n "$s"; done
   ```
-* **Companion component (`ha_multi_bridge`):**
+* **Companion component (`ha_multi_bridge`) and Python probes:**
   ```sh
   ruff check .
-  mypy --strict custom_components/ha_multi_bridge tests/ha_multi_bridge benchmarks/probe_ha_mcp.py
+  mypy --strict custom_components/ha_multi_bridge tests/ha_multi_bridge benchmarks/probe_ha_mcp.py benchmarks/probe_ha_multi.py
   pytest -q tests/ha_multi_bridge
   ```
-  Ensure `pytest-asyncio>=1.0` is installed in the test environment (the suite has 41 `async def` tests using `asyncio_mode = "auto"`).
+  Ensure `pytest-asyncio>=1.0` is installed in the test environment (the suite runs async tests using `asyncio_mode = "auto"`).
 
 ## State machines and safety invariants
 
 Read [docs/state-machines.md](docs/state-machines.md) before editing site mirror lifecycles, the mutation journal, `ha_control` or `ha_edit` dispatch, SEP-3415 event buffering, MCP HTTP lock-split dispatch, or bridge YAML patching.
 
-* **Auth and policy proofs:** Keep `src/policy.blood` fail-closed (`is_entity_excluded` rejects invalid entity IDs) and preserve the 432/432 exhaustive proofs in `src/policy_verify.blood`.
-* **Exclusions and redaction:** Never leak excluded entities, domains, devices, or secrets through reads, repairs, config dumps, or error messages. Keep `mask_excluded_json_in_place` index-preserving on config documents and reject echoed `[REDACTED]`, `[DEPTH_LIMIT]`, and `[EXCLUDED]` markers on writes.
-* **Mutation safety:** Preserve `fsync` stage-before-commit journaling, pre-edit atomic backups, top-level `id` binding on automation/scene writes, and `OutcomeUnknown` classification whenever an earlier step or upstream request may have mutated Home Assistant.
-* **Home Assistant `2026.12+` companion parity:** Keep `custom_components/ha_multi_bridge/const.py` denied service domains (`hassio`, `rest_command`, `command_line`, etc.) and `DANGEROUS_YAML_KEYS` (`resources`, `resource_mode`, `extra_module_url`, etc.) aligned with the Blood server policy, and keep Jinja templates blocked under YAML service keys.
+* **Auth and policy checks:** Keep `src/policy.blood` fail-closed (`is_entity_excluded` rejects invalid entity IDs), keep per-site policy names (`read_only`, `control`, `full_edit`) consistent across server code and docs, and preserve the exhaustively checked 432 authorization combinations in `src/policy_verify.blood`.
+* **Exclusions and redaction:** Never leak excluded entities, domains, devices, or secrets through reads, repairs, config dumps, or error messages. Keep `mask_excluded_json_in_place` index-preserving on config documents, keep `ha.yaml.*` disabled on any site with active exclusions, and reject echoed `[REDACTED]`, `[DEPTH_LIMIT]`, and `[EXCLUDED]` markers on `ha_control` and `ha_edit` writes.
+* **Mutation safety:** Preserve `fsync` stage-before-commit journaling, `journal-status` / `journal-reconcile` operator subcommands, pre-edit atomic backups, top-level `id` binding on automation/scene writes, post-write postcondition verification, and `OutcomeUnknown` classification whenever an earlier step or upstream request may have mutated Home Assistant.
+* **Home Assistant `2026.12+` companion parity:** Keep `custom_components/ha_multi_bridge/const.py` denied service domains (`hassio`, `rest_command`, `command_line`, `logger`, `mqtt`, `conversation`, `assist_satellite`, etc.), denied exact services (`camera.snapshot`, `camera.record`, etc.), and `DANGEROUS_YAML_KEYS` (`resources`, `resource_mode`, `extra_module_url`, `whitelist_external_dirs`, etc.) aligned with the Blood server policy (`src/policy.blood`), and keep Jinja templates blocked under YAML service keys. Keep automated parity and manifest tests (`tests/ha_multi_bridge/test_policy_parity.py`, `tests/ha_multi_bridge/test_hacs_manifest.py`) green.
 * **Blood toolchain and container:** Keep `Dockerfile.build` base images pinned by `@sha256` digest, keep Blood zero-FFI targeting `distroless/cc-debian13:nonroot`, and update `.dockerignore` whenever adding non-build root paths. Never bypass `blood --frozen lint` warnings.
 
 ## Git and public repository hygiene

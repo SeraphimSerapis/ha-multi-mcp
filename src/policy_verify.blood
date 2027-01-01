@@ -9,7 +9,7 @@ priv struct PolicyState {
     mode: u8        // 0 = ReadOnly, 1 = ReadWrite
     route_kind: u8  // 1 = /mcp/ro, 2 = /mcp/rw, 3 = /mcp
     token_kind: u8  // 0 = RO token, 1 = RW token
-    site_pol: u8    // 0 = ReadOnly, 1 = SafeControl, 2 = FullEdit
+    site_pol: u8    // 0 = ReadOnly, 1 = Control, 2 = FullEdit
     action: u8      // 0 = Read, 1 = Control, 2 = Edit
     excluded: bool
     svc_denied: bool
@@ -36,7 +36,7 @@ priv fn mode_from(v: u8) -> ServerMode {
 
 priv fn site_pol_from(v: u8) -> SitePolicy {
     if v == 0u8 { return .ReadOnly }
-    if v == 1u8 { return .SafeControl }
+    if v == 1u8 { return .Control }
     .FullEdit
 }
 
@@ -128,7 +128,7 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
                 let dec: AccessDecision = if !tool_ok {
                     .Deny
                 } else {
-                    // Calls the exact production `decide_access` including `svc_denied`!
+                    // Calls the exact production `decide_access` including `svc_denied`.
                     decide_access(AccessQuery {
                         mode,
                         profile: prof,
@@ -176,9 +176,9 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
         if s.site_pol == 0u8 && is_write && s.decision == .Allow {
             broken.push(verify.FailureId.invariant("site_ro_ceiling", .Custom("write allowed on ReadOnly site")))
         }
-        // Invariant 5: SitePolicy.SafeControl never allows Edit.
+        // Invariant 5: SitePolicy.Control never allows Edit.
         if s.site_pol == 1u8 && s.action == 2u8 && s.decision == .Allow {
-            broken.push(verify.FailureId.invariant("safe_control_no_edit", .Custom("edit allowed on SafeControl site")))
+            broken.push(verify.FailureId.invariant("control_no_edit", .Custom("edit allowed on Control site")))
         }
         // Invariant 6: Excluded entities are never accessible for any action.
         if s.excluded && s.decision == .Allow {
@@ -210,8 +210,24 @@ test "verify: full auth + route + policy + exclusion + service precedence exhaus
     // All 432 distinct combinations reached (init state is one of the 432 combinations).
     assert explored.space.states_len() == 432u64
 
-    // Positive reachability guards (ensures an always-Deny bug cannot silently pass the proof!).
+    // Positive reachability guards (ensures an always-Deny bug cannot silently pass the proof).
     assert decide_access(AccessQuery { mode: .ReadOnly, profile: .Ro, site_policy: .ReadOnly, action: .Read }) == .Allow
-    assert decide_access(AccessQuery { mode: .ReadWrite, profile: .RwOnly, site_policy: .SafeControl, action: .Control }) == .Allow
+    assert decide_access(AccessQuery { mode: .ReadWrite, profile: .RwOnly, site_policy: .Control, action: .Control }) == .Allow
     assert decide_access(AccessQuery { mode: .ReadWrite, profile: .Full, site_policy: .FullEdit, action: .Edit }) == .Allow
+
+    // File-writing camera services must evaluate to Deny under Control even on FullEdit sites.
+    assert decide_access(AccessQuery {
+        mode: .ReadWrite,
+        profile: .Full,
+        site_policy: .FullEdit,
+        action: .Control,
+        svc_denied: is_control_service_denied("camera", "snapshot"),
+    }) == .Deny
+    assert decide_access(AccessQuery {
+        mode: .ReadWrite,
+        profile: .Full,
+        site_policy: .FullEdit,
+        action: .Control,
+        svc_denied: is_control_service_denied("camera", "record"),
+    }) == .Deny
 }
