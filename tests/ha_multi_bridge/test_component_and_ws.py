@@ -409,8 +409,9 @@ async def test_yaml_write_lock_persists_across_reload_and_serializes_patches(
     hass.config_entries.add_entry(entry, loaded=True)
     await async_setup_entry(hass.as_hass(), as_config_entry(entry))
 
+    lock_key = str(config_dir)
     original_lock = entry.runtime_data.yaml_write_lock
-    assert hass.data[DOMAIN][entry.entry_id] is original_lock
+    assert hass.data[DOMAIN][lock_key] is original_lock
 
     admin = FakeConnection(user=FakeUser(is_admin=True))
     await dispatch_ws_command(
@@ -454,7 +455,7 @@ async def test_yaml_write_lock_persists_across_reload_and_serializes_patches(
 
         # Simulate OptionsFlow reload mid-patch: unload + setup must reuse the exact same lock.
         assert await async_unload_entry(hass.as_hass(), as_config_entry(entry)) is True
-        assert entry.entry_id in hass.data[DOMAIN]
+        assert lock_key in hass.data[DOMAIN]
         assert await async_setup_entry(hass.as_hass(), as_config_entry(entry)) is True
         assert entry.runtime_data.yaml_write_lock is original_lock
         assert entry.runtime_data.yaml_write_lock.locked() is True
@@ -483,4 +484,75 @@ async def test_yaml_write_lock_persists_across_reload_and_serializes_patches(
 
     # Removing the config entry cleans up the persistent lock from hass.data.
     await async_remove_entry(hass.as_hass(), as_config_entry(entry))
+    assert DOMAIN not in hass.data
+
+
+async def test_remove_and_readd_entry_shares_yaml_lock_while_patch_active(
+    config_dir: Path,
+) -> None:
+    """Removing and re-adding the config entry mid-patch must share the config_dir write lock."""
+    hass = FakeHass(config_dir, hassio_loaded=False)
+    await async_setup(hass.as_hass(), {})
+    entry1 = FakeConfigEntry(
+        entry_id="entry-old",
+        options={CONF_ALLOW_FILE_EDITS: True},
+    )
+    hass.config_entries.add_entry(entry1, loaded=True)
+    assert await async_setup_entry(hass.as_hass(), as_config_entry(entry1)) is True
+    lock1 = entry1.runtime_data.yaml_write_lock
+
+    admin = FakeConnection(user=FakeUser(is_admin=True))
+    await dispatch_ws_command(
+        hass, admin, {"id": 1, "type": f"{DOMAIN}/yaml_read", "path": "dashboard.yaml"}
+    )
+    rev1 = str(admin.results[-1][1]["revision"])
+
+    first_in_checker = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def _gated_checker(_h: HomeAssistant) -> str | None:
+        first_in_checker.set()
+        await release_first.wait()
+        return None
+
+    handlers: dict[str, tuple[Any, Any]] = hass.data[websocket_api.DOMAIN]
+    patch_handler, patch_schema = handlers[f"{DOMAIN}/yaml_patch"]
+
+    with patch(
+        "custom_components.ha_multi_bridge.yaml_store.async_check_ha_config_file",
+        new=_gated_checker,
+    ):
+        patch_handler(
+            hass.as_hass(),
+            admin,
+            patch_schema(
+                {
+                    "id": 20,
+                    "type": f"{DOMAIN}/yaml_patch",
+                    "path": "dashboard.yaml",
+                    "if_revision": rev1,
+                    "edits": [{"old": "title: Overview", "new": "title: Entry1"}],
+                }
+            ),
+        )
+        await first_in_checker.wait()
+        assert lock1.locked() is True
+
+        # Remove entry1 and re-add entry2 with a brand-new entry_id while patch 20 is active.
+        assert await async_unload_entry(hass.as_hass(), as_config_entry(entry1)) is True
+        await async_remove_entry(hass.as_hass(), as_config_entry(entry1))
+        entry2 = FakeConfigEntry(
+            entry_id="entry-new",
+            options={CONF_ALLOW_FILE_EDITS: True},
+        )
+        hass.config_entries.add_entry(entry2, loaded=True)
+        assert await async_setup_entry(hass.as_hass(), as_config_entry(entry2)) is True
+        assert entry2.runtime_data.yaml_write_lock is lock1
+        assert entry2.runtime_data.yaml_write_lock.locked() is True
+
+        release_first.set()
+        await hass.async_drain_tasks()
+
+    assert any(msg_id == 20 and res["config_check_ok"] is True for msg_id, res in admin.results)
+    await async_remove_entry(hass.as_hass(), as_config_entry(entry2))
     assert DOMAIN not in hass.data

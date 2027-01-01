@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 from homeassistant.core import HomeAssistant
@@ -49,6 +50,11 @@ async def _async_options_updated(
     await hass.config_entries.async_reload(entry.entry_id)
 
 
+def _config_dir_lock_key(hass: HomeAssistant) -> str:
+    """Return a non-blocking normalized key for hass.config.config_dir."""
+    return os.path.normpath(str(hass.config.config_dir))
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: HaMultiBridgeConfigEntry,
@@ -60,10 +66,12 @@ async def async_setup_entry(
             entry.data.get(CONF_ALLOW_FILE_EDITS, DEFAULT_ALLOW_FILE_EDITS),
         )
     )
+    config_dir = Path(hass.config.config_dir)
+    lock_key = _config_dir_lock_key(hass)
     locks: dict[str, asyncio.Lock] = hass.data.setdefault(DOMAIN, {})
-    yaml_write_lock = locks.setdefault(entry.entry_id, asyncio.Lock())
+    yaml_write_lock = locks.setdefault(lock_key, asyncio.Lock())
     entry.runtime_data = HaMultiBridgeRuntimeData(
-        config_dir=Path(hass.config.config_dir),
+        config_dir=config_dir,
         allow_file_edits=allow_file_edits,
         supervisor_available=is_supervisor_available(hass),
         yaml_write_lock=yaml_write_lock,
@@ -84,9 +92,12 @@ async def async_remove_entry(
     hass: HomeAssistant,
     entry: HaMultiBridgeConfigEntry,
 ) -> None:
-    """Clean up persistent per-entry state when the config entry is removed."""
+    """Clean up persistent config-dir lock when the entry is removed and no patch is active."""
     locks: dict[str, asyncio.Lock] | None = hass.data.get(DOMAIN)
     if locks is not None:
-        locks.pop(entry.entry_id, None)
+        lock_key = _config_dir_lock_key(hass)
+        existing = locks.get(lock_key)
+        if existing is not None and not existing.locked():
+            locks.pop(lock_key, None)
         if not locks:
             hass.data.pop(DOMAIN, None)
