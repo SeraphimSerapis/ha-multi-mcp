@@ -1,101 +1,17 @@
 namespace hamulti
 
 // Slice 5 & 6 core engine:
-// - Scoped lossless host document handles `(principal, site, kind, resource_id, revision, expires_ns)`
+// - Deterministic SHA-256 document revision hashing
 // - 0-based RFC 6901 JSON Pointer patch engine with mandatory `if_revision` + `expected` guards
 // - Lossless sentinels (`ha.null`, `ha.array{}`, `ha.object{}`) preserving nulls, `[]`, `{}`, 64-bit ints
 // - Per-object atomic backups under `<data_dir>/backups/` with per-object count & byte caps
 // - Pre-edit entity/area/service + best-practice validator.
 
-pub const DOC_HANDLE_TTL_NS: u64 = 900_000_000_000u64 // 15 minutes
-pub const MAX_DOC_HANDLES: u64 = 128u64
 pub const MAX_BACKUPS_PER_OBJECT: u64 = 20u64
 pub const MAX_BACKUP_FILE_BYTES: u64 = 2_097_152u64
 
-pub struct DocHandle {
-    pub principal: str
-    pub site: str
-    pub kind: str
-    pub resource_id: str
-    pub revision: str
-    pub doc: std.json.Value
-    pub expires_ns: u64
-}
-
-pub struct DocHandleStore {
-    pub handles: Vec<DocHandle> = []
-}
-
-pub struct DocHandleKey {
-    pub principal: str
-    pub site: str
-    pub kind: str
-    pub resource_id: str
-}
-
 pub fn compute_doc_revision(doc: std.json.Value) -> str {
     "sha256:${sha256_hex(doc.encode())}"
-}
-
-pub fn store_doc_handle(mut store: DocHandleStore, key: DocHandleKey, doc: std.json.Value, now_ns: u64) -> str {
-    let rev = compute_doc_revision(doc)
-    let exp = now_ns + DOC_HANDLE_TTL_NS
-    // Update existing or evict expired handles.
-    let kept: Vec<DocHandle> = []
-    for i in 0..store.handles.len() {
-        let h = store.handles[i]
-        if h.expires_ns <= now_ns { continue }
-        if h.principal == key.principal && h.site == key.site && h.kind == key.kind && h.resource_id == key.resource_id {
-            continue
-        }
-        kept.push(DocHandle {
-            principal: h.principal.clone(),
-            site: h.site.clone(),
-            kind: h.kind.clone(),
-            resource_id: h.resource_id.clone(),
-            revision: h.revision.clone(),
-            doc: h.doc.clone(),
-            expires_ns: h.expires_ns,
-        })
-    }
-    if kept.len() >= MAX_DOC_HANDLES {
-        let trimmed: Vec<DocHandle> = []
-        for i in 1..kept.len() {
-            let h = kept[i]
-            trimmed.push(DocHandle {
-                principal: h.principal.clone(),
-                site: h.site.clone(),
-                kind: h.kind.clone(),
-                resource_id: h.resource_id.clone(),
-                revision: h.revision.clone(),
-                doc: h.doc.clone(),
-                expires_ns: h.expires_ns,
-            })
-        }
-        kept = move trimmed
-    }
-    kept.push(DocHandle {
-        principal: key.principal.clone(),
-        site: key.site.clone(),
-        kind: key.kind.clone(),
-        resource_id: key.resource_id.clone(),
-        revision: rev.clone(),
-        doc: doc.clone(),
-        expires_ns: exp,
-    })
-    store.handles = move kept
-    move rev
-}
-
-pub fn lookup_doc_handle(store: DocHandleStore, key: DocHandleKey, now_ns: u64) -> Option<(str, std.json.Value)> {
-    for i in 0..store.handles.len() {
-        let h = store.handles[i]
-        if h.expires_ns <= now_ns { continue }
-        if h.principal == key.principal && h.site == key.site && h.kind == key.kind && h.resource_id == key.resource_id {
-            return .Some((h.revision.clone(), h.doc.clone()))
-        }
-    }
-    .None
 }
 
 // Unwrap Lua lossless sentinels (`ha.null`, `ha.array{}`, `ha.object{}`) into exact JSON values.
