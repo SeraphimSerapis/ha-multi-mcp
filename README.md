@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/header-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/header-light.svg">
+    <img src="docs/assets/header-dark.svg" alt="HA Multi MCP with Blood" width="100%">
+  </picture>
+</p>
+
 # HA Multi MCP with Blood
 
 A multi-site Home Assistant Code Mode MCP server written in [Blood](https://blood-lang.org/) (`v0.0.30`), paired with an optional Home Assistant `2026.12+` companion custom component (`ha_multi_bridge`).
