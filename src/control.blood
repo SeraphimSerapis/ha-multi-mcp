@@ -734,6 +734,29 @@ pub struct ControlExecRequest {
     pub sip_seed: [u8; 16]
 }
 
+@derive(Copy)
+pub struct ControlBatchFlags {
+    pub mutated_any: bool = false
+    pub failed_any: bool = false
+    pub unknown_any: bool = false
+    pub accepted_only: bool = false
+}
+
+// Classify final mutation journal status for a multi-step ha_control batch.
+// Once any earlier step mutated HA (confirmed/accepted), a subsequent failure or batch-budget
+// exhaustion MUST record OutcomeUnknown (matching ha_edit partial-write semantics, CAND-13).
+pub fn classify_control_batch_status(f: ControlBatchFlags) -> JournalStatus {
+    if f.unknown_any || (f.mutated_any && f.failed_any) {
+        .OutcomeUnknown
+    } else if f.failed_any {
+        .Failed
+    } else if f.accepted_only {
+        .Accepted
+    } else {
+        .Confirmed
+    }
+}
+
 // End-to-end Lua-proposes -> validate -> fsync journal -> host-executes -> finish_intent coordinator.
 pub fn execute_ha_control(
     req: ControlExecRequest,
@@ -845,6 +868,7 @@ pub fn execute_ha_control(
 
     // Dispatch validated steps sequentially with a cumulative 25s wait budget (prevents worker starvation).
     let step_results: Vec<std.json.Value> = []
+    let mutated_any = false
     let failed_any = false
     let unknown_any = false
     let accepted_only = false
@@ -875,11 +899,21 @@ pub fn execute_ha_control(
         let oc = json_str_field(step_out, "outcome") ?? "outcome_unknown"
         if oc == "failed" { failed_any = true }
         else if oc == "outcome_unknown" || oc == "timed_out" { unknown_any = true }
-        else if oc == "accepted" { accepted_only = true }
+        else if oc == "accepted" {
+            mutated_any = true
+            accepted_only = true
+        } else if oc == "confirmed" {
+            mutated_any = true
+        }
         step_results.push(move step_out)
     }
 
-    let final_jstatus: JournalStatus = if unknown_any { .OutcomeUnknown } else if failed_any { .Failed } else if accepted_only { .Accepted } else { .Confirmed }
+    let final_jstatus = classify_control_batch_status(ControlBatchFlags {
+        mutated_any,
+        failed_any,
+        unknown_any,
+        accepted_only,
+    })
     let final_status = journal_status_label(final_jstatus)
     let summary_text = "${steps.len()} step(s) -> ${final_status}"
     let journal_ok = std.sync.Shared.with_mutex<JournalStore, bool>(journal_shared) { mut j =>
@@ -899,10 +933,13 @@ pub fn execute_ha_control(
     out.push("status", std.json.Value.Str { value: final_status.clone() })
     out.push("steps", to_json_value(step_results))
     let safe_out = redact_json_value(out.finish())
-    let env = if unknown_any || failed_any {
-        let ecode = if unknown_any { "CONTROL_OUTCOME_UNKNOWN" } else { "CONTROL_STEP_FAILED" }
+    let is_unknown = final_jstatus == .OutcomeUnknown
+    let env = if is_unknown || failed_any {
+        let ecode = if is_unknown { "CONTROL_OUTCOME_UNKNOWN" } else { "CONTROL_STEP_FAILED" }
         let emsg = if unknown_any {
             "One or more control steps timed out or had unknown outcome; inspect per-step results and read HA state before retrying."
+        } else if mutated_any && failed_any {
+            "Earlier control step mutated Home Assistant before a later step failed or exhausted the batch budget; inspect per-step results and read HA state before retrying."
         } else {
             "One or more control steps failed; inspect per-step outcomes."
         }
@@ -992,4 +1029,18 @@ test "invariants I2: unready mirror fails closed on platform groups and selector
         .Ok(v) => assert v == ["light.a_lamp", "light.m_lamp", "light.z_lamp"],
         .Err(_) => assert false,
     }
+}
+
+test "invariants CAND-13: partial ha_control batch mutation followed by failure records OutcomeUnknown" {
+    // Pure failure before any mutation -> Failed.
+    assert classify_control_batch_status(ControlBatchFlags { failed_any: true }) == .Failed
+    // Earlier step mutated HA (confirmed or accepted) and a later step failed -> OutcomeUnknown.
+    assert classify_control_batch_status(ControlBatchFlags { mutated_any: true, failed_any: true }) == .OutcomeUnknown
+    assert classify_control_batch_status(ControlBatchFlags { mutated_any: true, failed_any: true, accepted_only: true }) == .OutcomeUnknown
+    // Explicit unknown/timeout always -> OutcomeUnknown.
+    assert classify_control_batch_status(ControlBatchFlags { unknown_any: true }) == .OutcomeUnknown
+    // Clean success paths remain Confirmed / Accepted.
+    assert classify_control_batch_status(ControlBatchFlags { mutated_any: true }) == .Confirmed
+    assert classify_control_batch_status(ControlBatchFlags { mutated_any: true, accepted_only: true }) == .Accepted
+    assert classify_control_batch_status(ControlBatchFlags {}) == .Confirmed
 }

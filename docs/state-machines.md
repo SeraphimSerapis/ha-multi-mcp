@@ -115,7 +115,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 - **M3-I3 (`documented`, `enforced`):** Non-idempotent services/domains are capped to 1 step and 1 expanded target; denied services, excluded entities/groups, and unready mirrors under active exclusions (`expand_group_members`) fail closed before dispatch.
 - **M3-I4 (`documented`, `enforced`):** `expand_control_targets` sorts expanded targets deterministically (`sort_strings_asc`) so `plan_hash` stays stable across entity additions/deletions.
 - **M3-I5 (`documented`):** When `wait == true && expected_state.is_some()`, `subscribe_entities` (`id: 1`) is sent on the same WS connection before `call_service` (`id: 2`).
-- **M3-I6 (`documented`):** Any `timed_out` or `outcome_unknown` step halts subsequent steps (`not_attempted`) and maps the journal record to `OutcomeUnknown`.
+- **M3-I6 (`documented`, `enforced`):** Any `timed_out` or `outcome_unknown` step, OR any `failed`/budget-exhausted step after an earlier step mutated Home Assistant (`confirmed` or `accepted`), halts subsequent steps (`not_attempted`) and maps the journal record to `OutcomeUnknown` (`classify_control_batch_status`), matching `ha_edit` partial-write semantics.
 
 **Transition Table:**
 
@@ -133,7 +133,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 | Step `Waiting` | `result id=2 success=true` & (`!want_wait \|\| sub_failed`) | Step `accepted` | No waiter needed or subscribe failed | Returns `outcome="accepted"` |
 | Step `Waiting` | `event id=1` confirms all targets match `expected_state` & `call_accepted` | Step `confirmed` | `call_accepted && want_wait` | Returns `outcome="confirmed"` |
 | Step `Waiting` | `wait_deadline` expires or WS closes | `timed_out` / `accepted` / `outcome_unknown` | Depends on `call_accepted` and `want_wait` | Aborts WS via `defer conn.abort()` |
-| `JournalFinish` | All steps processed | `OutcomeUnknown` / `Failed` / `Accepted` / `Confirmed` | Precedence: `unknown_any -> OutcomeUnknown`, `failed_any -> Failed`, `accepted_only -> Accepted`, else `Confirmed` | Calls `finish_intent` (see known gap `CAND-13` below) |
+| `JournalFinish` | All steps processed | `OutcomeUnknown` / `Failed` / `Accepted` / `Confirmed` | `classify_control_batch_status`: `(unknown_any \|\| (mutated_any && failed_any)) -> OutcomeUnknown`, `failed_any -> Failed`, `accepted_only -> Accepted`, else `Confirmed` | Calls `finish_intent` |
 
 ---
 
@@ -268,7 +268,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 - **M8-I1 (`documented`, `enforced`):** Every `/mcp*` request passes `validate_http_request_headers`, exact `Host` allowlist (ignoring `X-Forwarded-*`), `Origin` rejection, and constant-time SHA-256 bearer auth before touching any `mcp.http.Server`.
 - **M8-I2 (`enforced`, formally proved in `policy_verify.blood`):** 432/432 exhaustive policy proofs verify `ReadOnly`, RO bearer, `/mcp/ro`, and `/mcp/rw` isolation ceilings.
 - **M8-I3 (`enforced`):** Sessions created under one `AuthProfile` cannot be used under another `AuthProfile`.
-- **M8-I4 (`documented`):** `srv_slot` mutex is never held across Lua execution or HA network I/O (`Phase2Unlocked`).
+- **M8-I4 (`documented`, `enforced`):** `srv_slot` mutex is never held across Lua execution or HA network I/O (`Phase2Unlocked`). In `Phase3Locked`, `dispatch_mcp_unlocked` inspects `srv.reply_tool(sid, tool_res)`: `.Unknown` (session evicted by `evict_expired` or closed by `DELETE` mid-call) returns HTTP `404` JSON and `.Cancelled` calls `finish_stream(sid)` and returns HTTP `409` JSON instead of letting `finish_http_response` emit an empty `200 text/event-stream` body.
 
 **Transition Table:**
 
@@ -281,13 +281,11 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 | `Auth` | Missing/invalid bearer or route ceiling denied | `401` / `403` | Constant-time SHA-256 `authorize_request` | `WWW-Authenticate: Bearer` on 401 |
 | `Phase1Locked` | Fast MCP method or `events/*` | Finished `http.Response` | Non-tool event | Finishes response and releases `srv_slot` |
 | `Phase1Locked` | `.CallTool { call }` | `Phase2Unlocked` | Moves `(response, call, stream_id)` out | Releases `srv_slot` |
-| `Phase2Unlocked` | `handle_tool_call` completes | `Phase3Locked` | Unlocked across Lua/HA I/O | Re-acquires `srv_slot`, calls `reply_tool` + `finish_http_response` |
+| `Phase3Locked` | Re-acquire `srv_slot` | Finished `http.Response` | Inspects `srv.reply_tool`: `.Queued` -> `finish_http_response`; `.Unknown` -> HTTP `404` JSON; `.Cancelled` -> `finish_stream` + HTTP `409` JSON | Prevents empty `200 text/event-stream` on mid-flight eviction/DELETE/cancel |
 | `ReactorTick` | `now_ns >= last_evict_ns + 1s` | Evicts expired sessions | `ServerTicker.on_tick` | Calls `evict_expired(now_ns)` on all 3 servers |
 
 ---
 
-## 3. Known Gaps and Unproven Items
+## 3. Remaining Coverage Gaps
 
-- **Deferred (`product-ambiguity` / `contract-breaking`, `CAND-13`):** In `hamulti.execute_ha_control`, if step 0 of a multi-step idempotent batch mutates Home Assistant (`confirmed` or `accepted`) and step 1 fails cleanly (`failed`) or exhausts the 25s batch wait budget, the batch journal record currently finalizes as `JournalStatus.Failed` rather than `JournalStatus.OutcomeUnknown` (allowing FIFO eviction and returning `REPLAYED_FAILED_OPERATION` instead of `OUTCOME_UNKNOWN` on replay). Changing this alters the existing `ha_control` batch error/replay contract and is deferred for explicit product decision.
-- **Unproven External Package Behavior (Machine 8):** `hamulti.dispatch_mcp_unlocked` releases `srv_slot` during `Phase2Unlocked` (up to 25s+) and discards the return value of `srv.reply_tool(sid, tool_res)` in `Phase3Locked` before calling `srv.finish_http_response(pending_resp)`. Because `HA_MULTI_SESSION_TTL_SECS` can be set as low as 1s and a client can send `DELETE /mcp` mid-call, `ServerTicker.evict_expired` or `DELETE` can interleave with `Phase2Unlocked`. Behavior inside the external `mcp.http` Blood registry package (`evict_expired` vs in-flight `stream_id`) is not in this repository and remains `unproven`.
-- **Uninspected Lower-Impact Machines:** Machines 9 through 17 in Section 1 were inventoried and verified where they interact with Machines 1 through 8, but were not exhaustively modeled independently.
+- **Uninspected Lower-Impact Machines:** Machines 9 through 17 in Section 1 were inventoried and verified where they interact with Machines 1 through 8, but were not exhaustively modeled independently. All high-impact findings from Machines 1 through 8 (including `CAND-13` partial batch failure classification and Machine 8 mid-flight session eviction/deletion) are fixed and covered by unit and container integration tests.

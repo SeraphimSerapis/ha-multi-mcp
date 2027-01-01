@@ -61,6 +61,9 @@ DEFAULT_DASHBOARD = {"title": "Home", "views": [{"title": "Main", "cards": [{"ty
 SERVICE_CALLS = []
 FAILED_AUTH_CALLS = 0
 SUBSCRIBERS = []  # list of (writer, sub_id)
+HOLD_CHECK_ARMED = False
+HOLD_CHECK_ENTERED = None
+HOLD_CHECK_RELEASE = None
 
 def ws_frame_text(payload_str: str) -> bytes:
     b = payload_str.encode("utf-8")
@@ -305,6 +308,33 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         await writer.drain()
         writer.close()
         return
+    if path == "/__mock/hold_check/arm" and method == "POST":
+        global HOLD_CHECK_ARMED, HOLD_CHECK_ENTERED, HOLD_CHECK_RELEASE
+        HOLD_CHECK_ARMED = True
+        HOLD_CHECK_ENTERED = asyncio.Event()
+        HOLD_CHECK_RELEASE = asyncio.Event()
+        out = b'{"ok":true}'
+        writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(out)}\r\nConnection: close\r\n\r\n".encode() + out)
+        await writer.drain()
+        writer.close()
+        return
+    if path == "/__mock/hold_check/wait_entered":
+        if HOLD_CHECK_ENTERED is not None:
+            await asyncio.wait_for(HOLD_CHECK_ENTERED.wait(), timeout=5.0)
+        out = b'{"entered":true}'
+        writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(out)}\r\nConnection: close\r\n\r\n".encode() + out)
+        await writer.drain()
+        writer.close()
+        return
+    if path == "/__mock/hold_check/release" and method == "POST":
+        HOLD_CHECK_ARMED = False
+        if HOLD_CHECK_RELEASE is not None:
+            HOLD_CHECK_RELEASE.set()
+        out = b'{"released":true}'
+        writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(out)}\r\nConnection: close\r\n\r\n".encode() + out)
+        await writer.drain()
+        writer.close()
+        return
 
     if headers.get("authorization") != f"Bearer {EXPECTED_TOKEN}":
         out = b"Unauthorized"
@@ -320,6 +350,12 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         ctype = "text/plain"
         out = f"2026-12-31 12:00:00 WARNING (MainThread) [test] Secret {CANARY}\n".encode()
     elif path == "/api/config/core/check_config":
+        if HOLD_CHECK_ARMED and HOLD_CHECK_ENTERED is not None and HOLD_CHECK_RELEASE is not None:
+            HOLD_CHECK_ENTERED.set()
+            try:
+                await asyncio.wait_for(HOLD_CHECK_RELEASE.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
         out = b'{"result":"valid","errors":null}'
     elif path.startswith("/api/config/automation/config/"):
         aid = path.split("/")[-1]
@@ -816,5 +852,55 @@ assert st_full == 200 and '"ha_sdk"' in full_raw and '"ha_edit"' not in full_raw
 st_ro, ro_raw = rpc(RO_BASE, "/mcp/ro", ro_tok, "tools/list", {})
 assert st_ro == 200 and '"ha_sdk"' in ro_raw and '"ha_read"' in ro_raw, (st_ro, ro_raw)
 print("PASS 6: HA_MULTI_MODE=ro refuses /mcp/rw (403) and strips write tools from /mcp even with RW token")
+
+# 7. M8: Mid-flight DELETE /mcp on a legacy 2025-11-25 session while Phase 2 is unlocked MUST return HTTP 404 JSON (never empty 200 SSE)!
+import threading
+def legacy_req(method, path, body_obj=None, extra_hdrs=None):
+    data = json.dumps(body_obj).encode() if body_obj is not None else None
+    hdrs = {"Authorization": f"Bearer {ro_tok}", "Accept": "application/json, text/event-stream"}
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    if extra_hdrs:
+        hdrs.update(extra_hdrs)
+    req = urllib.request.Request(RW_BASE + path, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, dict(r.headers), r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read().decode("utf-8", "replace")
+
+st_init, hdrs_init, _ = legacy_req("POST", "/mcp/ro", {
+    "jsonrpc": "2.0", "id": 100, "method": "initialize",
+    "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "m8-test", "version": "1.0"}},
+})
+m8_sid = hdrs_init.get("Mcp-Session-Id") or hdrs_init.get("mcp-session-id")
+assert st_init == 200 and m8_sid, (st_init, hdrs_init)
+st_n, _, _ = legacy_req("POST", "/mcp/ro", {"jsonrpc": "2.0", "method": "notifications/initialized"}, {
+    "Mcp-Session-Id": m8_sid, "MCP-Protocol-Version": "2025-11-25",
+})
+assert st_n == 202, st_n
+
+urllib.request.urlopen(urllib.request.Request(MOCK_BASE + "/__mock/hold_check/arm", data=b"", method="POST"))
+inflight_res = {}
+def run_slow_tool():
+    st_t, hdrs_t, body_t = legacy_req("POST", "/mcp/ro", {
+        "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+        "params": {"name": "ha_read", "arguments": {"site": "home", "code": "return ha.config.check()"}},
+    }, {"Mcp-Session-Id": m8_sid, "MCP-Protocol-Version": "2025-11-25"})
+    inflight_res["status"] = st_t
+    inflight_res["body"] = body_t
+
+t_m8 = threading.Thread(target=run_slow_tool)
+t_m8.start()
+urllib.request.urlopen(MOCK_BASE + "/__mock/hold_check/wait_entered", timeout=5)
+st_del, _, _ = legacy_req("DELETE", "/mcp/ro", None, {"Mcp-Session-Id": m8_sid, "MCP-Protocol-Version": "2025-11-25"})
+assert st_del in (200, 202, 204), st_del
+urllib.request.urlopen(urllib.request.Request(MOCK_BASE + "/__mock/hold_check/release", data=b"", method="POST"))
+t_m8.join(timeout=10)
+assert not t_m8.is_alive(), "M8 in-flight tool thread hung!"
+assert inflight_res.get("status") == 404 and "expired or closed" in inflight_res.get("body", ""), inflight_res
+with urllib.request.urlopen(RW_BASE + "/healthz", timeout=5) as hr:
+    assert hr.status == 200
+print("PASS 7: M8 mid-flight DELETE /mcp returns clean HTTP 404 JSON instead of empty 200 SSE")
 print("ALL E2E MOCK-HA TESTS PASSED")
 PY

@@ -512,9 +512,21 @@ priv fn dispatch_mcp_unlocked(
                 .None => mcp.Tool.Result.error("Missing tool call"),
             }
             // Phase 3: short lock — attach tool result and finalize HTTP response.
+            // If the session expired (`evict_expired`) or was closed (`DELETE`) or cancelled while
+            // Phase 2 ran unlocked, `reply_tool` returns `.Unknown` or `.Cancelled`; return an
+            // explicit JSON error instead of letting `finish_http_response` emit an empty 200 SSE body.
             std.sync.Shared.with_mutex<mcp.http.Server, http.Response>(srv_slot) { mut srv =>
                 if stream_id_opt is .Some(sid) {
-                    let _ = srv.reply_tool(sid, move tool_res)
+                    let st = srv.reply_tool(sid, move tool_res)
+                    if st == .Unknown {
+                        return http.Response.text(404u16, "{\"error\":\"MCP session expired or closed while tool call was in flight\"}")
+                            .with_content_type("application/json")
+                    }
+                    if st == .Cancelled {
+                        let _ = srv.finish_stream(sid)
+                        return http.Response.text(409u16, "{\"error\":\"MCP tool call was cancelled while in flight\"}")
+                            .with_content_type("application/json")
+                    }
                 }
                 srv.finish_http_response(move pending_resp)
             }
