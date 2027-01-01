@@ -85,7 +85,21 @@ pub fn authorize_request(cfg: AuthConfig, route_kind: u32, bearer: str) -> Optio
     .None
 }
 
-// Stable non-secret principal label persisted in journal / doc handles (never stores raw bearer token).
+// Stable non-secret principal label derived from credential identity (never stores raw bearer token).
+// Ensures retries with the same RW credential across /mcp and /mcp/rw share one idempotency scope.
+pub fn principal_label_for_auth(cfg: AuthConfig, profile: AuthProfile) -> str {
+    let tok = match profile {
+        .RwOnly | .Full => if !cfg.rw_token.is_empty() { cfg.rw_token } else { cfg.ro_token },
+        .Ro => if !cfg.ro_token.is_empty() { cfg.ro_token } else { cfg.rw_token },
+    }
+    if tok.is_empty() {
+        return principal_label_for_profile(profile)
+    }
+    let hex = sha256_hex("principal:${tok}")
+    "cred:${hex[0..16]}"
+}
+
+// Route-profile label fallback (used when no credential hash is present).
 pub fn principal_label_for_profile(profile: AuthProfile) -> str {
     match profile {
         .Ro => "profile:ro",
@@ -148,4 +162,6 @@ test "auth enforces mode ceiling, distinct tokens, route separation, and tool ma
     assert tool_allowed_for_profile(.RwOnly, "ha_control")
     assert tool_allowed_for_profile(.RwOnly, "ha_edit")
     assert tool_allowed_for_profile(.Full, "ha_edit")
+    assert principal_label_for_auth(rw_cfg, .RwOnly) == principal_label_for_auth(rw_cfg, .Full)
+    assert principal_label_for_auth(rw_cfg, .RwOnly) != principal_label_for_auth(rw_cfg, .Ro)
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import glob
 import hashlib
+import os
 import threading
 from pathlib import Path
 from unittest.mock import patch
@@ -1089,6 +1090,314 @@ async def test_cancellation_during_prepare_waits_and_rolls_back(
         await patch_task
 
     assert target.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize(
+    "new_snippet",
+    [
+        "logger:\n  default: info\npyscript:\n  allow_all_imports: true",
+        "logger:\n  default: info\ndownloader:\n  download_dir: downloads",
+        (
+            "homeassistant:\n  packages: !include_dir_named packages\n"
+            "  allowlist_external_dirs:\n    - /etc"
+        ),
+        (
+            "homeassistant:\n  packages: !include_dir_named packages\n"
+            "  allowlist_external_urls:\n    - https://example.com"
+        ),
+        (
+            "homeassistant:\n  packages: !include_dir_named packages\n"
+            "  auth_mfa_modules:\n    - type: totp"
+        ),
+        "logger:\n  default: info\npanel_custom:\n  - name: evil\n    module_url: /local/x.js",
+        "logger:\n  default: info\nfrontend:\n  extra_module_url:\n    - /local/evil.js",
+        "logger:\n  default: info\nfrontend:\n  extra_html_url:\n    - /local/evil.html",
+        "logger:\n  default: info\nfrontend:\n  extra_html_url_es5:\n    - /local/evil.html",
+    ],
+)
+async def test_extended_dangerous_yaml_keys_blocked(
+    config_dir: Path,
+    new_snippet: str,
+) -> None:
+    """New dangerous keys (pyscript, allowlist_external_*, auth_mfa_modules, frontend URLs) fail."""
+    target = config_dir / "configuration.yaml"
+    before_bytes = target.read_bytes()
+    read_res = read_yaml_file(config_dir, "configuration.yaml", allow_file_edits=True)
+    hass = FakeHass(config_dir)
+
+    old_snippet = (
+        "homeassistant:\n  packages: !include_dir_named packages"
+        if new_snippet.startswith("homeassistant:")
+        else "logger:\n  default: info"
+    )
+    with pytest.raises(YamlStoreError) as exc_info:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "configuration.yaml",
+            read_res.revision,
+            [YamlEdit(old=old_snippet, new=new_snippet)],
+            config_checker=_ok_checker,
+        )
+    assert exc_info.value.code == "dangerous_key"
+    assert target.read_bytes() == before_bytes
+
+
+@pytest.mark.parametrize(
+    ("service_key", "service_value"),
+    [
+        ("service", "shell_command.wipe"),
+        ("action", "homeassistant.stop"),
+        ("perform_action", "hassio.host_reboot"),
+        ("service_template", "pyscript.run_script"),
+        ("service", "python_script.eval_code"),
+        ("action", "downloader.download_file"),
+        ("service", "recorder.purge"),
+        ("action", "scene.create"),
+    ],
+)
+async def test_denied_services_blocked_in_patched_yaml(
+    config_dir: Path,
+    service_key: str,
+    service_value: str,
+) -> None:
+    """Patched YAML introducing denied service targets is rejected; benign services pass."""
+    target = config_dir / "packages/lighting.yml"
+    before_bytes = target.read_bytes()
+    read_res = read_yaml_file(config_dir, "packages/lighting.yml", allow_file_edits=True)
+    hass = FakeHass(config_dir)
+
+    with pytest.raises(YamlStoreError) as exc_info:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "packages/lighting.yml",
+            read_res.revision,
+            [
+                YamlEdit(
+                    old="input_boolean:\n  night_mode:\n    name: Night Mode",
+                    new=(
+                        "input_boolean:\n  night_mode:\n    name: Night Mode\n"
+                        "automation:\n"
+                        "  - alias: Bad\n"
+                        "    actions:\n"
+                        f"      - {service_key}: {service_value}"
+                    ),
+                )
+            ],
+            config_checker=_ok_checker,
+        )
+    assert exc_info.value.code == "dangerous_key"
+    assert service_value in exc_info.value.message
+    assert target.read_bytes() == before_bytes
+
+
+async def test_benign_service_allowed_in_patched_yaml(config_dir: Path) -> None:
+    """Non-denied service references in patched YAML are allowed."""
+    read_res = read_yaml_file(config_dir, "packages/lighting.yml", allow_file_edits=True)
+    hass = FakeHass(config_dir)
+
+    patch_res = await async_patch_yaml_file(
+        hass.as_hass(),
+        config_dir,
+        "packages/lighting.yml",
+        read_res.revision,
+        [
+            YamlEdit(
+                old="input_boolean:\n  night_mode:\n    name: Night Mode",
+                new=(
+                    "input_boolean:\n  night_mode:\n    name: Night Mode\n"
+                    "automation:\n"
+                    "  - alias: Good\n"
+                    "    actions:\n"
+                    "      - action: light.turn_on"
+                ),
+            )
+        ],
+        config_checker=_ok_checker,
+    )
+    assert patch_res.config_check_ok is True
+
+
+async def test_guarded_tags_inside_sequences_allow_sibling_insert_but_block_mutation(
+    config_dir: Path,
+) -> None:
+    """Inserting a list item above !secret succeeds; adding/modifying/removing !secret fails."""
+    target = config_dir / "rest_items.yaml"
+    original = (
+        "items:\n"
+        "  - name: first\n"
+        "    token: !secret api_token\n"
+        "    extra: !include sensors.yaml\n"
+    )
+    target.write_text(original, encoding="utf-8")
+    hass = FakeHass(config_dir)
+
+    # 1. Insert a sibling list item ABOVE the item holding !secret and !include -> succeeds.
+    read_res = read_yaml_file(config_dir, "rest_items.yaml", allow_file_edits=True)
+    inserted = (
+        "items:\n"
+        "  - name: inserted_above\n"
+        "    enabled: true\n"
+        "  - name: first\n"
+        "    token: !secret api_token\n"
+        "    extra: !include sensors.yaml\n"
+    )
+    patch_res = await async_patch_yaml_file(
+        hass.as_hass(),
+        config_dir,
+        "rest_items.yaml",
+        read_res.revision,
+        [YamlEdit(old=original, new=inserted)],
+        config_checker=_ok_checker,
+    )
+    assert patch_res.config_check_ok is True
+    assert target.read_text(encoding="utf-8") == inserted
+
+    # 2. Modifying the !secret value inside the list -> blocked.
+    read_after = read_yaml_file(config_dir, "rest_items.yaml", allow_file_edits=True)
+    with pytest.raises(YamlStoreError) as mod_exc:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "rest_items.yaml",
+            read_after.revision,
+            [YamlEdit(old="token: !secret api_token", new="token: !secret other_token")],
+            config_checker=_ok_checker,
+        )
+    assert mod_exc.value.code == "dangerous_key"
+
+    # 3. Removing the !secret item from the list -> blocked.
+    with pytest.raises(YamlStoreError) as rm_exc:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "rest_items.yaml",
+            read_after.revision,
+            [YamlEdit(old="    token: !secret api_token\n", new="")],
+            config_checker=_ok_checker,
+        )
+    assert rm_exc.value.code == "dangerous_key"
+
+    # 4. Adding a duplicate/new !secret item to the list -> blocked.
+    with pytest.raises(YamlStoreError) as add_exc:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "rest_items.yaml",
+            read_after.revision,
+            [
+                YamlEdit(
+                    old="  - name: inserted_above\n    enabled: true",
+                    new="  - name: inserted_above\n    token: !secret api_token",
+                )
+            ],
+            config_checker=_ok_checker,
+        )
+    assert add_exc.value.code == "dangerous_key"
+    assert target.read_text(encoding="utf-8") == inserted
+
+
+async def test_external_modification_detected_right_before_replace(
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """External write right before os.replace fails with revision_mismatch and cleans up tmp."""
+    target = config_dir / "sensors.yaml"
+    read_res = read_yaml_file(config_dir, "sensors.yaml", allow_file_edits=True)
+    hass = FakeHass(config_dir)
+    external_bytes = b"- platform: external_race_before_replace\n"
+
+    real_chmod = os.chmod
+
+    def _clobber_right_before_replace(path: str | Path, mode: int) -> None:
+        real_chmod(path, mode)
+        if Path(path).name.startswith(".sensors.yaml.tmp."):
+            target.write_bytes(external_bytes)
+
+    monkeypatch.setattr(os, "chmod", _clobber_right_before_replace)
+
+    with pytest.raises(YamlStoreError) as exc_info:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "sensors.yaml",
+            read_res.revision,
+            [YamlEdit(old="demo:", new="demo_raced:")],
+            config_checker=_ok_checker,
+        )
+    assert exc_info.value.code == "revision_mismatch"
+    assert target.read_bytes() == external_bytes
+    assert _glob_paths(config_dir, ".sensors.yaml.tmp.*") == []
+
+
+async def test_external_modification_detected_right_before_rollback_replace(
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """External write right before rollback os.replace returns rollback_conflict and cleans tmp."""
+    target = config_dir / "sensors.yaml"
+    read_res = read_yaml_file(config_dir, "sensors.yaml", allow_file_edits=True)
+    hass = FakeHass(config_dir)
+    external_bytes = b"- platform: external_race_before_rollback\n"
+
+    in_rollback = False
+    real_chmod = os.chmod
+
+    def _clobber_during_rollback_tmp(path: str | Path, mode: int) -> None:
+        real_chmod(path, mode)
+        if in_rollback and Path(path).name.startswith(".sensors.yaml.tmp."):
+            target.write_bytes(external_bytes)
+
+    async def _failing_checker(_hass_arg: HomeAssistant) -> str | None:
+        nonlocal in_rollback
+        in_rollback = True
+        return "Simulated config failure"
+
+    monkeypatch.setattr(os, "chmod", _clobber_during_rollback_tmp)
+
+    with pytest.raises(YamlStoreError) as exc_info:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "sensors.yaml",
+            read_res.revision,
+            [YamlEdit(old="demo:", new="demo_bad_rb:")],
+            config_checker=_failing_checker,
+        )
+    assert exc_info.value.code == "rollback_conflict"
+    assert target.read_bytes() == external_bytes
+    assert _glob_paths(config_dir, ".sensors.yaml.tmp.*") == []
+
+
+async def test_external_modification_detected_after_passing_config_check(
+    config_dir: Path,
+) -> None:
+    """External write during a passing config check raises external_modification without clobber."""
+    target = config_dir / "sensors.yaml"
+    read_res = read_yaml_file(config_dir, "sensors.yaml", allow_file_edits=True)
+    hass = FakeHass(config_dir)
+    external_bytes = b"- platform: human_edit_during_ok_check\n"
+
+    async def _passing_checker_with_external_write(_hass_arg: HomeAssistant) -> str | None:
+        target.write_bytes(external_bytes)
+        return None
+
+    with pytest.raises(YamlStoreError) as exc_info:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "sensors.yaml",
+            read_res.revision,
+            [YamlEdit(old="demo:", new="demo_ok_raced:")],
+            config_checker=_passing_checker_with_external_write,
+        )
+    assert exc_info.value.code == "external_modification"
+    assert target.read_bytes() == external_bytes
+
+
+def _glob_paths(directory: Path, pattern: str) -> list[Path]:
+    return list(directory.glob(pattern))
 
 
 async def _ok_checker(hass: HomeAssistant) -> str | None:

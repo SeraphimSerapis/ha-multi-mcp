@@ -38,9 +38,44 @@ DANGEROUS_YAML_KEYS: frozenset[str] = frozenset(
         "shell_command",
         "command_line",
         "python_script",
+        "pyscript",
+        "downloader",
         "rest_command",
         "http",
         "auth_providers",
+        "auth_mfa_modules",
+        "allowlist_external_dirs",
+        "allowlist_external_urls",
+        "panel_custom",
+        "extra_module_url",
+        "extra_html_url",
+        "extra_html_url_es5",
+    }
+)
+
+# Service domains and exact domain.service targets rejected in patched YAML.
+DENIED_YAML_SERVICE_DOMAINS: frozenset[str] = frozenset(
+    {
+        "shell_command",
+        "python_script",
+        "pyscript",
+        "downloader",
+    }
+)
+DENIED_YAML_SERVICES: frozenset[str] = frozenset(
+    {
+        "hassio.host_reboot",
+        "hassio.host_shutdown",
+        "hassio.addon_stdin",
+        "hassio.restore_full",
+        "hassio.restore_partial",
+        "homeassistant.stop",
+        "homeassistant.restart",
+        "recorder.purge",
+        "recorder.purge_entities",
+        "group.set",
+        "group.remove",
+        "scene.create",
     }
 )
 

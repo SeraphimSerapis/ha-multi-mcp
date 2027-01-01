@@ -12,8 +12,9 @@ import os
 import re
 import stat
 import tempfile
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,8 @@ from .const import (
     ALLOWED_YAML_EXTENSIONS,
     BACKUP_DIR_NAME,
     DANGEROUS_YAML_KEYS,
+    DENIED_YAML_SERVICE_DOMAINS,
+    DENIED_YAML_SERVICES,
     HARD_BLOCKED_FILENAMES,
     MAX_BACKUPS_PER_FILE,
     MAX_LOG_LINE_BYTES,
@@ -49,6 +52,15 @@ HA_YAML_TAGS: tuple[str, ...] = (
 )
 
 MAX_YAML_NODES = 20_000
+
+_YAML_SERVICE_KEYS: frozenset[str] = frozenset(
+    {
+        "service",
+        "action",
+        "perform_action",
+        "service_template",
+    }
+)
 
 _VOLUPTUOUS_GOT_RE = re.compile(r"\bgot\s+.*", re.IGNORECASE)
 
@@ -261,12 +273,108 @@ def _parse_ha_yaml(text: str, *, reject_duplicate_keys: bool = False) -> tuple[A
         loader.dispose()
 
 
-def _extract_dangerous_snapshot(doc: Any) -> dict[tuple[str, ...], Any]:
+@dataclass(slots=True)
+class _SecuritySnapshot:
+    """Snapshot of blocked dangerous keys and sequence-normalized guarded HA tags."""
+
+    dangerous_keys: dict[tuple[str, ...], Any] = field(default_factory=dict)
+    guarded_tags: Counter[tuple[tuple[str, ...], str, str, Any]] = field(
+        default_factory=Counter
+    )
+
+
+def _freeze_for_counter(
+    obj: Any,
+    *,
+    visiting: set[int],
+    budget: _WalkBudget,
+) -> Any:
+    """Convert a YAML value into a deterministic, hashable representation within budget."""
+    budget.consume()
+    if obj is None:
+        return ("none",)
+    if isinstance(obj, bool):
+        return ("bool", obj)
+    if isinstance(obj, int):
+        return ("int", obj)
+    if isinstance(obj, float):
+        return ("float", repr(obj))
+    if isinstance(obj, str):
+        return ("str", obj)
+    if isinstance(obj, bytes):
+        return ("bytes", obj)
+
+    if isinstance(obj, _YamlTagValue):
+        obj_id = id(obj)
+        if obj_id in visiting:
+            raise YamlStoreError("invalid_yaml", "Cyclic YAML references are not allowed")
+        visiting.add(obj_id)
+        try:
+            return (
+                "tag",
+                obj.tag.lower(),
+                obj.is_mapping,
+                _freeze_for_counter(obj.value, visiting=visiting, budget=budget),
+            )
+        finally:
+            visiting.discard(obj_id)
+
+    if isinstance(obj, Mapping):
+        obj_id = id(obj)
+        if obj_id in visiting:
+            raise YamlStoreError("invalid_yaml", "Cyclic YAML references are not allowed")
+        visiting.add(obj_id)
+        try:
+            frozen_items = [
+                (
+                    _freeze_for_counter(k, visiting=visiting, budget=budget),
+                    _freeze_for_counter(v, visiting=visiting, budget=budget),
+                )
+                for k, v in obj.items()
+            ]
+            return ("map", tuple(sorted(frozen_items, key=repr)))
+        finally:
+            visiting.discard(obj_id)
+
+    if isinstance(obj, (list, tuple)):
+        obj_id = id(obj)
+        if obj_id in visiting:
+            raise YamlStoreError("invalid_yaml", "Cyclic YAML references are not allowed")
+        visiting.add(obj_id)
+        try:
+            kind = "list" if isinstance(obj, list) else "tuple"
+            return (
+                kind,
+                tuple(
+                    _freeze_for_counter(item, visiting=visiting, budget=budget) for item in obj
+                ),
+            )
+        finally:
+            visiting.discard(obj_id)
+
+    if isinstance(obj, (set, frozenset)):
+        obj_id = id(obj)
+        if obj_id in visiting:
+            raise YamlStoreError("invalid_yaml", "Cyclic YAML references are not allowed")
+        visiting.add(obj_id)
+        try:
+            frozen_members = [
+                _freeze_for_counter(item, visiting=visiting, budget=budget) for item in obj
+            ]
+            return ("set", tuple(sorted(frozen_members, key=repr)))
+        finally:
+            visiting.discard(obj_id)
+
+    return (type(obj).__qualname__, repr(obj))
+
+
+def _extract_dangerous_snapshot(doc: Any) -> _SecuritySnapshot:
     """Recursively extract all blocked dangerous keys and guarded HA tags everywhere."""
-    snapshot: dict[tuple[str, ...], Any] = {}
+    snapshot = _SecuritySnapshot()
     _walk_dangerous_node(
         doc,
         path=(),
+        norm_path=(),
         snapshot=snapshot,
         visiting=set(),
         budget=_WalkBudget(),
@@ -278,7 +386,8 @@ def _walk_dangerous_node(
     node: Any,
     *,
     path: tuple[str, ...],
-    snapshot: dict[tuple[str, ...], Any],
+    norm_path: tuple[str, ...],
+    snapshot: _SecuritySnapshot,
     visiting: set[int],
     budget: _WalkBudget,
 ) -> None:
@@ -286,7 +395,8 @@ def _walk_dangerous_node(
     budget.consume()
     if isinstance(node, _YamlTagValue):
         if _is_guarded_tag(node):
-            snapshot[(*path, f"tag:{node.tag.lower()}")] = node
+            frozen = _freeze_for_counter(node, visiting=visiting, budget=budget)
+            snapshot.guarded_tags[(norm_path, "tag", node.tag.lower(), frozen)] += 1
         if node.is_mapping and isinstance(node.value, tuple):
             node_id = id(node)
             if node_id in visiting:
@@ -298,6 +408,7 @@ def _walk_dangerous_node(
                         key,
                         value,
                         path=path,
+                        norm_path=norm_path,
                         snapshot=snapshot,
                         visiting=visiting,
                         budget=budget,
@@ -314,6 +425,7 @@ def _walk_dangerous_node(
                     _walk_dangerous_node(
                         item,
                         path=(*path, f"[{idx}]"),
+                        norm_path=(*norm_path, "[*]"),
                         snapshot=snapshot,
                         visiting=visiting,
                         budget=budget,
@@ -333,6 +445,7 @@ def _walk_dangerous_node(
                     key,
                     value,
                     path=path,
+                    norm_path=norm_path,
                     snapshot=snapshot,
                     visiting=visiting,
                     budget=budget,
@@ -351,6 +464,7 @@ def _walk_dangerous_node(
                 _walk_dangerous_node(
                     item,
                     path=(*path, f"[{idx}]"),
+                    norm_path=(*norm_path, "[*]"),
                     snapshot=snapshot,
                     visiting=visiting,
                     budget=budget,
@@ -364,6 +478,7 @@ def _walk_dangerous_node(
             _walk_dangerous_node(
                 item,
                 path=(*path, f"set[{idx}]"),
+                norm_path=(*norm_path, "set[*]"),
                 snapshot=snapshot,
                 visiting=visiting,
                 budget=budget,
@@ -375,7 +490,8 @@ def _walk_mapping_entry(
     value: Any,
     *,
     path: tuple[str, ...],
-    snapshot: dict[tuple[str, ...], Any],
+    norm_path: tuple[str, ...],
+    snapshot: _SecuritySnapshot,
     visiting: set[int],
     budget: _WalkBudget,
 ) -> None:
@@ -384,34 +500,155 @@ def _walk_mapping_entry(
     key_label = str(key)
     base_key = _normalize_domain_key(key)
     child_path = (*path, f"key:{key_label}")
+    child_norm_path = (*norm_path, f"key:{key_label}")
 
     if _is_guarded_tag(key):
-        snapshot[(*child_path, f"tag_key:{key.tag.lower()}")] = key
+        frozen_key = _freeze_for_counter(key, visiting=visiting, budget=budget)
+        snapshot.guarded_tags[(child_norm_path, "tag_key", key.tag.lower(), frozen_key)] += 1
     elif isinstance(key, (_YamlTagValue, tuple)):
         _walk_dangerous_node(
             key,
             path=(*child_path, "key_node"),
+            norm_path=(*child_norm_path, "key_node"),
             snapshot=snapshot,
             visiting=visiting,
             budget=budget,
         )
 
     if base_key in DANGEROUS_YAML_KEYS:
-        snapshot[(*child_path, "dangerous")] = value
+        snapshot.dangerous_keys[(*child_path, "dangerous")] = value
 
     _walk_dangerous_node(
         value,
         path=child_path,
+        norm_path=child_norm_path,
         snapshot=snapshot,
         visiting=visiting,
         budget=budget,
     )
 
 
+def _format_path_segments(segments: tuple[str, ...]) -> str:
+    """Format internal path segments into a readable YAML key path."""
+    parts = [segment.removeprefix("key:") for segment in segments]
+    return ".".join(parts) if parts else "<root>"
+
+
 def _format_snapshot_label(key_path: tuple[str, ...]) -> str:
     """Format an internal snapshot path into a readable YAML key path."""
-    parts = [segment.removeprefix("key:") for segment in key_path[:-1]]
-    return ".".join(parts) if parts else "<root>"
+    return _format_path_segments(key_path[:-1])
+
+
+def _match_denied_service(value: str) -> str | None:
+    """Return normalized service name if scalar matches a denied domain or exact service."""
+    candidate = value.strip().lower()
+    if not candidate:
+        return None
+    if candidate in DENIED_YAML_SERVICES:
+        return candidate
+    domain, sep, _service = candidate.partition(".")
+    if sep and domain in DENIED_YAML_SERVICE_DOMAINS:
+        return candidate
+    return None
+
+
+def _check_denied_services(doc: Any) -> None:
+    """Walk the patched YAML AST within budget and reject denied service targets."""
+    _walk_denied_services(doc, path=(), visiting=set(), budget=_WalkBudget())
+
+
+def _walk_denied_services(
+    node: Any,
+    *,
+    path: tuple[str, ...],
+    visiting: set[int],
+    budget: _WalkBudget,
+) -> None:
+    """Recursively reject denied service strings under service/action keys."""
+    budget.consume()
+    if isinstance(node, _YamlTagValue):
+        if node.is_mapping and isinstance(node.value, tuple):
+            node_id = id(node)
+            if node_id in visiting:
+                raise YamlStoreError("invalid_yaml", "Cyclic YAML references are not allowed")
+            visiting.add(node_id)
+            try:
+                for key, value in node.value:
+                    _check_service_mapping_entry(
+                        key, value, path=path, visiting=visiting, budget=budget
+                    )
+            finally:
+                visiting.discard(node_id)
+        elif isinstance(node.value, tuple):
+            node_id = id(node)
+            if node_id in visiting:
+                raise YamlStoreError("invalid_yaml", "Cyclic YAML references are not allowed")
+            visiting.add(node_id)
+            try:
+                for idx, item in enumerate(node.value):
+                    _walk_denied_services(
+                        item, path=(*path, f"[{idx}]"), visiting=visiting, budget=budget
+                    )
+            finally:
+                visiting.discard(node_id)
+        return
+
+    if isinstance(node, Mapping):
+        node_id = id(node)
+        if node_id in visiting:
+            raise YamlStoreError("invalid_yaml", "Cyclic YAML references are not allowed")
+        visiting.add(node_id)
+        try:
+            for key, value in node.items():
+                _check_service_mapping_entry(
+                    key, value, path=path, visiting=visiting, budget=budget
+                )
+        finally:
+            visiting.discard(node_id)
+        return
+
+    if isinstance(node, (list, tuple)):
+        node_id = id(node)
+        if node_id in visiting:
+            raise YamlStoreError("invalid_yaml", "Cyclic YAML references are not allowed")
+        visiting.add(node_id)
+        try:
+            for idx, item in enumerate(node):
+                _walk_denied_services(
+                    item, path=(*path, f"[{idx}]"), visiting=visiting, budget=budget
+                )
+        finally:
+            visiting.discard(node_id)
+        return
+
+    if isinstance(node, (set, frozenset)):
+        for idx, item in enumerate(sorted(node, key=repr)):
+            _walk_denied_services(
+                item, path=(*path, f"set[{idx}]"), visiting=visiting, budget=budget
+            )
+
+
+def _check_service_mapping_entry(
+    key: Any,
+    value: Any,
+    *,
+    path: tuple[str, ...],
+    visiting: set[int],
+    budget: _WalkBudget,
+) -> None:
+    """Check one mapping entry for denied service references, then descend."""
+    budget.consume()
+    key_str = str(key)
+    child_path = (*path, f"key:{key_str}")
+    if key_str.strip().lower() in _YAML_SERVICE_KEYS and isinstance(value, str):
+        denied = _match_denied_service(value)
+        if denied is not None:
+            label = _format_path_segments(child_path)
+            raise YamlStoreError(
+                "dangerous_key",
+                f"Denied service '{denied}' at '{label}' is forbidden",
+            )
+    _walk_denied_services(value, path=child_path, visiting=visiting, budget=budget)
 
 
 def _check_dangerous_key_changes(
@@ -431,28 +668,36 @@ def _check_dangerous_key_changes(
     old_snapshot = _extract_dangerous_snapshot(old_doc)
     new_snapshot = _extract_dangerous_snapshot(new_doc)
 
-    for key_path in sorted(old_snapshot.keys() | new_snapshot.keys()):
+    old_keys = old_snapshot.dangerous_keys
+    new_keys = new_snapshot.dangerous_keys
+    for key_path in sorted(old_keys.keys() | new_keys.keys()):
         changed = (
-            key_path not in old_snapshot
-            or key_path not in new_snapshot
-            or old_snapshot[key_path] != new_snapshot[key_path]
+            key_path not in old_keys
+            or key_path not in new_keys
+            or old_keys[key_path] != new_keys[key_path]
         )
         if not changed:
             continue
 
         label = _format_snapshot_label(key_path)
-        leaf = key_path[-1]
-        if leaf == "dangerous":
-            raise YamlStoreError(
-                "dangerous_key",
-                f"Introducing or modifying blocked YAML key '{label}' is forbidden",
-            )
-        tag_name = leaf.split(":", 1)[1] if ":" in leaf else "tag"
         raise YamlStoreError(
             "dangerous_key",
-            f"Introducing, modifying, or removing blocked YAML tag '{tag_name}' at "
-            f"'{label}' is forbidden",
+            f"Introducing or modifying blocked YAML key '{label}' is forbidden",
         )
+
+    old_tags = old_snapshot.guarded_tags
+    new_tags = new_snapshot.guarded_tags
+    if old_tags != new_tags:
+        for tag_entry in sorted(old_tags.keys() | new_tags.keys(), key=repr):
+            if old_tags[tag_entry] == new_tags[tag_entry]:
+                continue
+            norm_path, _kind, tag_name, _frozen = tag_entry
+            label = _format_path_segments(norm_path)
+            raise YamlStoreError(
+                "dangerous_key",
+                f"Introducing, modifying, or removing blocked YAML tag '{tag_name}' at "
+                f"'{label}' is forbidden",
+            )
 
 
 def _check_relative_parts_allowed(parts: tuple[str, ...]) -> None:
@@ -769,8 +1014,13 @@ def _atomic_write_bytes(
     data: bytes,
     *,
     mode_override: int | None = None,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
-    """Write bytes atomically using temp file + fsync + os.replace."""
+    """Write bytes atomically using temp file + fsync + optional pre-replace check + os.replace.
+
+    Note: Without cooperating filesystem locks, arbitrary external writers still have a tiny
+    OS-level window between before_replace() and os.replace().
+    """
     mode = 0o644 if mode_override is None else mode_override
     if mode_override is None:
         try:
@@ -795,6 +1045,8 @@ def _atomic_write_bytes(
             os.fsync(tmp_file.fileno())
 
         os.chmod(tmp_path, mode)
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp_path, target_path)
         tmp_path = None
         _fsync_directory(target_path.parent)
@@ -898,11 +1150,45 @@ def _prepare_and_write_patch_sync(
         new_doc,
         new_duplicates=new_duplicates,
     )
+    _check_denied_services(new_doc)
 
     backup_rel_path = _create_and_prune_backup(
         config_dir, rel_posix, original_bytes, current_revision
     )
-    _atomic_write_bytes(target_path, patched_bytes)
+
+    def _verify_unchanged_before_replace() -> None:
+        try:
+            st = target_path.lstat()
+        except OSError as err:
+            raise YamlStoreError(
+                "revision_mismatch",
+                f"Target {rel_posix!r} changed before replace: {err}",
+            ) from err
+        if not stat.S_ISREG(st.st_mode):
+            raise YamlStoreError(
+                "revision_mismatch",
+                f"Target {rel_posix!r} is no longer a regular file before replace",
+            )
+        try:
+            latest_bytes = _read_bounded_bytes(target_path)
+        except YamlStoreError as err:
+            raise YamlStoreError(
+                "revision_mismatch",
+                f"Target {rel_posix!r} changed before replace: {err.message}",
+            ) from err
+        latest_revision = _compute_revision(latest_bytes)
+        if latest_revision != current_revision:
+            raise YamlStoreError(
+                "revision_mismatch",
+                f"Revision mismatch for {rel_posix!r} before replace: "
+                f"expected {current_revision!r}, current is {latest_revision!r}",
+            )
+
+    _atomic_write_bytes(
+        target_path,
+        patched_bytes,
+        before_replace=_verify_unchanged_before_replace,
+    )
     new_revision = _compute_revision(patched_bytes)
 
     return _PreparedPatch(
@@ -916,8 +1202,23 @@ def _prepare_and_write_patch_sync(
     )
 
 
-def _rollback_if_unchanged_sync(prepared: _PreparedPatch) -> None:
-    """Roll back target_path only if current on-disk bytes still match patched_bytes."""
+def _verify_rollback_target_unchanged(prepared: _PreparedPatch) -> None:
+    """Verify target_path is still a regular file matching prepared.new_revision."""
+    try:
+        st = prepared.target_path.lstat()
+    except OSError as err:
+        raise YamlStoreError(
+            "rollback_conflict",
+            f"Cannot verify {prepared.rel_path!r} before rollback ({err}); "
+            f"backup preserved at {prepared.backup_rel_path!r}",
+        ) from err
+    if not stat.S_ISREG(st.st_mode):
+        raise YamlStoreError(
+            "rollback_conflict",
+            f"{prepared.rel_path!r} is no longer a regular file before rollback; "
+            f"backup preserved at {prepared.backup_rel_path!r}",
+        )
+
     try:
         current_bytes = _read_bounded_bytes(prepared.target_path)
     except YamlStoreError as err:
@@ -927,7 +1228,10 @@ def _rollback_if_unchanged_sync(prepared: _PreparedPatch) -> None:
             f"backup preserved at {prepared.backup_rel_path!r}",
         ) from err
 
-    if current_bytes != prepared.patched_bytes:
+    if (
+        current_bytes != prepared.patched_bytes
+        or _compute_revision(current_bytes) != prepared.new_revision
+    ):
         raise YamlStoreError(
             "rollback_conflict",
             f"{prepared.rel_path!r} was modified externally during validation; "
@@ -935,7 +1239,37 @@ def _rollback_if_unchanged_sync(prepared: _PreparedPatch) -> None:
             f"(backup preserved at {prepared.backup_rel_path!r})",
         )
 
-    _atomic_write_bytes(prepared.target_path, prepared.original_bytes)
+
+def _rollback_if_unchanged_sync(prepared: _PreparedPatch) -> None:
+    """Roll back target_path only if current on-disk bytes still match patched_bytes."""
+    _verify_rollback_target_unchanged(prepared)
+    _atomic_write_bytes(
+        prepared.target_path,
+        prepared.original_bytes,
+        before_replace=lambda: _verify_rollback_target_unchanged(prepared),
+    )
+
+
+def _verify_post_check_revision_sync(prepared: _PreparedPatch) -> None:
+    """Verify target_path still matches the patched revision after config validation."""
+    try:
+        current_bytes = _read_bounded_bytes(prepared.target_path)
+    except YamlStoreError as err:
+        raise YamlStoreError(
+            "external_modification",
+            f"{prepared.rel_path!r} could not be verified after config check "
+            f"({err.message}); backup preserved at {prepared.backup_rel_path!r}",
+        ) from err
+
+    current_revision = _compute_revision(current_bytes)
+    if current_revision != prepared.new_revision:
+        raise YamlStoreError(
+            "external_modification",
+            f"{prepared.rel_path!r} was modified externally during config check "
+            f"(expected {prepared.new_revision!r}, current is {current_revision!r}); "
+            f"leaving external changes untouched "
+            f"(backup preserved at {prepared.backup_rel_path!r})",
+        )
 
 
 def _sanitize_config_check_error(check_error: str) -> str:
@@ -1065,6 +1399,8 @@ async def async_patch_yaml_file(
                 f"Config check failed ({safe_check_error}) and rollback failed ({rollback_err})",
             ) from rollback_err
         raise YamlStoreError("config_check_failed", safe_check_error)
+
+    await hass.async_add_executor_job(_verify_post_check_revision_sync, prepared)
 
     return YamlPatchResult(
         path=prepared.rel_path,

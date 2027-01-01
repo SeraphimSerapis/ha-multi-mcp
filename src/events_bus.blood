@@ -145,13 +145,6 @@ pub fn build_events_catalog() -> mcp.events.Catalog fails { mcp.Error, mcp.event
             out_schema: payload_generic.clone(),
         })?,
         make_event_type(EventTypeSpec {
-            name: "ha.automation_failure",
-            title: "Automation Execution Failure",
-            desc: "Emitted when an automation or script run terminates with an error.",
-            in_schema: site_in.clone(),
-            out_schema: payload_generic.clone(),
-        })?,
-        make_event_type(EventTypeSpec {
             name: "ha.repair_changed",
             title: "Repair Issue Changed",
             desc: "Emitted when a Home Assistant repair issue is created, updated, or resolved.",
@@ -162,13 +155,6 @@ pub fn build_events_catalog() -> mcp.events.Catalog fails { mcp.Error, mcp.event
             name: "ha.integration_fault",
             title: "Integration Config Entry Fault",
             desc: "Emitted when a Home Assistant integration config entry enters a failed/reauth/retry state.",
-            in_schema: site_in.clone(),
-            out_schema: payload_generic.clone(),
-        })?,
-        make_event_type(EventTypeSpec {
-            name: "ha.state_threshold",
-            title: "State Change Signal",
-            desc: "Emitted for watched high-priority entity state changes.",
             in_schema: site_in.clone(),
             out_schema: payload_generic.clone(),
         })?,
@@ -259,9 +245,13 @@ pub fn poll_bus_events(bus: EventBus, args: PollFilterArgs) -> mcp.events.PollRe
         })
     }
 
+    // When the entire buffer was scanned without hitting `cap`, advance the returned cursor
+    // to scan-end so filtered polls do not stick on an old match and trigger false truncation later.
+    let final_cursor = if has_more { move last_cursor } else { current_bus_cursor(bus) }
+
     mcp.events.PollResult {
         events: move out,
-        cursor: .Some(move last_cursor),
+        cursor: .Some(move final_cursor),
         truncated,
         has_more,
         next_poll_ms: DEFAULT_POLL_MS,
@@ -295,9 +285,10 @@ pub fn recent_events_json(bus: EventBus, args: PollFilterArgs) -> std.json.Value
 
 test "SEP-3415 event bus handles catalog, boot_id:seq cursors, restart truncation, and redaction" {
     let cat = build_events_catalog()?
-    assert cat.len() == 6u64
+    assert cat.len() == 4u64
     assert cat.get_cloned("ha.entity_unavailable").is_some()
     assert cat.get_cloned("ha.site_connectivity").is_some()
+    assert cat.get_cloned("ha.automation_failure").is_none()
 
     let bus = new_event_bus([0xabu8, 0xcdu8, 0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xefu8])
     let payload1 = std.json.Value.parse(r#"{"site":"home","entity_id":"light.kitchen","state":"unavailable","access_token":"CANARY_EVENT_TOK"}"#)?
@@ -319,9 +310,9 @@ test "SEP-3415 event bus handles catalog, boot_id:seq cursors, restart truncatio
         data: move payload2,
     })
 
-    // Fresh poll returns event 1 and advances cursor without truncation.
+    // Fresh poll returns event 1 and advances cursor to scan-end (seq 2) without truncation.
     let p1 = poll_bus_events(bus, PollFilterArgs { event_name: "ha.entity_unavailable", site: .Some("home") })
-    assert p1.events.len() == 1u64 && !p1.truncated && p1.cursor == .Some(e1.cursor.clone())
+    assert p1.events.len() == 1u64 && !p1.truncated && p1.cursor == .Some(current_bus_cursor(bus))
 
     // Polling again with the returned cursor yields 0 events and truncated=false.
     let p2 = poll_bus_events(bus, PollFilterArgs { event_name: "ha.entity_unavailable", site: .Some("home"), cursor: p1.cursor })

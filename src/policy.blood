@@ -217,6 +217,12 @@ pub fn is_control_service_denied(domain: str, service: str) -> bool {
     if d == "system_log" && s == "clear" {
         return true
     }
+    if d == "group" && (s == "set" || s == "remove") {
+        return true
+    }
+    if d == "scene" && s == "create" {
+        return true
+    }
     false
 }
 
@@ -263,6 +269,9 @@ test "policy rules enforce exclusions, malformed entity ids, expanded denylist, 
     assert is_control_service_denied("recorder", "disable")
     assert is_control_service_denied("mqtt", "publish")
     assert is_control_service_denied("homeassistant", "set_location")
+    assert is_control_service_denied("group", "set")
+    assert is_control_service_denied("group", "remove")
+    assert is_control_service_denied("scene", "create")
     assert !is_control_service_denied("light", "turn_on")
     assert !is_control_service_denied("input_boolean", "turn_on")
 

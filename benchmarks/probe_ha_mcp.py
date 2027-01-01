@@ -46,16 +46,75 @@ def _validate_http_url(url: str) -> None:
         raise ValueError(f"Unsupported or invalid HTTP URL: {url!r}")
 
 
-def parse_sse_or_json(body: str) -> dict[str, Any]:
-    text = body.strip()
+def parse_sse_or_json(body: str | bytes) -> dict[str, Any]:
+    text = body.decode("utf-8", "replace").strip() if isinstance(body, bytes) else body.strip()
     if text.startswith("{"):
-        return json.loads(text)
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"Expected JSON object response, got {type(parsed).__name__}")
+        return parsed
     for line in text.splitlines():
         if line.startswith("data:"):
             part = line[5:].strip()
             if part.startswith("{"):
-                return json.loads(part)
-    return {"raw_bytes": len(body)}
+                parsed = json.loads(part)
+                if not isinstance(parsed, dict):
+                    raise RuntimeError(
+                        f"Expected JSON object in SSE payload, got {type(parsed).__name__}"
+                    )
+                return parsed
+    raise RuntimeError("Response body did not contain a JSON-RPC object")
+
+
+def validate_call_response(
+    status: int,
+    raw_bytes: bytes,
+    *,
+    expected_id: int,
+    mode: str,
+    task_id: str,
+) -> dict[str, Any]:
+    """Validate HTTP status, JSON-RPC envelope, MCP result, and ha-multi ok flag."""
+    if status != 200:
+        raise RuntimeError(f"Task {task_id!r} failed with HTTP status {status}")
+    try:
+        parsed = parse_sse_or_json(raw_bytes)
+    except json.JSONDecodeError as err:
+        raise RuntimeError(f"Task {task_id!r} returned invalid JSON: {err}") from err
+
+    if parsed.get("id") != expected_id:
+        raise RuntimeError(
+            f"Task {task_id!r} returned mismatched JSON-RPC id: "
+            f"expected {expected_id!r}, got {parsed.get('id')!r}"
+        )
+    if "error" in parsed:
+        raise RuntimeError(f"Task {task_id!r} returned JSON-RPC error: {parsed['error']!r}")
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        raise RuntimeError(f"Task {task_id!r} missing JSON-RPC result object")
+    if result.get("isError") is True:
+        raise RuntimeError(f"Task {task_id!r} returned MCP tool error: {result!r}")
+
+    if mode == "ha-multi":
+        content = result.get("content")
+        if not isinstance(content, list) or not content:
+            raise RuntimeError(f"Task {task_id!r} returned empty ha-multi content")
+        first = content[0]
+        text = first.get("text") if isinstance(first, dict) else None
+        if not isinstance(text, str):
+            raise RuntimeError(f"Task {task_id!r} missing text payload in ha-multi content")
+        try:
+            envelope = json.loads(text)
+        except json.JSONDecodeError as err:
+            raise RuntimeError(
+                f"Task {task_id!r} returned non-JSON ha-multi tool text: {err}"
+            ) from err
+        if not isinstance(envelope, dict) or envelope.get("ok") is not True:
+            raise RuntimeError(
+                f"Task {task_id!r} returned unsuccessful ha-multi envelope: {envelope!r}"
+            )
+
+    return parsed
 
 
 def post_json(
@@ -63,15 +122,15 @@ def post_json(
     payload: dict[str, Any],
     headers: dict[str, str],
     timeout: float = 30.0,
-) -> tuple[int, float, dict[str, str], str]:
+) -> tuple[int, float, dict[str, str], bytes]:
     _validate_http_url(url)
     data = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     t0 = time.perf_counter()
     with _OPENER.open(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", "replace")
+        raw_bytes = resp.read()
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        return resp.status, dt_ms, dict(resp.headers), raw
+        return resp.status, dt_ms, dict(resp.headers), raw_bytes
 
 
 def summarize(samples: list[float]) -> dict[str, float]:
@@ -89,8 +148,10 @@ def probe_server(
     url: str,
     bearer: str | None,
     era: str,
-    calls: list[tuple[str, dict[str, Any]]],
+    calls: list[tuple[str, str, dict[str, Any]]],
     reps: int,
+    *,
+    mode: str = "ha-multi",
 ) -> dict[str, Any]:
     base_headers = {
         "Content-Type": "application/json",
@@ -103,7 +164,7 @@ def probe_server(
     out: dict[str, Any] = {"era": era, "calls": {}}
 
     if era == "2025-11-25":
-        st, dt, hdrs, _ = post_json(
+        st, dt, hdrs, init_bytes = post_json(
             url,
             {
                 "jsonrpc": "2.0",
@@ -117,6 +178,7 @@ def probe_server(
             },
             base_headers,
         )
+        validate_call_response(st, init_bytes, expected_id=1, mode="protocol", task_id="initialize")
         sid = hdrs.get("Mcp-Session-Id") or hdrs.get("mcp-session-id")
         out["initialize_ms"] = round(dt, 2)
         out["initialize_status"] = st
@@ -147,20 +209,22 @@ def probe_server(
             "params": {"_meta": meta},
         }
 
-    st, dt, _, raw = post_json(url, list_payload, list_headers)
-    parsed = parse_sse_or_json(raw)
+    st, dt, _, raw_bytes = post_json(url, list_payload, list_headers)
+    parsed = validate_call_response(
+        st, raw_bytes, expected_id=2, mode="protocol", task_id="tools/list"
+    )
     tools = parsed.get("result", {}).get("tools", [])
     catalog_json = json.dumps(tools)
     out["tools_list"] = {
         "status": st,
         "ms": round(dt, 2),
         "tool_count": len(tools),
-        "catalog_bytes": len(catalog_json),
+        "catalog_bytes": len(catalog_json.encode("utf-8")),
         "approx_tokens_div4": len(catalog_json) // 4,
     }
 
     req_id = 100
-    for name, arguments in calls:
+    for task_id, tool_name, arguments in calls:
         samples: list[float] = []
         last_bytes = 0
         for _ in range(reps):
@@ -171,19 +235,19 @@ def probe_server(
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "method": "tools/call",
-                    "params": {"name": name, "arguments": arguments},
+                    "params": {"name": tool_name, "arguments": arguments},
                 }
             else:
                 h = dict(base_headers)
                 h["MCP-Protocol-Version"] = "2026-07-28"
                 h["Mcp-Method"] = "tools/call"
-                h["Mcp-Name"] = name
+                h["Mcp-Name"] = tool_name
                 payload = {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "method": "tools/call",
                     "params": {
-                        "name": name,
+                        "name": tool_name,
                         "arguments": arguments,
                         "_meta": {
                             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -191,10 +255,21 @@ def probe_server(
                         },
                     },
                 }
-            _, cdt, _, craw = post_json(url, payload, h)
+            cst, cdt, _, craw_bytes = post_json(url, payload, h)
+            validate_call_response(
+                cst,
+                craw_bytes,
+                expected_id=req_id,
+                mode=mode,
+                task_id=task_id,
+            )
             samples.append(cdt)
-            last_bytes = len(craw)
-        out["calls"][name] = {**summarize(samples), "resp_bytes": last_bytes}
+            last_bytes = len(craw_bytes)
+        out["calls"][task_id] = {
+            "tool": tool_name,
+            **summarize(samples),
+            "resp_bytes": last_bytes,
+        }
     return out
 
 
@@ -210,20 +285,30 @@ def main() -> None:
 
     url = os.environ[args.url_env]
     bearer = os.environ.get(args.bearer_env) if args.bearer_env else None
+    calls: list[tuple[str, str, dict[str, Any]]]
     if args.mode == "ha-mcp":
         calls = [
-            ("ha_get_overview", {}),
-            ("ha_search", {"query": "kitchen light"}),
-            ("ha_get_state", {"entity_id": "sun.sun"}),
+            ("overview", "ha_get_overview", {}),
+            ("find", "ha_search", {"query": "kitchen light"}),
+            ("get_state", "ha_get_state", {"entity_id": "sun.sun"}),
         ]
     else:
         s = args.site
         calls = [
-            ("ha_read", {"site": s, "code": f"return ha.overview{{site='{s}'}}"}),
-            ("ha_read", {"site": s, "code": f"return ha.find{{site='{s}',query='kitchen light'}}"}),
-            ("ha_read", {"site": s, "code": f"return ha.get{{site='{s}',id='sun.sun'}}"}),
+            ("overview", "ha_read", {"site": s, "code": f"return ha.overview{{site='{s}'}}"}),
+            (
+                "find",
+                "ha_read",
+                {"site": s, "code": f"return ha.find{{site='{s}',query='kitchen light'}}"},
+            ),
+            (
+                "get_state",
+                "ha_read",
+                {"site": s, "code": f"return ha.get{{site='{s}',id='sun.sun'}}"},
+            ),
         ]
-    print(json.dumps(probe_server(url, bearer, args.era, calls, args.reps), indent=2))
+    result = probe_server(url, bearer, args.era, calls, args.reps, mode=args.mode)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 #!/bin/sh
-# Slice 1 dual-era MCP HTTP & 4-harness protocol matrix test suite.
-# Exercises Claude Code, Codex, Antigravity, Pi Agent, LiteLLM, Executor,
-# duplicate-header rejection, Host/Origin checks, session expiry/DELETE,
-# oversized body (413), unsupported methods (405), and /healthz latency under load.
+# Slice 1 dual-era MCP HTTP wire-level protocol simulation matrix.
+# Simulates Claude Code, Codex, Antigravity, Pi Agent, LiteLLM, and Executor HTTP/JSON-RPC
+# envelopes (not real client binaries), plus duplicate-header rejection, Host/Origin checks,
+# session expiry/DELETE, oversized body (413), unsupported methods (405), and /healthz latency under load.
 set -eu
 IMAGE=${1:-ha-multi-mcp:v0.1}
 NAME="ha-multi-mcp-matrix-$$"
@@ -292,7 +292,7 @@ st, _, _, _ = http_req(
 assert st == 404, f"expected 404 for expired session, got {st}"
 print("PASS duplicate headers (400), Origin (403), PUT (405), >1MiB (413), unknown & expired session (404)")
 
-print("=== 6. /healthz p95 latency < 5 ms under concurrent MCP traffic ===")
+print("=== 6. /healthz p95 latency < 15 ms under concurrent MCP traffic ===")
 def mcp_burst(_):
     st, _, _, _ = http_req(
         "/mcp/ro", "POST",
@@ -309,11 +309,12 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
         assert st == 200
         health_times.append(dt)
     statuses = [f.result() for f in futs]
-assert all(s in (200, 503) for s in statuses), statuses
+ok_count = statuses.count(200)
+assert all(s in (200, 503) for s in statuses) and ok_count >= 36, (ok_count, statuses)
 health_times.sort()
 p50 = statistics.median(health_times)
 p95 = health_times[int(len(health_times) * 0.95)]
-print(f"PASS /healthz under 40 concurrent MCP calls: p50={p50:.2f} ms, p95={p95:.2f} ms (all MCP statuses: {set(statuses)})")
+print(f"PASS /healthz under 40 concurrent MCP calls ({ok_count}/40 HTTP 200): p50={p50:.2f} ms, p95={p95:.2f} ms")
 assert p95 < 15.0, f"/healthz p95 too high: {p95:.2f} ms"
 print("ALL SLICE 1 HARNESS MATRIX CHECKS PASSED")
 PY

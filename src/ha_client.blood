@@ -201,6 +201,13 @@ pub fn ha_rest_timeout() -> http.ClientTimeout {
     }
 }
 
+// Structured REST mutation outcome distinguishing definite 4xx HA rejections from ambiguous transport/5xx errors.
+pub enum HaRestResult {
+    Ok(str)
+    ClientError { status: u16, body: str }
+    TransportOrServerError(str)
+}
+
 // REST GET helper (HTTP/HTTPS over LAN/VPN, bearer auth, bounded timeout & response).
 pub fn ha_rest_get(
     ep: HaEndpoint,
@@ -223,13 +230,54 @@ pub fn ha_rest_get(
         http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("HA REST GET failed for ${path}"),
     }
     if resp.status == 401u16 {
-        return .Err("HA_AUTH_INVALID: HA REST GET ${path} returned HTTP 401 (auth_invalid)")
+        return .Err("HTTP 401 Unauthorized on ${path} (admin HA token required for this endpoint, or token revoked)")
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
         return .Err("HA REST GET ${path} returned HTTP ${resp.status}")
     }
     let txt = try { resp.text()? } catch {
         http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("Invalid UTF-8 in HA REST response"),
+    }
+    .Ok(move txt)
+}
+
+// REST POST returning structured 4xx vs transport/5xx outcome for accurate mutation journaling.
+pub fn ha_rest_post_detailed(
+    ep: HaEndpoint,
+    path: str,
+    body_json: str,
+    max_bytes: u64 = 4_194_304u64,
+) -> HaRestResult needs { http.Client } {
+    if ep.token.is_empty() {
+        return .ClientError { status: 401u16, body: "No HA access token configured for this site" }
+    }
+    let clean = if ep.url.ends_with("/") { ep.url[0..(ep.url.len() - 1u64)].clone() } else { ep.url.clone() }
+    let url = "${clean}${path}"
+    let opts = http.RequestOptions {
+        bearer: .Some(ep.token.clone()),
+        timeout: .Some(ha_rest_timeout()),
+        max_response_bytes: .Some(max_bytes),
+    }
+    let resp = try { http.Client.post(url, http.ClientBody.Json { data: body_json.clone() }, opts)? } catch {
+        http.ClientError.Request { kind: .Tls { .. }, .. } => return .TransportOrServerError("HA REST POST TLS handshake or certificate verification error for ${path}"),
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => return .TransportOrServerError("HA REST POST timed out for ${path}"),
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .TransportOrServerError("HA REST POST failed for ${path}"),
+    }
+    if resp.status == 401u16 {
+        return .ClientError { status: 401u16, body: "HTTP 401 Unauthorized on ${path} (admin HA token required for this endpoint, or token revoked)" }
+    }
+    if resp.status >= 400u16 && resp.status < 500u16 {
+        let raw_err = try { resp.text()? } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => "(unreadable HTTP ${resp.status} response body)",
+        }
+        let safe_body = slice_utf8_prefix(redact_error_message(raw_err), 512u64)
+        return .ClientError { status: resp.status, body: move safe_body }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .TransportOrServerError("HA REST POST ${path} returned HTTP ${resp.status}")
+    }
+    let txt = try { resp.text()? } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .TransportOrServerError("Invalid UTF-8 in HA REST POST response"),
     }
     .Ok(move txt)
 }
@@ -241,31 +289,14 @@ pub fn ha_rest_post(
     body_json: str,
     max_bytes: u64 = 4_194_304u64,
 ) -> Result<str, str> needs { http.Client } {
-    if ep.token.is_empty() {
-        return .Err("No HA access token configured for this site")
+    match ha_rest_post_detailed(ep, path, body_json, max_bytes) {
+        .Ok(txt) => .Ok(move txt),
+        .ClientError { status, body } => {
+            if body.is_empty() { .Err("HA REST POST ${path} returned HTTP ${status}") }
+            else { .Err("HA REST POST ${path} returned HTTP ${status}: ${body}") }
+        }
+        .TransportOrServerError(msg) => .Err(move msg),
     }
-    let clean = if ep.url.ends_with("/") { ep.url[0..(ep.url.len() - 1u64)].clone() } else { ep.url.clone() }
-    let url = "${clean}${path}"
-    let opts = http.RequestOptions {
-        bearer: .Some(ep.token.clone()),
-        timeout: .Some(ha_rest_timeout()),
-        max_response_bytes: .Some(max_bytes),
-    }
-    let resp = try { http.Client.post(url, http.ClientBody.Json { data: body_json.clone() }, opts)? } catch {
-        http.ClientError.Request { kind: .Tls { .. }, .. } => return .Err("HA REST POST TLS handshake or certificate verification error for ${path}"),
-        http.ClientError.Request { kind: .Timeout { .. }, .. } => return .Err("HA REST POST timed out for ${path}"),
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("HA REST POST failed for ${path}"),
-    }
-    if resp.status == 401u16 {
-        return .Err("HA_AUTH_INVALID: HA REST POST ${path} returned HTTP 401 (auth_invalid)")
-    }
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        return .Err("HA REST POST ${path} returned HTTP ${resp.status}")
-    }
-    let txt = try { resp.text()? } catch {
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("Invalid UTF-8 in HA REST response"),
-    }
-    .Ok(move txt)
 }
 
 priv fn is_stopped(stop: std.sync.Shared<std.sync.Atomic<u32>>) -> bool {
@@ -444,6 +475,7 @@ priv fn run_one_mirror_session(
         r#"{"id":5,"type":"subscribe_events","event_type":"floor_registry_updated"}"#,
         r#"{"id":6,"type":"subscribe_events","event_type":"label_registry_updated"}"#,
         r#"{"id":7,"type":"subscribe_events","event_type":"repairs_issue_registry_updated"}"#,
+        r#"{"id":8,"type":"config_entries/subscribe"}"#,
         r#"{"id":10,"type":"config/area_registry/list"}"#,
         r#"{"id":11,"type":"config/floor_registry/list"}"#,
         r#"{"id":12,"type":"config/label_registry/list"}"#,
@@ -472,6 +504,7 @@ priv fn run_one_mirror_session(
     let synced_devices = false
     let synced_entities = false
     let synced_states = false
+    let config_entries_subscribed_init = false
     let reached_ready = false
     let last_ping_ns = std.sys.Clock.now()
     let last_rx_ns = std.sys.Clock.now()
@@ -666,18 +699,59 @@ priv fn run_one_mirror_session(
                         if debounce_first_ns == 0u64 { debounce_first_ns = tnow }
                         debounce_due_ns = tnow + 200_000_000u64
                     } else if msg_id == 7u64 {
-                        // repairs_issue_registry_updated -> emit SEP-3415 `ha.repair_changed`.
-                        let ts = now_iso_utc()
-                        let p = std.json.object()
-                        p.push("site", std.json.Value.Str { value: site_cfg.name.clone() })
-                        if ev_view.get_view("data") is .Some(dv) { p.push("event", dv.to_owned()) }
-                        std.sync.Shared.with_mutex<EventBus, ()>(event_bus) { mut bus =>
-                            let _ = push_bus_event(mut bus, EventEmit {
-                                name: "ha.repair_changed",
-                                site: site_cfg.name.clone(),
-                                timestamp: move ts,
-                                data: p.finish(),
-                            })
+                        // repairs_issue_registry_updated -> filter domain exclusions, set EventEmit.domain, emit `ha.repair_changed`.
+                        let data_opt = ev_view.get_view("data")
+                        let rep_dom = match data_opt {
+                            .Some(dv) => std.text.ascii_lower_str((json_str_field(dv.to_owned(), "domain") ?? "").trim()),
+                            .None => "",
+                        }
+                        let skip_repair = if site_has_exclusions(site_cfg.exclusions) {
+                            rep_dom.is_empty() || is_domain_excluded(site_cfg.exclusions, rep_dom)
+                        } else {
+                            false
+                        }
+                        if !skip_repair {
+                            let ts = now_iso_utc()
+                            let p = std.json.object()
+                            p.push("site", std.json.Value.Str { value: site_cfg.name.clone() })
+                            if !rep_dom.is_empty() { p.push("domain", std.json.Value.Str { value: rep_dom.clone() }) }
+                            if data_opt is .Some(dv) { p.push("event", dv.to_owned()) }
+                            std.sync.Shared.with_mutex<EventBus, ()>(event_bus) { mut bus =>
+                                let _ = push_bus_event(mut bus, EventEmit {
+                                    name: "ha.repair_changed",
+                                    site: site_cfg.name.clone(),
+                                    domain: rep_dom.clone(),
+                                    timestamp: move ts,
+                                    data: p.finish(),
+                                })
+                            }
+                        }
+                    } else if msg_id == 8u64 {
+                        // Live HA `config_entries/subscribe` stream -> update config entries and emit transition-only faults.
+                        let is_init = !config_entries_subscribed_init
+                        config_entries_subscribed_init = true
+                        let newly_failed = std.sync.Shared.with_mutex<SiteMirror, Vec<ConfigEntryRecord>>(mirror_slot) { mut m =>
+                            apply_config_entries_subscribe_event(mut m.registry, m.config.exclusions, ev_view.to_owned(), is_init)
+                        }
+                        if !newly_failed.is_empty() {
+                            let ts = now_iso_utc()
+                            std.sync.Shared.with_mutex<EventBus, ()>(event_bus) { mut bus =>
+                                for fi in 0..newly_failed.len() {
+                                    let ce = newly_failed[fi]
+                                    let p = std.json.object()
+                                    p.push("site", std.json.Value.Str { value: site_cfg.name.clone() })
+                                    p.push("domain", std.json.Value.Str { value: ce.domain.clone() })
+                                    p.push("title", std.json.Value.Str { value: ce.title.clone() })
+                                    p.push("state", std.json.Value.Str { value: ce.state.clone() })
+                                    let _ = push_bus_event(mut bus, EventEmit {
+                                        name: "ha.integration_fault",
+                                        site: site_cfg.name.clone(),
+                                        domain: ce.domain.clone(),
+                                        timestamp: ts.clone(),
+                                        data: p.finish(),
+                                    })
+                                }
+                            }
                         }
                     }
                     continue
@@ -722,12 +796,21 @@ priv fn run_one_mirror_session(
                             apply_entities_json(mut m.registry, res_view.to_owned())
                             synced_entities = true
                         } else if cmd_kind == "config_entries" {
-                            apply_config_entries_json(mut m.registry, res_view.to_owned())
-                            for ci in 0..m.registry.config_entries.len() {
-                                let ce = m.registry.config_entries[ci]
-                                if is_domain_excluded(m.config.exclusions, ce.domain) { continue }
-                                if ce.disabled_by.is_none() && (ce.state == "setup_error" || ce.state == "setup_retry" || ce.state == "failed_unload" || ce.state == "migration_error") {
-                                    fault_entries.push((ce.domain.clone(), ce.title.clone(), ce.state.clone()))
+                            // If `config_entries/subscribe` already delivered live entries, do not clobber or double-emit.
+                            if !config_entries_subscribed_init {
+                                let prev_states = std.Map.new<str, str>()
+                                for ci in 0..m.registry.config_entries.len() {
+                                    let _ = prev_states.put(m.registry.config_entries[ci].entry_id.clone(), m.registry.config_entries[ci].state.clone())
+                                }
+                                apply_config_entries_json(mut m.registry, res_view.to_owned())
+                                for ci in 0..m.registry.config_entries.len() {
+                                    let ce = m.registry.config_entries[ci]
+                                    if is_domain_excluded(m.config.exclusions, ce.domain) { continue }
+                                    let prev = prev_states.lookup_str(ce.entry_id) ?? ""
+                                    let was_bad = !prev.is_empty() && prev != "loaded"
+                                    if !was_bad && ce.disabled_by.is_none() && (ce.state == "setup_error" || ce.state == "setup_retry" || ce.state == "failed_unload" || ce.state == "migration_error") {
+                                        fault_entries.push((ce.domain.clone(), ce.title.clone(), ce.state.clone()))
+                                    }
                                 }
                             }
                         } else if cmd_kind == "get_entries" {

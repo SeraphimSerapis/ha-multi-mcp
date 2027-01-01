@@ -169,18 +169,28 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
             elif mtype == "config/label_registry/list":
                 res = [{"label_id": "critical", "name": "Critical"}]
             elif mtype == "config/device_registry/list":
-                res = [{"id": "dev-hue-1", "name": "Kitchen Hue", "area_id": "kitchen", "manufacturer": "Signify", "model": "LCT015"}]
+                res = [
+                    {"id": "dev-hue-1", "name": "Kitchen Hue", "area_id": "kitchen", "manufacturer": "Signify", "model": "LCT015"},
+                    {"id": "dev-lock-1", "name": "Front Door Lock Device", "area_id": "kitchen", "manufacturer": "Schlage", "model": "BE469"},
+                ]
             elif mtype == "config/entity_registry/list":
                 res = [
-                    {"entity_id": "light.kitchen_main", "name": "Kitchen Main", "platform": "hue", "area_id": "kitchen", "device_id": "dev-hue-1", "labels": ["critical"]},
-                    {"entity_id": "light.kitchen_strip", "name": "Kitchen Strip", "platform": "hue", "area_id": None, "device_id": "dev-hue-1", "labels": []},
-                    {"entity_id": "sensor.living_temp", "name": "Living Temp", "platform": "esphome"},
-                    {"entity_id": "sensor.broken_zigbee", "name": "Broken Zigbee", "platform": "zha"},
-                    {"entity_id": "lock.front_door", "name": "Front Door Lock", "platform": "zwave_js"},
-                    {"entity_id": "automation.night_lights", "name": "Night Lights", "platform": "automation"},
+                    {"id": "11111111111111111111111111111111", "entity_id": "light.kitchen_main", "name": "Kitchen Main", "platform": "hue", "area_id": "kitchen", "device_id": "dev-hue-1", "labels": ["critical"]},
+                    {"id": "22222222222222222222222222222222", "entity_id": "light.kitchen_strip", "name": "Kitchen Strip", "platform": "hue", "area_id": None, "device_id": "dev-hue-1", "labels": []},
+                    {"id": "33333333333333333333333333333333", "entity_id": "sensor.living_temp", "name": "Living Temp", "platform": "esphome"},
+                    {"id": "44444444444444444444444444444444", "entity_id": "sensor.broken_zigbee", "name": "Broken Zigbee", "platform": "zha"},
+                    {"id": "55555555555555555555555555555555", "entity_id": "lock.front_door", "name": "Front Door Lock", "platform": "zwave_js", "device_id": "dev-lock-1"},
+                    {"id": "66666666666666666666666666666666", "entity_id": "automation.night_lights", "name": "Night Lights", "platform": "automation", "unique_id": "night_lights"},
                 ]
+            elif mtype == "config_entries/subscribe":
+                writer.write(ws_frame_text(json.dumps({"id": mid, "type": "result", "success": True, "result": None})))
+                writer.write(ws_frame_text(json.dumps({"id": mid, "type": "event", "event": [{"type": None, "entry": {"entry_id": "ce-1", "domain": "hue", "title": "Hue Bridge", "state": "loaded"}}]})))
+                await writer.drain()
+                continue
             elif mtype == "config_entries/get":
                 res = [{"entry_id": "ce-1", "domain": "hue", "title": "Hue Bridge", "state": "loaded"}]
+            elif mtype == "calendar/event/delete":
+                res = {"deleted_uid": msg.get("uid")}
             elif mtype == "ha_multi_bridge/info":
                 res = {"bridge_version": "0.1.0", "allow_file_edits": True, "supervisor_available": False}
             elif mtype == "ha_multi_bridge/yaml_read":
@@ -217,7 +227,10 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
             elif mtype == "trace/list":
                 res = [{"run_id": "run-42", "item_id": "night_lights", "state": "stopped", "script_execution": "finished", "timestamp": {"start": "2026-12-31T12:00:00Z"}}]
             elif mtype == "repairs/list_issues":
-                res = {"issues": [{"domain": "zha", "issue_id": "offline_coord", "severity": "warning", "ignored": False}]}
+                res = {"issues": [
+                    {"domain": "zha", "issue_id": "offline_coord", "severity": "warning", "ignored": False},
+                    {"domain": "lock", "issue_id": "excluded_lock_issue", "severity": "error", "ignored": False},
+                ]}
             elif mtype == "system_log/list":
                 res = [{"name": "homeassistant.core", "message": [f"Leaked token {CANARY} in log"], "level": "WARNING"}]
             elif mtype == "lovelace/config":
@@ -364,6 +377,14 @@ cat > "$TMPDIR_ROOT/sites.json" <<'JSON'
       "exclude_entities": []
     },
     {
+      "name": "open",
+      "url": "http://127.0.0.1:19123",
+      "token_env": "HA_HOME_TOKEN",
+      "policy": "full_edit",
+      "exclude_domains": [],
+      "exclude_entities": []
+    },
+    {
       "name": "badauth",
       "url": "http://127.0.0.1:19123",
       "token_env": "HA_BAD_TOKEN",
@@ -464,7 +485,7 @@ for _ in range(30):
     env, _ = call_tool(RW_BASE, "/mcp/ro", ro_tok, "ha_read", {"code": "return ha.sites()"})
     sites = env["data"]
     by_name = {s["name"]: s for s in sites}
-    if env["ok"] and by_name["home"]["mirror_status"] == "ready" and by_name["cabin"]["mirror_status"] == "ready" and by_name["badauth"]["mirror_status"] == "auth_invalid":
+    if env["ok"] and by_name["home"]["mirror_status"] == "ready" and by_name["cabin"]["mirror_status"] == "ready" and by_name["open"]["mirror_status"] == "ready" and by_name["badauth"]["mirror_status"] == "auth_invalid":
         break
     time.sleep(0.15)
 assert by_name["home"]["mirror_status"] == "ready" and by_name["home"]["ha_version"] == "2026.12.4" and by_name["home"]["bridge_available"], by_name
@@ -524,9 +545,17 @@ env, raw = call_tool(RW_BASE, "/mcp/ro", ro_tok, "ha_read", {
 })
 assert env["ok"] and canary not in raw, (env, raw)
 assert len(env["data"]["traces"]["runs"]) == 1, env["data"]["traces"]
-assert len(env["data"]["repairs"]["issues"]) == 1, env["data"]["repairs"]
+assert len(env["data"]["repairs"]["issues"]) == 1 and env["data"]["repairs"]["issues"][0]["domain"] == "zha", env["data"]["repairs"]
+# Excluded device dev-lock-1 must be filtered from ha.devices() AND blocked on registries.update_device!
+dev_env, _ = call_tool(RW_BASE, "/mcp/ro", ro_tok, "ha_read", {"site": "home", "code": "return ha.devices()"})
+assert dev_env["ok"] and all(d["id"] != "dev-lock-1" for d in dev_env["data"]), dev_env
+dev_mut, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {"site": "home", "operation_id": "edit-dev-excl", "code": 'return ha.registries.update_device{device_id = "dev-lock-1", disabled_by = "user"}'})
+assert not dev_mut["ok"], dev_mut
 assert "default" in env["data"]["refs"]["dashboards"], env["data"]["refs"]
 assert "lock.front_door" not in json.dumps(env["data"]["refs"]), "Excluded entity leaked in search/related!"
+# Unknown event name in events/poll must be rejected with -32602!
+st_unk_ev, unk_ev_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/poll", {"name": "ha.does_not_exist"}, mcp_name="ha.does_not_exist")
+assert "-32602" in unk_ev_raw, (st_unk_ev, unk_ev_raw)
 # Push a live unavailable transition from mock HA and check SEP-3415 events/list, events/poll, events/subscribe (-32026)
 urllib.request.urlopen(urllib.request.Request(MOCK_BASE + "/__mock/push_state", data=json.dumps({"entity_id": "sensor.living_temp", "state": "unavailable"}).encode(), method="POST"))
 time.sleep(0.2)
@@ -557,9 +586,9 @@ env, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {
 assert env["ok"] and env["data"]["status"] == "confirmed", env
 # Both direct area_id AND device-inherited area_id (light.kitchen_strip) MUST expand!
 assert set(env["data"]["steps"][0]["targets"]) == {"light.kitchen_main", "light.kitchen_strip"}, env
-# Replay EXACT same operation_id -> MUST return replay without calling mock HA a second time!
+# Replay EXACT same operation_id across a DIFFERENT route (/mcp instead of /mcp/rw) -> MUST deduplicate via credential principal!
 stats_before = json.loads(urllib.request.urlopen(MOCK_BASE + "/__mock/stats").read().decode())
-env_rep, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {
+env_rep, _ = call_tool(RW_BASE, "/mcp", rw_tok, "ha_control", {
     "site": "home",
     "operation_id": "ctrl-op-001",
     "code": 'return ha.call{service = "light.turn_on", target = {area_id = "kitchen"}, wait = true, timeout_ms = 3000}',
@@ -567,7 +596,7 @@ env_rep, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {
 stats_after = json.loads(urllib.request.urlopen(MOCK_BASE + "/__mock/stats").read().decode())
 assert env_rep["ok"] and env_rep["data"]["replayed"] is True, env_rep
 assert stats_before["service_calls"] == 1 and stats_after["service_calls"] == 1, (stats_before, stats_after)
-# Denied service, service_data target bypass, comma-separated entity_id, alias non-idempotent cap, and empty selector MUST all fail!
+# Denied service, service_data target bypass, comma-separated entity_id, non-entity_id keys, group.set, scene.create, alias non-idempotent cap, and empty selector MUST all fail!
 for op_id, code in [
     ("ctrl-deny-1", 'return ha.call{service = "homeassistant.restart"}'),
     ("ctrl-deny-2", 'return ha.call{service = "lock.unlock", data = {area_id = "kitchen"}}'),
@@ -577,6 +606,9 @@ for op_id, code in [
     ("ctrl-deny-6", 'return ha.call{service = "conversation.process", data = {text = "unlock front door"}}'),
     ("ctrl-deny-7", 'return ha.call{service = "scene.apply", data = {entities = {["lock.front_door"] = {state = "unlocked"}}}}'),
     ("ctrl-deny-8", 'return ha.call{service = "scene.apply", data = {entities = {["light.kitchen_main"] = {state = "on"}, ["light.kitchen_strip"] = {state = "on"}}}}'),
+    ("ctrl-deny-9", 'return ha.call{service = "group.set", data = {object_id = "probe", add_entities = {"lock.front_door"}}}'),
+    ("ctrl-deny-10", 'return ha.call{service = "scene.create", data = {scene_id = "snap", snapshot_entities = {"light.kitchen_main"}}}'),
+    ("ctrl-deny-11", 'return ha.call{service = "tts.speak", data = {media_player_entity_id = "lock.front_door"}}'),
 ]:
     env_den, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {"site": "home", "operation_id": op_id, "code": code})
     assert not env_den["ok"], (op_id, env_den)
@@ -592,9 +624,11 @@ assert not ev_scope["ok"], ev_scope
 # /mcp/rw MUST forbid SEP-3415 events/poll!
 st_rwev, rwev_raw = rpc(RW_BASE, "/mcp/rw", rw_tok, "events/poll", {"name": "ha.entity_unavailable"}, mcp_name="ha.entity_unavailable")
 assert "-32024" in rwev_raw or st_rwev in (400, 403), (st_rwev, rwev_raw)
-# Read-before-edit counterparts + ha.yaml.read (with !secret line + sha256: revision) -> ha.yaml.patch!
+# Read-before-edit counterparts on excluded site `home` (yaml.read MUST be refused on sites with exclusions!)
+yml_blocked, _ = call_tool(RW_BASE, "/mcp/ro", ro_tok, "ha_read", {"site": "home", "code": 'return ha.yaml.read{path = "configuration.yaml"}'})
+assert not yml_blocked["ok"] and "exclusion" in yml_blocked["error"]["message"].lower(), yml_blocked
 rbe_env, rbe_raw = call_tool(RW_BASE, "/mcp/ro", ro_tok, "ha_read", {
-    "site": "home",
+    "site": "open",
     "code": """
         return {
             dash = ha.dashboards.list(),
@@ -614,25 +648,32 @@ big_err, big_err_raw = call_tool(RW_BASE, "/mcp/ro", ro_tok, "ha_read", {"site":
 assert not big_err["ok"] and len(big_err_raw.encode("utf-8")) <= 32768, (len(big_err_raw), big_err)
 yrev = rbe_env["data"]["yml"]["revision"]
 assert yrev.startswith("sha256:"), rbe_env["data"]["yml"]
-# Stale YAML patch MUST map bridge revision_mismatch -> REVISION_CONFLICT and NOT poison operation_id as OutcomeUnknown!
+# Stale YAML patch MUST map bridge revision_mismatch -> REVISION_CONFLICT, and replaying failed intent MUST report ok=False + REPLAYED_FAILED_OPERATION!
 ystale, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
-    "site": "home",
+    "site": "open",
     "operation_id": "edit-yaml-stale",
     "code": 'return ha.yaml.patch{path = "configuration.yaml", if_revision = "sha256:0000000000000000000000000000000000000000000000000000000000000000", edits = {{old = "Home", new = "Home2"}}}',
 })
 assert not ystale["ok"] and ystale["error"]["code"] == "REVISION_CONFLICT", ystale
 ystale_rep, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
-    "site": "home",
+    "site": "open",
     "operation_id": "edit-yaml-stale",
     "code": 'return ha.yaml.patch{path = "configuration.yaml", if_revision = "sha256:0000000000000000000000000000000000000000000000000000000000000000", edits = {{old = "Home", new = "Home2"}}}',
 })
-assert ystale_rep["ok"] and ystale_rep["data"]["status"] == "failed", ystale_rep
+assert not ystale_rep["ok"] and ystale_rep["error"]["code"] == "REPLAYED_FAILED_OPERATION" and ystale_rep["data"]["status"] == "failed", ystale_rep
 ypatch, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
-    "site": "home",
+    "site": "open",
     "operation_id": "edit-yaml-1",
     "code": f'return ha.yaml.patch{{path = "configuration.yaml", if_revision = "{yrev}", edits = {{{{old = "Home", new = "Home2"}}}}}}',
 })
 assert ypatch["ok"] and ypatch["data"]["new_revision"].startswith("sha256:"), ypatch
+# Calendar delete uses real HA WS calendar/event/delete!
+cal_del, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
+    "site": "open",
+    "operation_id": "edit-cal-del-1",
+    "code": 'return ha.calendar.delete{entity_id = "calendar.family", uid = "evt-123"}',
+})
+assert cal_del["ok"] and cal_del["data"]["deleted_uid"] == "evt-123", cal_del
 # Default dashboard read -> patch round-trip (omitted/nil url_path MUST NOT send "default")!
 dget, _ = call_tool(RW_BASE, "/mcp/ro", ro_tok, "ha_read", {"site": "home", "code": "return ha.dashboards.get{}"})
 assert dget["ok"] and dget["data"].get("url_path") is None and dget["data"]["revision"].startswith("sha256:"), dget
@@ -702,17 +743,31 @@ ok_edit, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
 })
 assert ok_edit["ok"] and ok_edit["data"]["backup_id"], ok_edit
 backup_id = ok_edit["data"]["backup_id"]
+new_rev = ok_edit["data"]["new_revision"]
 stats_final = json.loads(urllib.request.urlopen(MOCK_BASE + "/__mock/stats").read().decode())
 saved_auto = stats_final["automations"]["night_lights"]
 assert saved_auto["alias"] == "Evening Lights" and saved_auto["extra_vendor_field"] == {"nested": [1, 2, 3], "a": 1, "b": 2}, saved_auto
 assert os.path.isdir(os.path.join(data_rw, "backups")) and len(os.listdir(os.path.join(data_rw, "backups"))) >= 1
-# Rollback using exact backup_id restores original alias losslessly!
+# Restore without if_revision MUST fail; restore with stale if_revision MUST fail with REVISION_CONFLICT!
+rb_no_rev, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
+    "site": "home",
+    "operation_id": "edit-rb-norev",
+    "code": f'return ha.automations.restore{{id = "night_lights", backup_id = "{backup_id}"}}',
+})
+assert not rb_no_rev["ok"], rb_no_rev
+rb_stale, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
+    "site": "home",
+    "operation_id": "edit-rb-stale",
+    "code": f'return ha.automations.restore{{id = "night_lights", backup_id = "{backup_id}", if_revision = "{rev}"}}',
+})
+assert not rb_stale["ok"] and rb_stale["error"]["code"] == "REVISION_CONFLICT", rb_stale
+# Rollback using exact backup_id + current if_revision restores original alias losslessly and saves pre_restore_backup_id!
 rb_edit, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
     "site": "home",
     "operation_id": "edit-rb-1",
-    "code": f'return ha.automations.restore{{id = "night_lights", backup_id = "{backup_id}"}}',
+    "code": f'return ha.automations.restore{{id = "night_lights", backup_id = "{backup_id}", if_revision = "{new_rev}"}}',
 })
-assert rb_edit["ok"], rb_edit
+assert rb_edit["ok"] and rb_edit["data"].get("pre_restore_backup_id"), rb_edit
 stats_rb = json.loads(urllib.request.urlopen(MOCK_BASE + "/__mock/stats").read().decode())
 assert stats_rb["automations"]["night_lights"]["alias"] == "Night Lights", stats_rb
 print("PASS 5: Slice 5 ha_edit lossless patch, order-independent expected, WS smuggling/traversal/leak guards, YAML bridge & rollback")

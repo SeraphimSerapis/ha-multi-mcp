@@ -187,29 +187,15 @@ pub fn begin_intent(
     // Stage all mutations on a cloned copy and commit in-memory ONLY after persist_journal succeeds.
     let staged = clone_journal_store(store)
     if staged.records.len() >= MAX_JOURNAL_RECORDS {
-        // Evict oldest resolved record first; only fall back to OutcomeUnknown/TimedOut older than 24h
-        // (never evict Pending or recent unresolved records) so the server cannot permanently brick.
-        let evict_resolved: Option<u64> = for i in 0..staged.records.len() {
+        // Never evict Pending, OutcomeUnknown, or TimedOut records; only evict oldest resolved record.
+        let evict_idx: Option<u64> = for i in 0..staged.records.len() {
             if !is_unresolved_status(staged.records[i].status) {
                 break .Some(i)
             }
         } else {
             .None
         }
-        let evict_idx: Option<u64> = if evict_resolved.is_some() {
-            evict_resolved
-        } else {
-            let stale_cutoff = now_ms - 86_400_000i64
-            for i in 0..staged.records.len() {
-                let r = staged.records[i]
-                if (r.status == .OutcomeUnknown || r.status == .TimedOut) && r.updated_ms < stale_cutoff {
-                    break .Some(i)
-                }
-            } else {
-                .None
-            }
-        }
-        let drop_at = evict_idx ?? fail std.sys.io(.Invalid, "Mutation journal full of recent unresolved intents; inspect HA state before retrying")
+        let drop_at = evict_idx ?? fail std.sys.io(.Invalid, "Mutation journal full of unresolved intents; inspect HA state and reconcile before retrying")
         let trimmed: Vec<JournalRecord> = []
         for i in 0..staged.records.len() {
             if i != drop_at { trimmed.push(staged.records[i].clone()) }
@@ -273,6 +259,21 @@ test "journal treats TimedOut as ReplayUnknown and refuses to evict unresolved r
             let (r2, _) = begin_intent("/data", mut store, k1, "hash-1")?
             assert r2 == .ReplayUnknown
             assert journal_status_label(.OutcomeUnknown) == "outcome_unknown"
+            // Fill remaining slots with aged OutcomeUnknown records (>24h old) and verify eviction is refused!
+            for idx in 1..MAX_JOURNAL_RECORDS {
+                store.records.push(JournalRecord {
+                    operation_id: "aged-${idx}",
+                    principal: "cred:test",
+                    site: "home",
+                    plan_hash: "h-${idx}",
+                    status: .OutcomeUnknown,
+                    retry_safe: false,
+                    created_ms: 1_000i64,
+                    updated_ms: 1_000i64,
+                })
+            }
+            let k_overflow = IntentKey { principal: "cred:test", site: "home", operation_id: "op-overflow" }
+            assert (try begin_intent("/data", mut store, k_overflow, "hash-ovf")).is_err()
         }
     }
 }

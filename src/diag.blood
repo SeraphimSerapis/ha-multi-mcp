@@ -78,6 +78,104 @@ priv fn check_and_resolve_trace_target(
     }
 }
 
+priv fn text_mentions_excluded(ex: SiteExclusionRules, raw: str) -> bool {
+    if !site_has_exclusions(ex) || raw.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(raw)
+    for i in 0..ex.excluded_entities.len() {
+        if contains_exact_entity_token(lower, ex.excluded_entities[i]) { return true }
+    }
+    for i in 0..ex.excluded_domains.len() {
+        let dp = "${ex.excluded_domains[i]}."
+        if lower.contains(dp) {
+            let cur: u64 = 0u64
+            while cur < lower.len() {
+                let pos = lower.find_from(dp, cur) ?? break
+                let before_ok = pos == 0u64 || (!std.text.is_ascii_alnum(std.text.byte(lower, pos - 1u64)) && std.text.byte(lower, pos - 1u64) != 95u8 && std.text.byte(lower, pos - 1u64) != 46u8)
+                let after = pos + dp.len()
+                let after_ok = after < lower.len() && (std.text.is_ascii_alnum(std.text.byte(lower, after)) || std.text.byte(lower, after) == 95u8)
+                if before_ok && after_ok { return true }
+                cur = pos + 1u64
+            }
+        }
+    }
+    for i in 0..ex.excluded_prefixes.len() {
+        let pref = ex.excluded_prefixes[i]
+        if !pref.is_empty() && lower.contains(pref) {
+            let cur: u64 = 0u64
+            while cur < lower.len() {
+                let pos = lower.find_from(pref, cur) ?? break
+                let before_ok = pos == 0u64 || (!std.text.is_ascii_alnum(std.text.byte(lower, pos - 1u64)) && std.text.byte(lower, pos - 1u64) != 95u8 && std.text.byte(lower, pos - 1u64) != 46u8)
+                if before_ok { return true }
+                cur = pos + 1u64
+            }
+        }
+    }
+    false
+}
+
+pub fn json_mentions_excluded(ex: SiteExclusionRules, v: std.json.Value, depth: u64 = 0u64) -> bool {
+    if !site_has_exclusions(ex) { return false }
+    if depth > 20u64 { return true }
+    match v {
+        .Str { value } => text_mentions_excluded(ex, value),
+        .List { items } => {
+            for i in 0..items.len() {
+                if json_mentions_excluded(ex, items.get(i), depth + 1u64) { return true }
+            }
+            false
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if text_mentions_excluded(ex, keys.get(i)) { return true }
+                if json_mentions_excluded(ex, values.get(i), depth + 1u64) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+// Drop/redact trace or diagnostic subtrees mentioning excluded entities on sites with exclusions.
+pub fn scrub_excluded_json(ex: SiteExclusionRules, v: std.json.Value, depth: u64 = 0u64) -> std.json.Value {
+    if !site_has_exclusions(ex) { return v.clone() }
+    if depth > 20u64 { return std.json.Value.Str { value: "[EXCLUDED]" } }
+    match v {
+        .Str { value } => {
+            if text_mentions_excluded(ex, value) { std.json.Value.Str { value: "[EXCLUDED]" } }
+            else { std.json.Value.Str { value: value.clone() } }
+        }
+        .List { items } => {
+            let kept: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let it = items.get(i)
+                if !json_mentions_excluded(ex, it, depth + 1u64) {
+                    kept.push(it.clone())
+                } else if it.is_object() {
+                    kept.push(scrub_excluded_json(ex, it, depth + 1u64))
+                }
+            }
+            to_json_value(kept)
+        }
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if text_mentions_excluded(ex, k) { continue }
+                if k == "changed_variables" || k == "trigger" || k == "to_state" || k == "from_state" {
+                    if json_mentions_excluded(ex, val, depth + 1u64) {
+                        obj.push(k, std.json.Value.Str { value: "[EXCLUDED]" })
+                        continue
+                    }
+                }
+                obj.push(k, scrub_excluded_json(ex, val, depth + 1u64))
+            }
+            obj.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
 pub fn diag_traces_list(
     ep: HaEndpoint,
     mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
@@ -106,9 +204,13 @@ pub fn diag_traces_list(
                 if json_str_field(r, "item_id") is .Some(v) { row.push("item_id", std.json.Value.Str { value: move v }) }
                 if json_str_field(r, "state") is .Some(v) { row.push("state", std.json.Value.Str { value: move v }) }
                 if json_str_field(r, "script_execution") is .Some(v) { row.push("script_execution", std.json.Value.Str { value: move v }) }
-                if json_str_field(r, "trigger") is .Some(v) { row.push("trigger", std.json.Value.Str { value: move v }) }
+                if json_str_field(r, "trigger") is .Some(v) {
+                    row.push("trigger", std.json.Value.Str { value: if text_mentions_excluded(m.config.exclusions, v) { "[EXCLUDED]" } else { move v } })
+                }
                 if json_str_field(r, "last_step") is .Some(v) { row.push("last_step", std.json.Value.Str { value: move v }) }
-                if json_str_field(r, "error") is .Some(v) { row.push("error", std.json.Value.Str { value: move v }) }
+                if json_str_field(r, "error") is .Some(v) {
+                    row.push("error", std.json.Value.Str { value: if text_mentions_excluded(m.config.exclusions, v) { "[EXCLUDED]" } else { move v } })
+                }
                 if r.get_view("timestamp") is .Some(ts) { row.push("timestamp", ts.to_owned()) }
                 rows.push(row.finish())
             }
@@ -134,7 +236,9 @@ pub fn diag_traces_summary(
     let (dom, resolved_opt) = check_and_resolve_trace_target(mirror_slot, lk.domain, .Some(lk.item_id.clone()))?
     let resolved_id = resolved_opt ?? lk.item_id.clone()
     let payload = "{\"type\":\"trace/get\",\"domain\":${std.json.encode(dom)},\"item_id\":${std.json.encode(resolved_id)},\"run_id\":${std.json.encode(lk.run_id)}}"
-    let raw = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
+    let raw_unfiltered = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
+    let ex = std.sync.Shared.with_mutex<SiteMirror, SiteExclusionRules>(mirror_slot) { m => m.config.exclusions.clone() }
+    let raw = scrub_excluded_json(ex, raw_unfiltered)
 
     let steps: Vec<std.json.Value> = []
     if raw.get_view("trace") is .Some(tr) {
@@ -190,7 +294,9 @@ pub fn diag_traces_step(
     let (dom, resolved_opt) = check_and_resolve_trace_target(mirror_slot, lk.domain, .Some(lk.item_id.clone()))?
     let resolved_id = resolved_opt ?? lk.item_id.clone()
     let payload = "{\"type\":\"trace/get\",\"domain\":${std.json.encode(dom)},\"item_id\":${std.json.encode(resolved_id)},\"run_id\":${std.json.encode(lk.run_id)}}"
-    let raw = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
+    let raw_unfiltered = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
+    let ex = std.sync.Shared.with_mutex<SiteMirror, SiteExclusionRules>(mirror_slot) { m => m.config.exclusions.clone() }
+    let raw = scrub_excluded_json(ex, raw_unfiltered)
     let tr = raw.get_view("trace") ?? return .Err("Trace payload missing 'trace' map")
     let step_val = tr.get_view(step_path) ?? return .Err("Step path '${step_path}' not found in trace")
     let out = std.json.object()
@@ -198,7 +304,7 @@ pub fn diag_traces_step(
     out.push("item_id", std.json.Value.Str { value: move resolved_id })
     out.push("run_id", std.json.Value.Str { value: lk.run_id.clone() })
     out.push("path", std.json.Value.Str { value: step_path.clone() })
-    out.push("step", step_val.to_owned())
+    out.push("step", scrub_excluded_json(ex, step_val.to_owned()))
     .Ok(out.finish())
 }
 
@@ -208,7 +314,7 @@ pub struct LogFilter {
     pub limit: u64 = 50u64
 }
 
-pub fn diag_logs_core(ep: HaEndpoint, f: LogFilter) -> Result<std.json.Value, str> needs { http.Client } {
+pub fn diag_logs_core(ep: HaEndpoint, exclusions: SiteExclusionRules, f: LogFilter) -> Result<std.json.Value, str> needs { http.Client } {
     let raw = match ha_rest_get(ep, "/api/error_log", 1_048_576u64) {
         .Ok(t) => move t,
         .Err(m) => {
@@ -227,6 +333,7 @@ pub fn diag_logs_core(ep: HaEndpoint, f: LogFilter) -> Result<std.json.Value, st
     for line in safe.split("\n") {
         let t = line.trim()
         if t.is_empty() { continue }
+        if text_mentions_excluded(exclusions, t) { continue }
         if !lvl.is_empty() && !t.contains(lvl) { continue }
         if !needle.is_empty() && !std.text.ascii_lower_str(t).contains(needle) { continue }
         matched.push(t.clone())
@@ -247,6 +354,7 @@ pub fn diag_logs_core(ep: HaEndpoint, f: LogFilter) -> Result<std.json.Value, st
 
 pub fn diag_logs_system(
     ep: HaEndpoint,
+    exclusions: SiteExclusionRules,
     limit: u64,
 ) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let raw = rpc_to_result(ha_ws_call(ep, r#"{"type":"system_log/list"}"#, 10_000u64))?
@@ -254,10 +362,11 @@ pub fn diag_logs_system(
     let rows: Vec<std.json.Value> = []
     let total: u64 = 0u64
     if raw is .List { items } {
-        total = items.len()
-        let take = if total < cap { total } else { cap }
-        for i in 0..take {
+        for i in 0..items.len() {
             let entry = items.get(i)
+            if json_mentions_excluded(exclusions, entry) { continue }
+            total += 1u64
+            if rows.len() >= cap { continue }
             // Apply stateful multi-line redact_log_text over system_log `message` arrays (catches multi-line PEM/PGP blocks).
             if entry is .Object { keys, values } {
                 let obj = std.json.object()
@@ -305,6 +414,7 @@ pub fn diag_logs_system(
 
 pub fn diag_logs_supervisor(
     ep: HaEndpoint,
+    exclusions: SiteExclusionRules,
     service: str,
     lines: u64,
 ) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
@@ -329,7 +439,9 @@ pub fn diag_logs_supervisor(
                             let clean = redact_log_text(joined)
                             let safe_lines: Vec<str> = []
                             if items.len() > 0u64 {
-                                for ln in clean.split("\n") { safe_lines.push(ln.clone()) }
+                                for ln in clean.split("\n") {
+                                    if !text_mentions_excluded(exclusions, ln) { safe_lines.push(ln.clone()) }
+                                }
                             }
                             obj.push("lines", to_json_value(safe_lines))
                             continue
@@ -512,8 +624,27 @@ pub fn diag_stats_get(
 
 pub fn diag_repairs_list(
     ep: HaEndpoint,
+    exclusions: SiteExclusionRules,
 ) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    rpc_to_result(ha_ws_call(ep, r#"{"type":"repairs/list_issues"}"#, 10_000u64))
+    let raw = rpc_to_result(ha_ws_call(ep, r#"{"type":"repairs/list_issues"}"#, 10_000u64))?
+    if !site_has_exclusions(exclusions) {
+        return .Ok(move raw)
+    }
+    let issues_val = raw.get_view("issues") ?? return .Ok(move raw)
+    if issues_val is .List { items } {
+        let kept: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let issue = items.get(i)
+            let dom = std.text.ascii_lower_str((json_str_field(issue, "domain") ?? "").trim())
+            if dom.is_empty() || is_domain_excluded(exclusions, dom) { continue }
+            if json_mentions_excluded(exclusions, issue) { continue }
+            kept.push(issue.clone())
+        }
+        let out = std.json.object()
+        out.push("issues", to_json_value(kept))
+        return .Ok(out.finish())
+    }
+    .Ok(move raw)
 }
 
 pub fn diag_config_check(ep: HaEndpoint) -> Result<std.json.Value, str> needs { http.Client } {
@@ -526,6 +657,7 @@ priv fn is_related_item_excluded(mirror: SiteMirror, key_type: str, item_id: str
     let kt = std.text.ascii_lower_str(key_type.trim())
     match kt {
         "entity" => is_entity_excluded(mirror.config.exclusions, item_id),
+        "device" => is_device_excluded(mirror, item_id),
         "automation" | "script" | "scene" | "group" => is_config_object_excluded(mirror, kt, item_id),
         _ => false,
     }
@@ -546,7 +678,7 @@ pub fn diag_related(
     }
     let payload = "{\"type\":\"search/related\",\"item_type\":${std.json.encode(norm_type)},\"item_id\":${std.json.encode(item_id)}}"
     let raw = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
-    // Filter excluded items out of entity, automation, script, scene, and group lists.
+    // Filter excluded items out of entity, device, automation, script, scene, and group lists.
     if raw is .Object { keys, values } {
         return std.sync.Shared.with_mutex<SiteMirror, Result<std.json.Value, str>>(mirror_slot) { m =>
             let obj = std.json.object()
@@ -554,7 +686,7 @@ pub fn diag_related(
                 let k = keys.get(i).clone()
                 let v = values.get(i)
                 let lk = std.text.ascii_lower_str(k)
-                if lk == "entity" || lk == "automation" || lk == "script" || lk == "scene" || lk == "group" {
+                if lk == "entity" || lk == "device" || lk == "automation" || lk == "script" || lk == "scene" || lk == "group" {
                     let kept: Vec<str> = []
                     if v is .List { items } {
                         for j in 0..items.len() {

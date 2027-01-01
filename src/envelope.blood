@@ -47,6 +47,15 @@ pub fn err_envelope(site: Option<str>, move err: ToolError) -> ToolEnvelope {
     }
 }
 
+pub fn err_envelope_with_data(site: Option<str>, move err: ToolError, move data: std.json.Value) -> ToolEnvelope {
+    ToolEnvelope {
+        ok: false,
+        site: site.clone(),
+        data: move data,
+        error: .Some(move err),
+    }
+}
+
 // Parse an opaque offset cursor of the form "o:<non-negative-int>".
 // Returns .Err on malformed non-empty cursor so callers never loop silently at offset 0.
 pub fn parse_offset_cursor_checked(cursor: Option<str>) -> Result<u64, str> {
@@ -117,6 +126,12 @@ pub fn slice_utf8_prefix(s: str, max_bytes: u64) -> str {
 // Encode a ToolEnvelope into an mcp.Tool.Result, strictly enforcing HARD_TOOL_OUTPUT_BYTES
 // even under 6x JSON escaping expansion.
 pub fn envelope_to_tool_result(move env: ToolEnvelope) -> mcp.Tool.Result {
+    // Always bound env.site so untrusted large site strings cannot defeat HARD_TOOL_OUTPUT_BYTES.
+    let safe_site: Option<str> = match env.site {
+        .Some(s) => .Some(slice_utf8_prefix(s, 64u64)),
+        .None => .None,
+    }
+    env.site = safe_site.clone()
     // Always scrub credentials/URLs/tokens from ToolError fields even below MAX_TOOL_OUTPUT_BYTES.
     if env.error is .Some(e) {
         env.error = .Some(ToolError {
@@ -182,7 +197,7 @@ pub fn envelope_to_tool_result(move env: ToolEnvelope) -> mcp.Tool.Result {
         obj.push("original_bytes", std.json.Value.from_u64(encoded.len()))
         let capped = ToolEnvelope {
             ok: env.ok,
-            site: env.site.clone(),
+            site: safe_site.clone(),
             data: obj.finish(),
             warnings: warnings.clone(),
             truncated: true,
@@ -197,10 +212,10 @@ pub fn envelope_to_tool_result(move env: ToolEnvelope) -> mcp.Tool.Result {
         budget = budget / 2u64
     }
     if final_out.is_empty() {
-        // Worst-case fallback with empty preview & bounded error/cursor guarantees <= HARD_TOOL_OUTPUT_BYTES.
+        // Worst-case fallback with empty preview & bounded site/error/cursor guarantees <= HARD_TOOL_OUTPUT_BYTES.
         let minimal = ToolEnvelope {
             ok: env.ok,
-            site: env.site.clone(),
+            site: move safe_site,
             data: std.json.Value.Null,
             warnings: ["Output exceeded hard 32 KiB limit; narrow filters or return smaller slices."],
             truncated: true,
@@ -241,6 +256,17 @@ test "envelope caps quote-heavy escaping payloads strictly under HARD_TOOL_OUTPU
     }
     assert parse_offset_cursor_checked(.Some("bad")).is_err()
     assert parse_offset_cursor_checked(.Some("o:42")) == .Ok(42u64)
+
+    // Oversized site strings must be bounded and stay strictly under HARD_TOOL_OUTPUT_BYTES.
+    let huge_site = std.bytes.Bytes.with_capacity(40_000u64)
+    for _ in 0..4_000u64 { huge_site.push_str("aaaaaaaaaa") }
+    let env_site = err_envelope(.Some(huge_site.into_str_lossy()), ToolError { code: "UNKNOWN_SITE", message: "bad site" })
+    let res_site = envelope_to_tool_result(move env_site)
+    assert res_site.is_error()
+    match res_site.content[0] {
+        mcp.Content.Text { text } => assert text.len() <= HARD_TOOL_OUTPUT_BYTES,
+        _ => assert false,
+    }
 }
 
 test "paginate_values slices cleanly with offset cursors and byte limits" {

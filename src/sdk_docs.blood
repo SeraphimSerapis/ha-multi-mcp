@@ -157,21 +157,21 @@ priv fn all_sdk_entries() -> Vec<SdkEntry> {
         SdkEntry {
             name: "ha.automations / ha.scripts / ha.scenes (edit)",
             tool: "ha_edit",
-            signature: "ha.automations.patch{id, if_revision, ops={{op='replace', path='/conditions/0/state', expected='off', value='on'}}} | .create | .delete | .restore",
+            signature: "ha.automations.patch{id, if_revision, ops={{op='replace', path='/conditions/0/state', expected='off', value='on'}}} | .create | .delete{id, if_revision} | .restore{id, backup_id, if_revision|allow_missing=true}",
             summary: "Lossless 0-based JSON Pointer patching with mandatory if_revision + expected old value, pre-edit validator, atomic backup, and reload verify.",
             example: "return ha.automations.patch{id='bench_test_automation', if_revision=rev, ops={{op='replace', path='/conditions/0/state', expected='on', value='off'}}}",
         },
         SdkEntry {
             name: "ha.dashboards (edit)",
             tool: "ha_edit",
-            signature: "ha.dashboards.patch{url_path?, if_revision, ops={...}} | ha.dashboards.restore{url_path?, backup_id}",
+            signature: "ha.dashboards.patch{url_path?, if_revision, ops={...}} | ha.dashboards.restore{url_path?, backup_id, if_revision}",
             summary: "Lossless Lovelace dashboard patching preserving untouched nulls, empty arrays (ha.array()), empty objects (ha.object()), and 64-bit ints.",
             example: "return ha.dashboards.patch{url_path='bench-dash', if_revision=rev, ops={{op='replace', path='/views/0/cards/0/title', expected='Old', value='New'}}}",
         },
         SdkEntry {
             name: "ha.helpers / ha.registries / calendar / todo / energy (edit)",
             tool: "ha_edit",
-            signature: "ha.helpers.create|update|delete{type, ...} | ha.registries.update_entity|bulk_update{updates}|update_device{device_id,...}|area_create|area_update|area_delete|label_create|label_delete | ha.calendar.create|delete{entity_id,...} | ha.todo.add|update|remove{entity_id,...} | ha.energy.save_prefs{...}",
+            signature: "ha.helpers.create|update|delete{type, ...} | ha.registries.update_entity|bulk_update{updates}|update_device{device_id,...}|area_create|area_update|area_delete|label_create|label_delete | ha.calendar.create{entity_id,...}|delete{entity_id, uid, recurrence_id?, recurrence_range?} | ha.todo.add|update|remove{entity_id,...} | ha.energy.save_prefs{...}",
             summary: "Manage storage helpers (create/update/delete) + config-flow helpers (create: utility_meter, threshold, plus template/group with menu_option), bulk registry edits, calendars, to-dos, and energy.",
             example: "return ha.registries.update_entity{entity_id='light.desk', area_id='office', labels={'workspace'}}",
         },
@@ -193,7 +193,7 @@ priv fn guide_text(topic: str) -> Option<str> {
             "AUTOMATION & SCRIPT EDITING GUIDE:\n1. Call ha_read: `ha.automations.get{site='<site>', id='...'}` to get `revision` (`sha256:...`) and current JSON (note: in Lua empty JSON arrays `[]` appear as empty tables `{}`; use `ha.array()` when expecting/writing `[]`).\n2. Patch with ha_edit using 0-based JSON Pointer ops + mandatory `if_revision` + `expected` old value: `ha.automations.patch{id='...', if_revision=rev, ops={{op='replace', path='/conditions/0/state', expected='off', value='on'}}}`.\n3. Lossless helpers: use `ha.null` for JSON null, `ha.array()` for empty `[]`, `ha.object()` for empty `{}`. `op='add'` only creates new keys/elements; use `op='replace'` with `expected` to overwrite existing keys.\n4. Server validates entity_ids/areas/services, refuses `[REDACTED]` echoes, writes an atomic backup under `<data_dir>/backups/`, applies the patch, reloads the domain, and verifies read-back."
         ),
         "guide:dashboard" => .Some(
-            "DASHBOARD EDITING GUIDE:\n1. Discover custom dashboards via `ha.dashboards.list{site='<site>'}` and fetch config + `revision` via `ha.dashboards.get{site='<site>', url_path='...'}` (omit `url_path` or pass nil for the default Overview dashboard; `dashboards.get` returns `url_path=null` for default). Note: empty `[]` reads as `{}` in Lua; pass `ha.array()` when matching `[]`.\n2. Patch only target paths with 0-based JSON Pointer + `if_revision` + `expected` via `ha.dashboards.patch` (omit `url_path` for default Overview). Untouched sibling nulls, empty arrays, and 64-bit ints remain byte-for-byte intact.\n3. Roll back anytime with `ha.dashboards.restore{url_path=..., backup_id='...'}`."
+            "DASHBOARD EDITING GUIDE:\n1. Discover custom dashboards via `ha.dashboards.list{site='<site>'}` and fetch config + `revision` via `ha.dashboards.get{site='<site>', url_path='...'}` (omit `url_path` or pass nil for the default Overview dashboard; `dashboards.get` returns `url_path=null` for default). Note: empty `[]` reads as `{}` in Lua; pass `ha.array()` when matching `[]`.\n2. Patch only target paths with 0-based JSON Pointer + `if_revision` + `expected` via `ha.dashboards.patch` (omit `url_path` for default Overview). Untouched sibling nulls, empty arrays, and 64-bit ints remain byte-for-byte intact.\n3. Roll back anytime with `ha.dashboards.restore{url_path=..., backup_id='...', if_revision=current_rev}` (backs up current dashboard before restoring)."
         ),
         "guide:debug" => .Some(
             "DEBUGGING PLAYBOOK:\n1. Broken entities/entries: `ha.broken{site='<site>', group_by='integration'}` and `ha.integrations.list{site='<site>'}`.\n2. Automation did not fire: `ha.traces.list{site='<site>', domain='automation', item_id='...'}` -> `ha.traces.summary{site='<site>', domain='automation', item_id='...', run_id='...'}` -> `ha.traces.step{..., path='condition/0'}`.\n3. Logs & repairs: `ha.logs.get{site='<site>', level='ERROR', limit=50}`, `ha.repairs.list{site='<site>'}`, and `ha.logs.supervisor{site='<site>', service='core', lines=100}`.\n4. Pre-rename impact: `ha.references{site='<site>', entity_id='...'}`."
@@ -208,7 +208,7 @@ priv fn guide_text(topic: str) -> Option<str> {
             "HA_MULTI_BRIDGE COMPANION COMPONENT GUIDE:\n1. Optional Home Assistant custom component (`ha_multi_bridge`, admin-only WS commands).\n2. Provides `/config/*.yaml` allowlisted reads (`ha.yaml.list`, `ha.yaml.read`), opt-in raw text patching (`allow_file_edits=true`) with transactional HA config check and rollback (returns `rollback_conflict` without clobbering if modified externally during check), and bounded Supervisor journal logs.\n3. Blocks `.storage/*`, `secrets.yaml`, UI-owned `automations.yaml`/`scripts.yaml`/`scenes.yaml`, dangerous keys (`shell_command`, `command_line`, `python_script`, `rest_command`, `http`, `auth_providers`), and introducing/modifying `!secret`, `!env_var`, or `!include*` tags."
         ),
         "guide:events" => .Some(
-            "SEP-3415 MCP EVENTS GUIDE:\n1. Active real-time streams emitted by the site mirror: `ha.entity_unavailable`, `ha.repair_changed`, `ha.integration_fault`, `ha.site_connectivity` (plus reserved catalog types `ha.automation_failure`, `ha.state_threshold`).\n2. Read via MCP `events/list`, `events/poll`, or `events/stream` on `/mcp/ro` or `/mcp` (restart-safe `boot_id:seq` cursors returning `truncated: true` after restart; webhook `events/subscribe` returns -32026 in v1).\n3. Inside `ha_read`, inspect recent buffered occurrences anytime via `ha.events.recent{site='<site>', limit=20}`."
+            "SEP-3415 MCP EVENTS GUIDE:\n1. Active real-time streams emitted by the site mirror: `ha.entity_unavailable`, `ha.repair_changed`, `ha.integration_fault`, `ha.site_connectivity`.\n2. Read via MCP `events/list`, `events/poll`, or bounded snapshot-and-close `events/stream` on `/mcp/ro` or `/mcp` (restart-safe `boot_id:seq` cursors returning `truncated: true` after restart; webhook `events/subscribe` returns -32026 in v1).\n3. Inside `ha_read`, inspect recent buffered occurrences anytime via `ha.events.recent{site='<site>', limit=20}`."
         ),
         _ => .None,
     }

@@ -170,9 +170,11 @@ priv fn supervisor_api_call_mut(
     }
 }
 
-// REST DELETE helper for removing automations, scripts, and scenes.
-pub fn ha_rest_delete(ep: HaEndpoint, path: str) -> Result<str, str> needs { http.Client } {
-    if ep.token.is_empty() { return .Err("No HA access token configured for this site") }
+// REST DELETE helper returning structured 4xx vs transport/5xx outcome.
+pub fn ha_rest_delete_detailed(ep: HaEndpoint, path: str) -> HaRestResult needs { http.Client } {
+    if ep.token.is_empty() {
+        return .ClientError { status: 401u16, body: "No HA access token configured for this site" }
+    }
     let clean = if ep.url.ends_with("/") { ep.url[0..(ep.url.len() - 1u64)].clone() } else { ep.url.clone() }
     let url = "${clean}${path}"
     let opts = http.RequestOptions {
@@ -181,20 +183,71 @@ pub fn ha_rest_delete(ep: HaEndpoint, path: str) -> Result<str, str> needs { htt
         max_response_bytes: .Some(1_048_576u64),
     }
     let resp = try { http.Client.delete(url, opts)? } catch {
-        http.ClientError.Request { kind: .Tls { .. }, .. } => return .Err("HA REST DELETE TLS handshake or certificate verification error for ${path}"),
-        http.ClientError.Request { kind: .Timeout { .. }, .. } => return .Err("HA REST DELETE timed out for ${path}"),
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("HA REST DELETE failed for ${path}"),
+        http.ClientError.Request { kind: .Tls { .. }, .. } => return .TransportOrServerError("HA REST DELETE TLS handshake or certificate verification error for ${path}"),
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => return .TransportOrServerError("HA REST DELETE timed out for ${path}"),
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .TransportOrServerError("HA REST DELETE failed for ${path}"),
     }
     if resp.status == 401u16 {
-        return .Err("HA_AUTH_INVALID: HA REST DELETE ${path} returned HTTP 401 (auth_invalid)")
+        return .ClientError { status: 401u16, body: "HTTP 401 Unauthorized on ${path} (admin HA token required for this endpoint, or token revoked)" }
+    }
+    if resp.status >= 400u16 && resp.status < 500u16 {
+        let raw_err = try { resp.text()? } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => "(unreadable HTTP ${resp.status} response body)",
+        }
+        let safe_body = slice_utf8_prefix(redact_error_message(raw_err), 512u64)
+        return .ClientError { status: resp.status, body: move safe_body }
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
-        return .Err("HA REST DELETE ${path} returned HTTP ${resp.status}")
+        return .TransportOrServerError("HA REST DELETE ${path} returned HTTP ${resp.status}")
     }
     let txt = try { resp.text()? } catch {
-        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("Invalid UTF-8 in HA REST DELETE response"),
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .TransportOrServerError("Invalid UTF-8 in HA REST DELETE response"),
     }
     .Ok(move txt)
+}
+
+// REST DELETE helper for removing automations, scripts, scenes, and aborting config flows.
+pub fn ha_rest_delete(ep: HaEndpoint, path: str) -> Result<str, str> needs { http.Client } {
+    match ha_rest_delete_detailed(ep, path) {
+        .Ok(txt) => .Ok(move txt),
+        .ClientError { status, body } => {
+            if body.is_empty() { .Err("HA REST DELETE ${path} returned HTTP ${status}") }
+            else { .Err("HA REST DELETE ${path} returned HTTP ${status}: ${body}") }
+        }
+        .TransportOrServerError(msg) => .Err(move msg),
+    }
+}
+
+priv fn post_rest_mutation(
+    ep: HaEndpoint,
+    path: str,
+    body_json: str,
+    max_bytes: u64,
+    wrote_flag: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Result<str, str> needs { http.Client } {
+    match ha_rest_post_detailed(ep, path, body_json, max_bytes) {
+        .Ok(txt) => { mark_write_attempted(wrote_flag); .Ok(move txt) }
+        .ClientError { status, body } => {
+            if body.is_empty() { .Err("HA rejected write to ${path} with HTTP ${status}") }
+            else { .Err("HA rejected write to ${path} with HTTP ${status}: ${body}") }
+        }
+        .TransportOrServerError(msg) => { mark_write_attempted(wrote_flag); .Err(move msg) }
+    }
+}
+
+priv fn delete_rest_mutation(
+    ep: HaEndpoint,
+    path: str,
+    wrote_flag: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Result<str, str> needs { http.Client } {
+    match ha_rest_delete_detailed(ep, path) {
+        .Ok(txt) => { mark_write_attempted(wrote_flag); .Ok(move txt) }
+        .ClientError { status, body } => {
+            if body.is_empty() { .Err("HA rejected delete of ${path} with HTTP ${status}") }
+            else { .Err("HA rejected delete of ${path} with HTTP ${status}: ${body}") }
+        }
+        .TransportOrServerError(msg) => { mark_write_attempted(wrote_flag); .Err(move msg) }
+    }
 }
 
 // Build a safe HA WS command payload that strictly rejects caller-supplied reserved keys ("id", "type")
@@ -233,7 +286,7 @@ priv fn ha_rest_config_exists(ep: HaEndpoint, path: str) -> Result<bool, str> ne
         http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .Err("HA REST existence check failed for ${path}"),
     }
     if resp.status == 401u16 {
-        return .Err("HA_AUTH_INVALID: HA REST existence check for ${path} returned HTTP 401 (auth_invalid)")
+        return .Err("HTTP 401 Unauthorized on ${path} (admin HA token required for this endpoint, or token revoked)")
     }
     if resp.status == 404u16 { return .Ok(false) }
     if resp.status >= 200u16 && resp.status < 300u16 { return .Ok(true) }
@@ -307,14 +360,17 @@ priv fn patch_rest_config_object(
         std.sys.IoError { .. } => return .Err("Failed to persist pre-edit atomic backup"),
     }
 
-    mark_write_attempted(wrote_flag)
-    let _ = ha_rest_post(ep, "${api_prefix}/${id}", patched.encode(), 262_144u64)?
+    let intended_rev = compute_doc_revision(patched)
+    let _ = post_rest_mutation(ep, "${api_prefix}/${id}", patched.encode(), 262_144u64, wrote_flag)?
     reload_ha_domain(ep, kind)?
 
     // Post-write read-back verification!
     let verify_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
     let verify_doc = std.json.Value.parse(verify_txt) ?? return .Err("Post-write read-back returned invalid JSON")
     let new_rev = compute_doc_revision(verify_doc)
+    if intended_rev != live_rev && new_rev == live_rev {
+        return .Err("Post-write verification failed: HA returned unchanged revision after ${kind}.patch")
+    }
 
     let out = std.json.object()
     out.push("kind", std.json.Value.Str { value: kind.clone() })
@@ -324,6 +380,134 @@ priv fn patch_rest_config_object(
     out.push("backup_id", std.json.Value.Str { value: move backup_id })
     out.push("reloaded", std.json.Value.Bool { value: true })
     if !vrep.warnings.is_empty() { out.push("warnings", to_json_value(vrep.warnings)) }
+    .Ok(out.finish())
+}
+
+priv fn create_rest_config_object(
+    ep: HaEndpoint,
+    mirror: SiteMirror,
+    kind: str,
+    api_prefix: str,
+    arg_val: std.json.Value,
+    wrote_flag: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Result<std.json.Value, str> needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let id = json_str_field(arg_val, "id") ?? return .Err("${kind}s.create requires 'id'")
+    if !is_safe_config_id(id) { return .Err("Invalid ${kind} id '${id}'") }
+    if is_new_config_object_excluded(mirror, kind, id) {
+        return .Err("${kind} '${id}' is excluded on site '${mirror.config.name}'.")
+    }
+    if ha_rest_config_exists(ep, "${api_prefix}/${id}")? {
+        return .Err("${kind} '${id}' already exists; use ha.${kind}s.patch with if_revision to modify it.")
+    }
+    let cfg = try { arg_val.get("config")? } catch { std.NotFound { .. } => return .Err("${kind}s.create requires 'config'") }
+    let clean_cfg = unwrap_lossless_sentinels(cfg)
+    let vrep = validate_ha_config_object(mirror, clean_cfg)
+    if !vrep.errors.is_empty() { return .Err("Validation failed: ${vrep.errors[0]}") }
+    let _ = post_rest_mutation(ep, "${api_prefix}/${id}", clean_cfg.encode(), 262_144u64, wrote_flag)?
+    reload_ha_domain(ep, kind)?
+    let verify_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
+    let verify_doc = std.json.Value.parse(verify_txt) ?? return .Err("Post-create read-back returned invalid JSON for ${kind} '${id}'")
+    let final_rev = compute_doc_revision(verify_doc)
+    let out = std.json.object()
+    out.push("created", std.json.Value.Bool { value: true })
+    out.push("id", std.json.Value.Str { value: move id })
+    out.push("revision", std.json.Value.Str { value: move final_rev })
+    .Ok(out.finish())
+}
+
+priv fn delete_rest_config_object(
+    ep: HaEndpoint,
+    mirror: SiteMirror,
+    data_dir: str,
+    kind: str,
+    api_prefix: str,
+    arg_val: std.json.Value,
+    wrote_flag: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Result<std.json.Value, str> needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let raw_id = json_str_field(arg_val, "id") ?? return .Err("${kind}s.delete requires 'id'")
+    let if_rev = json_str_field(arg_val, "if_revision") ?? return .Err("${kind}s.delete requires 'if_revision'")
+    if is_config_object_excluded(mirror, kind, raw_id) {
+        return .Err("${kind} '${raw_id}' not found on site '${mirror.config.name}'.")
+    }
+    let id = resolve_config_id_from_mirror(mirror, kind, raw_id)
+    if !is_safe_config_id(id) { return .Err("Invalid ${kind} id '${id}'") }
+    if is_config_object_excluded(mirror, kind, id) {
+        return .Err("${kind} '${id}' not found on site '${mirror.config.name}'.")
+    }
+    let live_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
+    let live_doc = std.json.Value.parse(live_txt) ?? return .Err("Malformed live ${kind} config")
+    if compute_doc_revision(live_doc) != if_rev { return .Err("REVISION_CONFLICT on ${kind} '${id}'") }
+    let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: kind.clone(), resource_id: id.clone() }
+    let bid = try { write_object_backup(bspec, live_doc)? } catch { std.sys.IoError { .. } => return .Err("Backup failed") }
+    let _ = delete_rest_mutation(ep, "${api_prefix}/${id}", wrote_flag)?
+    reload_ha_domain(ep, kind)?
+    let out = std.json.object()
+    out.push("deleted", std.json.Value.Bool { value: true })
+    out.push("id", std.json.Value.Str { value: move id })
+    out.push("backup_id", std.json.Value.Str { value: move bid })
+    .Ok(out.finish())
+}
+
+priv fn restore_rest_config_object(
+    ep: HaEndpoint,
+    mirror: SiteMirror,
+    data_dir: str,
+    kind: str,
+    api_prefix: str,
+    arg_val: std.json.Value,
+    wrote_flag: std.sync.Shared<std.sync.Atomic<u32>>,
+) -> Result<std.json.Value, str> needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let raw_id = json_str_field(arg_val, "id") ?? return .Err("${kind}s.restore requires 'id'")
+    let bid = json_str_field(arg_val, "backup_id") ?? return .Err("${kind}s.restore requires 'backup_id'")
+    let allow_missing = match arg_val.get_view("allow_missing") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let if_rev = json_str_field(arg_val, "if_revision")
+    if !allow_missing && if_rev.is_none() {
+        return .Err("${kind}s.restore requires 'if_revision' of the current object (or explicit allow_missing=true for a deleted object).")
+    }
+    if is_new_config_object_excluded(mirror, kind, raw_id) {
+        return .Err("${kind} '${raw_id}' not found on site '${mirror.config.name}'.")
+    }
+    let id = resolve_config_id_from_mirror(mirror, kind, raw_id)
+    if !is_safe_config_id(id) { return .Err("Invalid ${kind} id '${id}'") }
+    if !allow_missing && is_config_object_excluded(mirror, kind, id) {
+        return .Err("${kind} '${id}' not found on site '${mirror.config.name}'.")
+    }
+    let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: kind.clone(), resource_id: id.clone() }
+    let doc = try { read_object_backup(bspec, bid)? } catch { std.sys.IoError { .. } => return .Err("Backup '${bid}' not found") }
+    let vrep = validate_ha_config_object(mirror, doc)
+    if !vrep.errors.is_empty() { return .Err("Backup validation failed: ${vrep.errors[0]}") }
+
+    // Check current live revision and back up intervening state BEFORE overwriting!
+    let pre_backup_id: Option<str> = .None
+    let exists_now = ha_rest_config_exists(ep, "${api_prefix}/${id}")?
+    if exists_now {
+        let want_rev = if_rev ?? return .Err("REVISION_CONFLICT: ${kind} '${id}' currently exists; pass its current 'if_revision' instead of allow_missing=true.")
+        let live_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
+        let live_doc = std.json.Value.parse(live_txt) ?? return .Err("Malformed live ${kind} config")
+        if compute_doc_revision(live_doc) != want_rev {
+            return .Err("REVISION_CONFLICT: ${kind} '${id}' changed since last read; re-read before restoring.")
+        }
+        let pbid = try { write_object_backup(bspec, live_doc)? } catch {
+            std.sys.IoError { .. } => return .Err("Failed to persist pre-restore backup")
+        }
+        pre_backup_id = .Some(move pbid)
+    } else if !allow_missing {
+        return .Err("REVISION_CONFLICT: ${kind} '${id}' no longer exists; pass allow_missing=true to restore a deleted object.")
+    }
+
+    let _ = post_rest_mutation(ep, "${api_prefix}/${id}", doc.encode(), 262_144u64, wrote_flag)?
+    reload_ha_domain(ep, kind)?
+    let verify_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
+    let verify_doc = std.json.Value.parse(verify_txt) ?? return .Err("Post-restore read-back returned invalid JSON")
+    let out = std.json.object()
+    out.push("restored", std.json.Value.Bool { value: true })
+    out.push("id", std.json.Value.Str { value: move id })
+    out.push("backup_id", std.json.Value.Str { value: move bid })
+    out.push("new_revision", std.json.Value.Str { value: compute_doc_revision(verify_doc) })
+    if pre_backup_id is .Some(pb) { out.push("pre_restore_backup_id", std.json.Value.Str { value: move pb }) }
     .Ok(out.finish())
 }
 
@@ -359,6 +543,11 @@ priv fn patch_dashboard_object(
     }
 
     let patched = apply_json_patches(live_doc, ops.view_of())?
+    let vrep = validate_ha_config_object(mirror, patched)
+    if !vrep.errors.is_empty() {
+        return .Err("Pre-edit dashboard validation failed: ${vrep.errors[0]}")
+    }
+    let intended_rev = compute_doc_revision(patched)
     let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: "dashboard", resource_id: res_id.clone() }
     let backup_id = try { write_object_backup(bspec, live_doc)? } catch {
         std.sys.IoError { .. } => return .Err("Failed to persist dashboard backup"),
@@ -381,6 +570,10 @@ priv fn patch_dashboard_object(
         .AuthInvalid(msg) => return .Err("HA_AUTH_INVALID: ${msg}"),
         .TransportError(msg) => return .Err(move msg),
     }
+    let new_rev = compute_doc_revision(verify_doc)
+    if intended_rev != live_rev && new_rev == live_rev {
+        return .Err("Post-write verification failed: dashboard returned unchanged revision after save")
+    }
     let out = std.json.object()
     out.push("kind", std.json.Value.Str { value: "dashboard" })
     out.push("url_path", match url_path {
@@ -388,7 +581,7 @@ priv fn patch_dashboard_object(
         .None => std.json.Value.Null,
     })
     out.push("previous_revision", std.json.Value.Str { value: move live_rev })
-    out.push("new_revision", std.json.Value.Str { value: compute_doc_revision(verify_doc) })
+    out.push("new_revision", std.json.Value.Str { value: move new_rev })
     out.push("backup_id", std.json.Value.Str { value: move backup_id })
     .Ok(out.finish())
 }
@@ -410,79 +603,13 @@ pub fn dispatch_edit_op(
         return patch_rest_config_object(ep, mirror, data_dir, "automation", "/api/config/automation/config", arg_val, wrote_flag)
     }
     if op == "automations.create" {
-        let id = json_str_field(arg_val, "id") ?? return .Err("automations.create requires 'id'")
-        if !is_safe_config_id(id) { return .Err("Invalid automation id '${id}'") }
-        if is_config_object_excluded(mirror, "automation", id) {
-            return .Err("Automation '${id}' is excluded on site '${mirror.config.name}'.")
-        }
-        if ha_rest_config_exists(ep, "/api/config/automation/config/${id}")? {
-            return .Err("Automation '${id}' already exists; use ha.automations.patch with if_revision to modify it.")
-        }
-        let cfg = try { arg_val.get("config")? } catch { std.NotFound { .. } => return .Err("automations.create requires 'config'") }
-        let clean_cfg = unwrap_lossless_sentinels(cfg)
-        let vrep = validate_ha_config_object(mirror, clean_cfg)
-        if !vrep.errors.is_empty() { return .Err("Validation failed: ${vrep.errors[0]}") }
-        mark_write_attempted(wrote_flag)
-        let _ = ha_rest_post(ep, "/api/config/automation/config/${id}", clean_cfg.encode(), 262_144u64)?
-        reload_ha_domain(ep, "automation")?
-        let final_rev = match ha_rest_get(ep, "/api/config/automation/config/${id}", 2_097_152u64) {
-            .Ok(txt) => try { compute_doc_revision(std.json.Value.parse(txt)?) } catch { std.json.Bad { .. } => compute_doc_revision(clean_cfg) },
-            .Err(_) => compute_doc_revision(clean_cfg),
-        }
-        let out = std.json.object()
-        out.push("created", std.json.Value.Bool { value: true })
-        out.push("id", std.json.Value.Str { value: move id })
-        out.push("revision", std.json.Value.Str { value: move final_rev })
-        return .Ok(out.finish())
+        return create_rest_config_object(ep, mirror, "automation", "/api/config/automation/config", arg_val, wrote_flag)
     }
     if op == "automations.delete" {
-        let raw_id = json_str_field(arg_val, "id") ?? return .Err("automations.delete requires 'id'")
-        if is_config_object_excluded(mirror, "automation", raw_id) {
-            return .Err("Automation '${raw_id}' not found on site '${mirror.config.name}'.")
-        }
-        let id = resolve_config_id_from_mirror(mirror, "automation", raw_id)
-        if !is_safe_config_id(id) { return .Err("Invalid automation id '${id}'") }
-        if is_config_object_excluded(mirror, "automation", id) {
-            return .Err("Automation '${id}' not found on site '${mirror.config.name}'.")
-        }
-        let if_rev = json_str_field(arg_val, "if_revision") ?? return .Err("automations.delete requires 'if_revision'")
-        let live_txt = ha_rest_get(ep, "/api/config/automation/config/${id}", 2_097_152u64)?
-        let live_doc = std.json.Value.parse(live_txt) ?? return .Err("Malformed live automation config")
-        if compute_doc_revision(live_doc) != if_rev { return .Err("REVISION_CONFLICT on automation '${id}'") }
-        let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: "automation", resource_id: id.clone() }
-        let bid = try { write_object_backup(bspec, live_doc)? } catch { std.sys.IoError { .. } => return .Err("Backup failed") }
-        mark_write_attempted(wrote_flag)
-        let _ = ha_rest_delete(ep, "/api/config/automation/config/${id}")?
-        reload_ha_domain(ep, "automation")?
-        let out = std.json.object()
-        out.push("deleted", std.json.Value.Bool { value: true })
-        out.push("id", std.json.Value.Str { value: move id })
-        out.push("backup_id", std.json.Value.Str { value: move bid })
-        return .Ok(out.finish())
+        return delete_rest_config_object(ep, mirror, data_dir, "automation", "/api/config/automation/config", arg_val, wrote_flag)
     }
     if op == "automations.restore" {
-        let raw_id = json_str_field(arg_val, "id") ?? return .Err("automations.restore requires 'id'")
-        let bid = json_str_field(arg_val, "backup_id") ?? return .Err("automations.restore requires 'backup_id'")
-        if is_config_object_excluded(mirror, "automation", raw_id) {
-            return .Err("Automation '${raw_id}' not found on site '${mirror.config.name}'.")
-        }
-        let id = resolve_config_id_from_mirror(mirror, "automation", raw_id)
-        if !is_safe_config_id(id) { return .Err("Invalid automation id '${id}'") }
-        if is_config_object_excluded(mirror, "automation", id) {
-            return .Err("Automation '${id}' not found on site '${mirror.config.name}'.")
-        }
-        let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: "automation", resource_id: id.clone() }
-        let doc = try { read_object_backup(bspec, bid)? } catch { std.sys.IoError { .. } => return .Err("Backup '${bid}' not found") }
-        let vrep = validate_ha_config_object(mirror, doc)
-        if !vrep.errors.is_empty() { return .Err("Backup validation failed: ${vrep.errors[0]}") }
-        mark_write_attempted(wrote_flag)
-        let _ = ha_rest_post(ep, "/api/config/automation/config/${id}", doc.encode(), 262_144u64)?
-        reload_ha_domain(ep, "automation")?
-        let out = std.json.object()
-        out.push("restored", std.json.Value.Bool { value: true })
-        out.push("id", std.json.Value.Str { value: move id })
-        out.push("backup_id", std.json.Value.Str { value: move bid })
-        return .Ok(out.finish())
+        return restore_rest_config_object(ep, mirror, data_dir, "automation", "/api/config/automation/config", arg_val, wrote_flag)
     }
 
     // Scripts
@@ -490,79 +617,13 @@ pub fn dispatch_edit_op(
         return patch_rest_config_object(ep, mirror, data_dir, "script", "/api/config/script/config", arg_val, wrote_flag)
     }
     if op == "scripts.create" {
-        let id = json_str_field(arg_val, "id") ?? return .Err("scripts.create requires 'id'")
-        if !is_safe_config_id(id) { return .Err("Invalid script id '${id}'") }
-        if is_config_object_excluded(mirror, "script", id) {
-            return .Err("Script '${id}' is excluded on site '${mirror.config.name}'.")
-        }
-        if ha_rest_config_exists(ep, "/api/config/script/config/${id}")? {
-            return .Err("Script '${id}' already exists; use ha.scripts.patch with if_revision to modify it.")
-        }
-        let cfg = try { arg_val.get("config")? } catch { std.NotFound { .. } => return .Err("scripts.create requires 'config'") }
-        let clean_cfg = unwrap_lossless_sentinels(cfg)
-        let vrep = validate_ha_config_object(mirror, clean_cfg)
-        if !vrep.errors.is_empty() { return .Err("Validation failed: ${vrep.errors[0]}") }
-        mark_write_attempted(wrote_flag)
-        let _ = ha_rest_post(ep, "/api/config/script/config/${id}", clean_cfg.encode(), 262_144u64)?
-        reload_ha_domain(ep, "script")?
-        let final_rev = match ha_rest_get(ep, "/api/config/script/config/${id}", 2_097_152u64) {
-            .Ok(txt) => try { compute_doc_revision(std.json.Value.parse(txt)?) } catch { std.json.Bad { .. } => compute_doc_revision(clean_cfg) },
-            .Err(_) => compute_doc_revision(clean_cfg),
-        }
-        let out = std.json.object()
-        out.push("created", std.json.Value.Bool { value: true })
-        out.push("id", std.json.Value.Str { value: move id })
-        out.push("revision", std.json.Value.Str { value: move final_rev })
-        return .Ok(out.finish())
+        return create_rest_config_object(ep, mirror, "script", "/api/config/script/config", arg_val, wrote_flag)
     }
     if op == "scripts.delete" {
-        let raw_id = json_str_field(arg_val, "id") ?? return .Err("scripts.delete requires 'id'")
-        let if_rev = json_str_field(arg_val, "if_revision") ?? return .Err("scripts.delete requires 'if_revision'")
-        if is_config_object_excluded(mirror, "script", raw_id) {
-            return .Err("Script '${raw_id}' not found on site '${mirror.config.name}'.")
-        }
-        let id = resolve_config_id_from_mirror(mirror, "script", raw_id)
-        if !is_safe_config_id(id) { return .Err("Invalid script id '${id}'") }
-        if is_config_object_excluded(mirror, "script", id) {
-            return .Err("Script '${id}' not found on site '${mirror.config.name}'.")
-        }
-        let live_txt = ha_rest_get(ep, "/api/config/script/config/${id}", 2_097_152u64)?
-        let live_doc = std.json.Value.parse(live_txt) ?? return .Err("Malformed live script config")
-        if compute_doc_revision(live_doc) != if_rev { return .Err("REVISION_CONFLICT on script '${id}'") }
-        let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: "script", resource_id: id.clone() }
-        let bid = try { write_object_backup(bspec, live_doc)? } catch { std.sys.IoError { .. } => return .Err("Backup failed") }
-        mark_write_attempted(wrote_flag)
-        let _ = ha_rest_delete(ep, "/api/config/script/config/${id}")?
-        reload_ha_domain(ep, "script")?
-        let out = std.json.object()
-        out.push("deleted", std.json.Value.Bool { value: true })
-        out.push("id", std.json.Value.Str { value: move id })
-        out.push("backup_id", std.json.Value.Str { value: move bid })
-        return .Ok(out.finish())
+        return delete_rest_config_object(ep, mirror, data_dir, "script", "/api/config/script/config", arg_val, wrote_flag)
     }
     if op == "scripts.restore" {
-        let raw_id = json_str_field(arg_val, "id") ?? return .Err("scripts.restore requires 'id'")
-        let bid = json_str_field(arg_val, "backup_id") ?? return .Err("scripts.restore requires 'backup_id'")
-        if is_config_object_excluded(mirror, "script", raw_id) {
-            return .Err("Script '${raw_id}' not found on site '${mirror.config.name}'.")
-        }
-        let id = resolve_config_id_from_mirror(mirror, "script", raw_id)
-        if !is_safe_config_id(id) { return .Err("Invalid script id '${id}'") }
-        if is_config_object_excluded(mirror, "script", id) {
-            return .Err("Script '${id}' not found on site '${mirror.config.name}'.")
-        }
-        let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: "script", resource_id: id.clone() }
-        let doc = try { read_object_backup(bspec, bid)? } catch { std.sys.IoError { .. } => return .Err("Backup '${bid}' not found") }
-        let vrep = validate_ha_config_object(mirror, doc)
-        if !vrep.errors.is_empty() { return .Err("Backup validation failed: ${vrep.errors[0]}") }
-        mark_write_attempted(wrote_flag)
-        let _ = ha_rest_post(ep, "/api/config/script/config/${id}", doc.encode(), 262_144u64)?
-        reload_ha_domain(ep, "script")?
-        let out = std.json.object()
-        out.push("restored", std.json.Value.Bool { value: true })
-        out.push("id", std.json.Value.Str { value: move id })
-        out.push("backup_id", std.json.Value.Str { value: move bid })
-        return .Ok(out.finish())
+        return restore_rest_config_object(ep, mirror, data_dir, "script", "/api/config/script/config", arg_val, wrote_flag)
     }
 
     // Dashboards
@@ -577,27 +638,53 @@ pub fn dispatch_edit_op(
         }
         let res_id = url_path.clone() ?? "default"
         let bid = json_str_field(arg_val, "backup_id") ?? return .Err("dashboards.restore requires 'backup_id'")
+        let if_rev = json_str_field(arg_val, "if_revision") ?? return .Err("dashboards.restore requires 'if_revision' of the current dashboard.")
         let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: "dashboard", resource_id: res_id.clone() }
         let doc = try { read_object_backup(bspec, bid)? } catch { std.sys.IoError { .. } => return .Err("Backup '${bid}' not found") }
+        let vrep = validate_ha_config_object(mirror, doc)
+        if !vrep.errors.is_empty() { return .Err("Dashboard backup validation failed: ${vrep.errors[0]}") }
+        let get_cmd = match url_path {
+            .Some(up) => "{\"type\":\"lovelace/config\",\"url_path\":${std.json.encode(up)}}",
+            .None => r#"{"type":"lovelace/config"}"#,
+        }
+        let live_doc = match ha_ws_call(ep, get_cmd, 12_000u64) {
+            .Ok(v) => move v,
+            .HaError { code, message } => return .Err("Failed to read dashboard before restore (${code}): ${message}"),
+            .AuthInvalid(msg) => return .Err("HA_AUTH_INVALID: ${msg}"),
+            .TransportError(msg) => return .Err(move msg),
+        }
+        if compute_doc_revision(live_doc) != if_rev {
+            return .Err("REVISION_CONFLICT: dashboard '${res_id}' changed since last read; re-read before restoring.")
+        }
+        let pre_bid = try { write_object_backup(bspec, live_doc)? } catch {
+            std.sys.IoError { .. } => return .Err("Failed to persist pre-restore dashboard backup")
+        }
         let save_cmd = match url_path {
             .Some(up) => "{\"type\":\"lovelace/config/save\",\"url_path\":${std.json.encode(up)},\"config\":${doc.encode()}}",
             .None => "{\"type\":\"lovelace/config/save\",\"config\":${doc.encode()}}",
         }
-        return match ha_ws_call(ep, save_cmd, 15_000u64) {
-            .Ok(_) => {
-                mark_write_attempted(wrote_flag)
-                let out = std.json.object()
-                out.push("restored", std.json.Value.Bool { value: true })
-                out.push("url_path", match url_path {
-                    .Some(up) => std.json.Value.Str { value: move up },
-                    .None => std.json.Value.Null,
-                })
-                .Ok(out.finish())
-            }
-            .HaError { code, message } => .Err("Dashboard restore failed (${code}): ${message}"),
-            .AuthInvalid(msg) => .Err("HA_AUTH_INVALID: ${msg}"),
-            .TransportError(msg) => { mark_write_attempted(wrote_flag); .Err(move msg) }
+        match ha_ws_call(ep, save_cmd, 15_000u64) {
+            .Ok(_) => mark_write_attempted(wrote_flag),
+            .HaError { code, message } => return .Err("Dashboard restore failed (${code}): ${message}"),
+            .AuthInvalid(msg) => return .Err("HA_AUTH_INVALID: ${msg}"),
+            .TransportError(msg) => { mark_write_attempted(wrote_flag); return .Err(move msg) }
         }
+        let verify_doc = match ha_ws_call(ep, get_cmd, 12_000u64) {
+            .Ok(v) => move v,
+            .HaError { code, message } => return .Err("Dashboard restored but read-back failed (${code}): ${message}"),
+            .AuthInvalid(msg) => return .Err("HA_AUTH_INVALID: ${msg}"),
+            .TransportError(msg) => return .Err(move msg),
+        }
+        let out = std.json.object()
+        out.push("restored", std.json.Value.Bool { value: true })
+        out.push("url_path", match url_path {
+            .Some(up) => std.json.Value.Str { value: move up },
+            .None => std.json.Value.Null,
+        })
+        out.push("backup_id", std.json.Value.Str { value: move bid })
+        out.push("pre_restore_backup_id", std.json.Value.Str { value: move pre_bid })
+        out.push("new_revision", std.json.Value.Str { value: compute_doc_revision(verify_doc) })
+        return .Ok(out.finish())
     }
 
     // Scenes
@@ -605,79 +692,13 @@ pub fn dispatch_edit_op(
         return patch_rest_config_object(ep, mirror, data_dir, "scene", "/api/config/scene/config", arg_val, wrote_flag)
     }
     if op == "scenes.create" {
-        let id = json_str_field(arg_val, "id") ?? return .Err("scenes.create requires 'id'")
-        if !is_safe_config_id(id) { return .Err("Invalid scene id '${id}'") }
-        if is_config_object_excluded(mirror, "scene", id) {
-            return .Err("Scene '${id}' is excluded on site '${mirror.config.name}'.")
-        }
-        if ha_rest_config_exists(ep, "/api/config/scene/config/${id}")? {
-            return .Err("Scene '${id}' already exists; use ha.scenes.patch with if_revision to modify it.")
-        }
-        let cfg = try { arg_val.get("config")? } catch { std.NotFound { .. } => return .Err("scenes.create requires 'config'") }
-        let clean_cfg = unwrap_lossless_sentinels(cfg)
-        let vrep = validate_ha_config_object(mirror, clean_cfg)
-        if !vrep.errors.is_empty() { return .Err("Validation failed: ${vrep.errors[0]}") }
-        mark_write_attempted(wrote_flag)
-        let _ = ha_rest_post(ep, "/api/config/scene/config/${id}", clean_cfg.encode(), 262_144u64)?
-        reload_ha_domain(ep, "scene")?
-        let final_rev = match ha_rest_get(ep, "/api/config/scene/config/${id}", 2_097_152u64) {
-            .Ok(txt) => try { compute_doc_revision(std.json.Value.parse(txt)?) } catch { std.json.Bad { .. } => compute_doc_revision(clean_cfg) },
-            .Err(_) => compute_doc_revision(clean_cfg),
-        }
-        let out = std.json.object()
-        out.push("created", std.json.Value.Bool { value: true })
-        out.push("id", std.json.Value.Str { value: move id })
-        out.push("revision", std.json.Value.Str { value: move final_rev })
-        return .Ok(out.finish())
+        return create_rest_config_object(ep, mirror, "scene", "/api/config/scene/config", arg_val, wrote_flag)
     }
     if op == "scenes.delete" {
-        let raw_id = json_str_field(arg_val, "id") ?? return .Err("scenes.delete requires 'id'")
-        let if_rev = json_str_field(arg_val, "if_revision") ?? return .Err("scenes.delete requires 'if_revision'")
-        if is_config_object_excluded(mirror, "scene", raw_id) {
-            return .Err("Scene '${raw_id}' not found on site '${mirror.config.name}'.")
-        }
-        let id = resolve_config_id_from_mirror(mirror, "scene", raw_id)
-        if !is_safe_config_id(id) { return .Err("Invalid scene id '${id}'") }
-        if is_config_object_excluded(mirror, "scene", id) {
-            return .Err("Scene '${id}' not found on site '${mirror.config.name}'.")
-        }
-        let live_txt = ha_rest_get(ep, "/api/config/scene/config/${id}", 2_097_152u64)?
-        let live_doc = std.json.Value.parse(live_txt) ?? return .Err("Malformed live scene config")
-        if compute_doc_revision(live_doc) != if_rev { return .Err("REVISION_CONFLICT on scene '${id}'") }
-        let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: "scene", resource_id: id.clone() }
-        let bid = try { write_object_backup(bspec, live_doc)? } catch { std.sys.IoError { .. } => return .Err("Backup failed") }
-        mark_write_attempted(wrote_flag)
-        let _ = ha_rest_delete(ep, "/api/config/scene/config/${id}")?
-        reload_ha_domain(ep, "scene")?
-        let out = std.json.object()
-        out.push("deleted", std.json.Value.Bool { value: true })
-        out.push("id", std.json.Value.Str { value: move id })
-        out.push("backup_id", std.json.Value.Str { value: move bid })
-        return .Ok(out.finish())
+        return delete_rest_config_object(ep, mirror, data_dir, "scene", "/api/config/scene/config", arg_val, wrote_flag)
     }
     if op == "scenes.restore" {
-        let raw_id = json_str_field(arg_val, "id") ?? return .Err("scenes.restore requires 'id'")
-        let bid = json_str_field(arg_val, "backup_id") ?? return .Err("scenes.restore requires 'backup_id'")
-        if is_config_object_excluded(mirror, "scene", raw_id) {
-            return .Err("Scene '${raw_id}' not found on site '${mirror.config.name}'.")
-        }
-        let id = resolve_config_id_from_mirror(mirror, "scene", raw_id)
-        if !is_safe_config_id(id) { return .Err("Invalid scene id '${id}'") }
-        if is_config_object_excluded(mirror, "scene", id) {
-            return .Err("Scene '${id}' not found on site '${mirror.config.name}'.")
-        }
-        let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: "scene", resource_id: id.clone() }
-        let doc = try { read_object_backup(bspec, bid)? } catch { std.sys.IoError { .. } => return .Err("Backup '${bid}' not found") }
-        let vrep = validate_ha_config_object(mirror, doc)
-        if !vrep.errors.is_empty() { return .Err("Backup validation failed: ${vrep.errors[0]}") }
-        mark_write_attempted(wrote_flag)
-        let _ = ha_rest_post(ep, "/api/config/scene/config/${id}", doc.encode(), 262_144u64)?
-        reload_ha_domain(ep, "scene")?
-        let out = std.json.object()
-        out.push("restored", std.json.Value.Bool { value: true })
-        out.push("id", std.json.Value.Str { value: move id })
-        out.push("backup_id", std.json.Value.Str { value: move bid })
-        return .Ok(out.finish())
+        return restore_rest_config_object(ep, mirror, data_dir, "scene", "/api/config/scene/config", arg_val, wrote_flag)
     }
 
     // Helpers (storage + allowlisted config-flow helpers)
@@ -689,12 +710,20 @@ pub fn dispatch_edit_op(
         if is_storage_helper_domain(htype) {
             let id_field = "${htype}_id"
             if json_str_field(arg_val, id_field) is .Some(hid) {
-                if is_entity_excluded(mirror.config.exclusions, "${htype}.${hid}") {
+                if op == "helpers.create" {
+                    if is_new_config_object_excluded(mirror, htype, hid) {
+                        return .Err("Helper '${htype}.${hid}' is excluded on site '${mirror.config.name}'.")
+                    }
+                } else if is_helper_id_excluded(mirror, htype, hid) {
                     return .Err("Helper '${htype}.${hid}' is excluded on site '${mirror.config.name}'.")
                 }
             }
             if json_str_field(arg_val, "id") is .Some(hid) {
-                if is_entity_excluded(mirror.config.exclusions, "${htype}.${hid}") {
+                if op == "helpers.create" {
+                    if is_new_config_object_excluded(mirror, htype, hid) {
+                        return .Err("Helper '${htype}.${hid}' is excluded on site '${mirror.config.name}'.")
+                    }
+                } else if is_helper_id_excluded(mirror, htype, hid) {
                     return .Err("Helper '${htype}.${hid}' is excluded on site '${mirror.config.name}'.")
                 }
             }
@@ -725,11 +754,37 @@ pub fn dispatch_edit_op(
             let flow_id = json_str_field(flow_doc, "flow_id") ?? return .Err("Config flow did not return flow_id")
             if !is_safe_config_id(flow_id) { return .Err("HA returned unsafe config flow_id") }
             if json_str_field(flow_doc, "type") == .Some("menu") {
-                let mopt = menu_opt ?? return .Err("Config flow '${htype}' requires 'menu_option' to advance past menu step")
-                let _ = ha_rest_post(ep, "/api/config/config_entries/flow/${flow_id}", "{\"next_step_id\":${std.json.encode(mopt)}}", 131_072u64)?
+                let mopt = match menu_opt {
+                    .Some(mo) => move mo,
+                    .None => {
+                        let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${flow_id}")
+                        return .Err("Config flow '${htype}' requires 'menu_option' to advance past menu step")
+                    }
+                }
+                match ha_rest_post(ep, "/api/config/config_entries/flow/${flow_id}", "{\"next_step_id\":${std.json.encode(mopt)}}", 131_072u64) {
+                    .Ok(_) => (),
+                    .Err(msg) => {
+                        let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${flow_id}")
+                        return .Err(move msg)
+                    }
+                }
             }
-            let step_resp = ha_rest_post(ep, "/api/config/config_entries/flow/${flow_id}", clean_data.encode(), 131_072u64)?
-            let step_doc = std.json.Value.parse(step_resp) ?? std.json.Value.Null
+            let step_resp = match ha_rest_post_detailed(ep, "/api/config/config_entries/flow/${flow_id}", clean_data.encode(), 131_072u64) {
+                .Ok(txt) => move txt,
+                .ClientError { status, body } => {
+                    let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${flow_id}")
+                    return .Err("Config-flow helper '${htype}' rejected with HTTP ${status}: ${body}")
+                }
+                .TransportOrServerError(msg) => {
+                    // Ambiguous transport/5xx failure on the committing POST must record OutcomeUnknown!
+                    mark_write_attempted(wrote_flag)
+                    return .Err(move msg)
+                }
+            }
+            let step_doc = std.json.Value.parse(step_resp) ?? {
+                mark_write_attempted(wrote_flag)
+                return .Err("Config-flow helper '${htype}' returned unreadable response after submit")
+            }
             let step_type = json_str_field(step_doc, "type") ?? ""
             if step_type != "create_entry" {
                 let _ = ha_rest_delete(ep, "/api/config/config_entries/flow/${flow_id}")
@@ -780,7 +835,10 @@ pub fn dispatch_edit_op(
         return .Err("'updates' must be an array")
     }
     if op == "registries.update_device" {
-        let _ = json_str_field(arg_val, "device_id") ?? return .Err("registries.update_device requires 'device_id'")
+        let did = json_str_field(arg_val, "device_id") ?? return .Err("registries.update_device requires 'device_id'")
+        if is_device_excluded(mirror, did) {
+            return .Err("Device '${did}' not found on site '${mirror.config.name}'.")
+        }
         let cmd = build_safe_ws_command("config/device_registry/update", arg_val)?
         return match ha_ws_call(ep, cmd, 10_000u64) {
             .Ok(v) => { mark_write_attempted(wrote_flag); .Ok(redact_json_value(v)) }
@@ -808,16 +866,40 @@ pub fn dispatch_edit_op(
     }
 
     // Calendar, To-do, Energy
-    if op == "calendar.create" || op == "calendar.delete" || op == "todo.add" || op == "todo.update" || op == "todo.remove" {
+    if op == "calendar.delete" {
+        let eid = std.text.ascii_lower_str((json_str_field(arg_val, "entity_id") ?? return .Err("calendar.delete requires 'entity_id'")).trim())
+        if !eid.starts_with("calendar.") || is_domain_excluded(mirror.config.exclusions, "calendar") || is_entity_excluded(mirror.config.exclusions, eid) {
+            return .Err("Calendar entity '${eid}' not found on site '${mirror.config.name}'.")
+        }
+        let uid = json_str_field(arg_val, "uid") ?? return .Err("calendar.delete requires 'uid' (Home Assistant WS calendar/event/delete)")
+        let cmd_obj = std.json.object()
+        cmd_obj.push("type", std.json.Value.Str { value: "calendar/event/delete" })
+        cmd_obj.push("entity_id", std.json.Value.Str { value: move eid })
+        cmd_obj.push("uid", std.json.Value.Str { value: move uid })
+        if json_str_field(arg_val, "recurrence_id") is .Some(rid) {
+            cmd_obj.push("recurrence_id", std.json.Value.Str { value: move rid })
+        }
+        if json_str_field(arg_val, "recurrence_range") is .Some(rr) {
+            cmd_obj.push("recurrence_range", std.json.Value.Str { value: move rr })
+        }
+        return match ha_ws_call(ep, cmd_obj.finish().encode(), 10_000u64) {
+            .Ok(v) => { mark_write_attempted(wrote_flag); .Ok(redact_json_value(v)) }
+            .HaError { code, message } => .Err("calendar.delete failed (${code}): ${message}"),
+            .AuthInvalid(msg) => .Err("HA_AUTH_INVALID: ${msg}"),
+            .TransportError(msg) => { mark_write_attempted(wrote_flag); .Err(move msg) }
+        }
+    }
+    if op == "calendar.create" || op == "todo.add" || op == "todo.update" || op == "todo.remove" {
         let (dom, svc) = match op {
             "calendar.create" => ("calendar", "create_event"),
-            "calendar.delete" => ("calendar", "delete_event"),
             "todo.add" => ("todo", "add_item"),
             "todo.update" => ("todo", "update_item"),
             _ => ("todo", "remove_item"),
         }
-        let eid = json_str_field(arg_val, "entity_id") ?? return .Err("${op} requires 'entity_id'")
-        if is_entity_excluded(mirror.config.exclusions, eid) { return .Err("Entity '${eid}' not found") }
+        let eid = std.text.ascii_lower_str((json_str_field(arg_val, "entity_id") ?? return .Err("${op} requires 'entity_id'")).trim())
+        if !eid.starts_with("${dom}.") || is_domain_excluded(mirror.config.exclusions, dom) || is_entity_excluded(mirror.config.exclusions, eid) {
+            return .Err("Entity '${eid}' not found on site '${mirror.config.name}'.")
+        }
         let sdata = std.json.object()
         if arg_val is .Object { keys, values } {
             for i in 0..keys.len() {
@@ -872,6 +954,9 @@ pub fn dispatch_edit_op(
     // so clean bridge refusals (`revision_mismatch`, `file_edits_disabled`, `dangerous_key`,
     // cleanly rolled-back `config_check_failed`) record `.Failed` instead of `.OutcomeUnknown`.
     if op == "yaml.patch" {
+        if site_has_exclusions(mirror.config.exclusions) {
+            return .Err("YAML patching is disabled on site '${mirror.config.name}' because entity/domain exclusions are configured.")
+        }
         let path = json_str_field(arg_val, "path") ?? return .Err("yaml.patch requires 'path'")
         let if_rev = json_str_field(arg_val, "if_revision") ?? return .Err("yaml.patch requires 'if_revision'")
         let edits = try { arg_val.get("edits")? } catch { std.NotFound { .. } => return .Err("yaml.patch requires 'edits'") }
@@ -901,11 +986,15 @@ pub fn dispatch_edit_op(
     .Err("Unknown ha_edit operation '${op}'")
 }
 
+priv const EDIT_MAX_WALL_NS: u64 = 25_000_000_000u64
+
 priv layer EditLuaHost(
     ep: HaEndpoint,
-    mirror_snap: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    live_mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
     data_dir: str,
     wrote_flag: std.sync.Shared<std.sync.Atomic<u32>>,
+    post_write_err_flag: std.sync.Shared<std.sync.Atomic<u32>>,
+    start_ns: u64,
 ): lua.Host needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let ops_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
 
@@ -914,6 +1003,9 @@ priv layer EditLuaHost(
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         if name != "__ha_edit" {
             fail lua.Error.host("Unknown host function '${name}'")
+        }
+        if std.sys.Clock.now() - start_ns >= EDIT_MAX_WALL_NS {
+            fail lua.Error { kind: .Limit, message: "ha_edit cumulative wall-clock budget (25s) exhausted" }
         }
         let prev = ops_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
         if prev >= MAX_EDIT_OPS_PER_CALL {
@@ -926,19 +1018,36 @@ priv layer EditLuaHost(
         let arg_json_str = lua_to_json_str(args[1])?
         let arg_val = std.json.Value.parse(arg_json_str) ?? fail lua.Error.host("Malformed edit arguments")
 
-        let res = std.sync.Shared.with_mutex<SiteMirror, Result<std.json.Value, str>>(mirror_snap) { m =>
-            dispatch_edit_op(ep, m, data_dir, op, arg_val, wrote_flag)
+        // Snapshot live mirror briefly under mutex (NEVER hold live_mirror_slot across network I/O!)
+        // and refuse immediately if site auth was already latched.
+        let m_snap = std.sync.Shared.with_mutex<SiteMirror, SiteMirror>(live_mirror_slot) { m => clone_site_mirror(m) }
+        if m_snap.registry.mirror_status == "auth_invalid" {
+            fail lua.Error { kind: .Limit, message: "HA_AUTH_INVALID: Site '${m_snap.config.name}' authentication is halted (auth_invalid)." }
         }
+
+        let res = dispatch_edit_op(ep, m_snap, data_dir, op, arg_val, wrote_flag)
         match move res {
             .Ok(v) => [json_to_lua(redact_json_value(v))?],
-            .Err(msg) => fail lua.Error.host(msg),
+            .Err(msg) => {
+                if is_auth_invalid_error_text(msg) {
+                    latch_site_auth_invalid(live_mirror_slot, "Authentication rejected by Home Assistant during ha_edit (auth_invalid)")
+                    fail lua.Error { kind: .Limit, message: msg }
+                }
+                let wrote_now = std.sync.Shared.with<std.sync.Atomic<u32>, u32>(wrote_flag) { a => a.load(.Acquire) } != 0u32
+                if wrote_now {
+                    mark_write_attempted(post_write_err_flag)
+                    // Uncatchable .Limit prevents Lua pcall() from turning a post-write failure into JournalStatus.Confirmed!
+                    fail lua.Error { kind: .Limit, message: msg }
+                }
+                fail lua.Error.host(msg)
+            }
         }
     }
 }
 
 pub fn execute_ha_edit(
     req: ControlExecRequest,
-    move mirror_snapshot: SiteMirror,
+    live_mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
     journal_shared: std.sync.Shared<std.sync.Mutex<JournalStore>>,
 ) -> ToolEnvelope needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let plan_hash = sha256_hex("edit|${req.site}|${req.code}")
@@ -973,9 +1082,22 @@ pub fn execute_ha_edit(
             let obj = std.json.object()
             obj.push("replayed", std.json.Value.Bool { value: true })
             obj.push("operation_id", std.json.Value.Str { value: req.operation_id.clone() })
+            let was_failed = false
+            let sum_msg = "Previous ha_edit attempt failed"
             if rec_opt is .Some(r) {
                 obj.push("status", std.json.Value.Str { value: journal_status_label(r.status) })
                 obj.push("summary", std.json.Value.Str { value: r.summary.clone() })
+                if r.status == .Failed {
+                    was_failed = true
+                    sum_msg = r.summary.clone()
+                }
+            }
+            if was_failed {
+                return err_envelope_with_data(.Some(req.site.clone()), ToolError {
+                    code: "REPLAYED_FAILED_OPERATION",
+                    message: "Replayed operation_id '${req.operation_id}' previously failed: ${sum_msg}",
+                    retry_safe: .Some(false),
+                }, obj.finish())
             }
             return ok_envelope(.Some(req.site.clone()), obj.finish())
         }
@@ -1006,14 +1128,17 @@ pub fn execute_ha_edit(
         }
     }
 
-    let ep = HaEndpoint { url: mirror_snapshot.config.url.clone(), token: mirror_snapshot.config.token.clone() }
-    let snap_shared = std.sync.Shared.new_mutex<SiteMirror>(move mirror_snapshot)
-    defer std.sync.Shared.release_mutex(move snap_shared)
+    let ep = std.sync.Shared.with_mutex<SiteMirror, HaEndpoint>(live_mirror_slot) { m =>
+        HaEndpoint { url: m.config.url.clone(), token: m.config.token.clone() }
+    }
     let wrote_flag = std.sync.Shared.new<std.sync.Atomic<u32>>(std.sync.Atomic.new<u32>(0u32))
     defer std.sync.Shared.release<std.sync.Atomic<u32>>(move wrote_flag)
+    let post_write_err_flag = std.sync.Shared.new<std.sync.Atomic<u32>>(std.sync.Atomic.new<u32>(0u32))
+    defer std.sync.Shared.release<std.sync.Atomic<u32>>(move post_write_err_flag)
 
+    let start_ns = std.sys.Clock.now()
     let full_src = "${EDIT_LUA_PRELUDE}\n${req.code}"
-    provide { EditLuaHost(ep, snap_shared, req.data_dir.clone(), wrote_flag) } {
+    provide { EditLuaHost(ep, live_mirror_slot, req.data_dir.clone(), wrote_flag, post_write_err_flag, start_ns) } {
         let ret = try { vm.eval_with_host(std.bytes.of_str(full_src).view_of())? } catch {
             lua.Error { kind: .Limit, message } => {
                 let wrote = std.sync.Shared.with<std.sync.Atomic<u32>, u32>(wrote_flag) { a => a.load(.Acquire) } != 0u32
@@ -1022,7 +1147,10 @@ pub fn execute_ha_edit(
                 let _ = std.sync.Shared.with_mutex<JournalStore, bool>(journal_shared) { mut j =>
                     try { finish_intent(req.data_dir, mut j, ikey, IntentOutcome { status: jst, retry_safe: false, summary: safe_msg.clone() })? } catch { std.sys.IoError { .. } => false }
                 }
-                return err_envelope(.Some(req.site.clone()), ToolError { code: "LUA_LIMIT_EXCEEDED", message: move safe_msg, retry_safe: .Some(false) })
+                let code = if is_auth_invalid_error_text(safe_msg) { "SITE_AUTH_INVALID" }
+                    else if wrote { "PARTIAL_OR_UNKNOWN_EDIT_ERROR" }
+                    else { "LUA_LIMIT_EXCEEDED" }
+                return err_envelope(.Some(req.site.clone()), ToolError { code, message: move safe_msg, retry_safe: .Some(false) })
             }
             lua.Error { message, .. } => {
                 let wrote = std.sync.Shared.with<std.sync.Atomic<u32>, u32>(wrote_flag) { a => a.load(.Acquire) } != 0u32
@@ -1037,6 +1165,17 @@ pub fn execute_ha_edit(
                     else { "EDIT_ERROR" }
                 return err_envelope(.Some(req.site.clone()), ToolError { code, message: move safe_msg, retry_safe: .Some(false) })
             }
+        }
+        let had_post_err = std.sync.Shared.with<std.sync.Atomic<u32>, u32>(post_write_err_flag) { a => a.load(.Acquire) } != 0u32
+        if had_post_err {
+            let _ = std.sync.Shared.with_mutex<JournalStore, bool>(journal_shared) { mut j =>
+                try { finish_intent(req.data_dir, mut j, ikey, IntentOutcome { status: .OutcomeUnknown, retry_safe: false, summary: "post-write error occurred during ha_edit" })? } catch { std.sys.IoError { .. } => false }
+            }
+            return err_envelope(.Some(req.site.clone()), ToolError {
+                code: "PARTIAL_OR_UNKNOWN_EDIT_ERROR",
+                message: "A write was attempted before an error occurred; read HA config before retrying.",
+                retry_safe: .Some(false),
+            })
         }
         let jstr = try { lua_to_json_str(ret)? } catch {
             lua.Error { message, .. } => {

@@ -122,6 +122,20 @@ priv fn collect_service_data_entities(v: std.json.Value, mut out: Vec<str>, dept
                 collect_service_data_entities(items.get(i), mut out, depth + 1u64)?
             }
         }
+        .Str { value } => {
+            // Scan arbitrary scalar strings (e.g. `media_player_entity_id`, `group_members`, `snapshot_entities`, `add_entities`).
+            let trimmed = value.trim()
+            if is_valid_entity_id(trimmed) {
+                push_unique_str(mut out, std.text.ascii_lower_str(trimmed))
+            } else if trimmed.contains(",") {
+                for part in trimmed.split(",") {
+                    let pt = part.trim()
+                    if is_valid_entity_id(pt) {
+                        push_unique_str(mut out, std.text.ascii_lower_str(pt))
+                    }
+                }
+            }
+        }
         _ => (),
     }
     .Ok(())
@@ -168,7 +182,18 @@ pub fn expand_control_targets(
         if is_entity_excluded(mirror.config.exclusions, eid) {
             return .Err("Entity '${eid}' was not found on site '${mirror.config.name}'.")
         }
-        push_unique_str(mut out, eid)
+        // Recursively expand group / platform-group targets before exclusion and cap checks.
+        let members: Vec<str> = []
+        expand_group_members(mirror, eid, mut members)?
+        for mi in 0..members.len() {
+            if is_entity_excluded(mirror.config.exclusions, members[mi]) {
+                return .Err("Group '${eid}' covers an excluded entity on site '${mirror.config.name}'.")
+            }
+            push_unique_str(mut out, members[mi])
+            if out.len() > MAX_EXPANDED_TARGETS {
+                return .Err("Expanded target count exceeds safety cap of ${MAX_EXPANDED_TARGETS} entities.")
+            }
+        }
     }
 
     let has_selector = !area_ids.is_empty() || !floor_ids.is_empty() || !label_ids.is_empty() || !device_ids.is_empty()
@@ -208,9 +233,16 @@ pub fn expand_control_targets(
             }
             if matched_area || matched_floor || matched_dev || matched_lbl {
                 if is_entity_excluded(mirror.config.exclusions, rec.entity_id) { continue }
-                push_unique_str(mut out, rec.entity_id)
-                if out.len() > MAX_EXPANDED_TARGETS {
-                    return .Err("Expanded target count exceeds safety cap of ${MAX_EXPANDED_TARGETS} entities.")
+                let members: Vec<str> = []
+                expand_group_members(mirror, rec.entity_id, mut members)?
+                for mi in 0..members.len() {
+                    if is_entity_excluded(mirror.config.exclusions, members[mi]) {
+                        return .Err("Selector matched group '${rec.entity_id}' covering an excluded entity on site '${mirror.config.name}'.")
+                    }
+                    push_unique_str(mut out, members[mi])
+                    if out.len() > MAX_EXPANDED_TARGETS {
+                        return .Err("Expanded target count exceeds safety cap of ${MAX_EXPANDED_TARGETS} entities.")
+                    }
                 }
             }
         }
@@ -375,20 +407,29 @@ priv layer ControlPlanHost(
                 .Err(msg) => return .Err(move msg),
             }
             let any_data_non_idemp = false
+            let expanded_data_entities: Vec<str> = []
             for j in 0..data_entities.len() {
                 let deid = std.text.ascii_lower_str(data_entities[j].trim())
                 if deid.is_empty() { continue }
                 if is_entity_excluded(m.config.exclusions, deid) {
                     return .Err("Entity '${deid}' in service_data was not found on site '${m.config.name}'.")
                 }
-                if is_non_idempotent_domain(entity_domain(deid)) {
-                    any_data_non_idemp = true
+                let dmembers: Vec<str> = []
+                expand_group_members(m, deid, mut dmembers)?
+                for mi in 0..dmembers.len() {
+                    if is_entity_excluded(m.config.exclusions, dmembers[mi]) {
+                        return .Err("Group '${deid}' in service_data covers an excluded entity on site '${m.config.name}'.")
+                    }
+                    push_unique_str(mut expanded_data_entities, dmembers[mi])
+                    if is_non_idempotent_domain(entity_domain(dmembers[mi])) {
+                        any_data_non_idemp = true
+                    }
                 }
             }
-            if data_entities.len() > MAX_EXPANDED_TARGETS {
+            if expanded_data_entities.len() > MAX_EXPANDED_TARGETS {
                 return .Err("Entity count in service_data exceeds safety cap of ${MAX_EXPANDED_TARGETS} entities.")
             }
-            let combined_count = targets.len() + data_entities.len()
+            let combined_count = targets.len() + expanded_data_entities.len()
             if (is_non_idempotent_service(domain, service) || any_data_non_idemp) && combined_count > 1u64 {
                 return .Err("Non-idempotent service '${domain}.${service}' is capped to 1 target entity per call (matched ${combined_count}).")
             }
@@ -468,19 +509,22 @@ priv fn dispatch_single_control_step(
     res_obj.push("service", std.json.Value.Str { value: "${step.domain}.${step.service}" })
     res_obj.push("targets", to_json_value(step.entity_ids.clone()))
 
-    // Fast path: pure power on/off already satisfied in a READY live mirror (step 0 only).
+    // Fast path: strictly idempotent turn_on->on and turn_off->off already satisfied in a READY live mirror (step 0 only).
     if allow_fast_path && mirror.registry.mirror_status == "ready" && step.service_data_json == "{}" && !step.entity_ids.is_empty() {
         if step.expected_state is .Some(exp) {
-            let all_match = for i in 0..step.entity_ids.len() {
-                let st = mirror.live.states.get_view_str(step.entity_ids[i]) ?? break false
-                if st.state != exp { break false }
-            } else {
-                true
-            }
-            if all_match {
-                res_obj.push("outcome", std.json.Value.Str { value: "already_satisfied" })
-                res_obj.push("expected_state", std.json.Value.Str { value: exp.clone() })
-                return res_obj.finish()
+            let fast_path_allowed = (step.service == "turn_on" && exp == "on") || (step.service == "turn_off" && exp == "off")
+            if fast_path_allowed {
+                let all_match = for i in 0..step.entity_ids.len() {
+                    let st = mirror.live.states.get_view_str(step.entity_ids[i]) ?? break false
+                    if st.state != exp { break false }
+                } else {
+                    true
+                }
+                if all_match {
+                    res_obj.push("outcome", std.json.Value.Str { value: "already_satisfied" })
+                    res_obj.push("expected_state", std.json.Value.Str { value: exp.clone() })
+                    return res_obj.finish()
+                }
             }
         }
     }
@@ -593,7 +637,7 @@ priv fn dispatch_single_control_step(
                     }
                     if !ok {
                         let eobj = try { msg.get("error")? } catch { std.NotFound { .. } => std.json.Value.Null }
-                        let emsg = json_str_field(eobj, "message") ?? "HA call_service rejected"
+                        let emsg = redact_error_message(json_str_field(eobj, "message") ?? "HA call_service rejected")
                         res_obj.push("outcome", std.json.Value.Str { value: "failed" })
                         res_obj.push("error", std.json.Value.Str { value: move emsg })
                         return res_obj.finish()
@@ -761,9 +805,22 @@ pub fn execute_ha_control(
             let obj = std.json.object()
             obj.push("replayed", std.json.Value.Bool { value: true })
             obj.push("operation_id", std.json.Value.Str { value: req.operation_id.clone() })
+            let was_failed = false
+            let sum_msg = "Previous ha_control attempt failed"
             if rec_opt is .Some(r) {
                 obj.push("status", std.json.Value.Str { value: journal_status_label(r.status) })
                 obj.push("summary", std.json.Value.Str { value: r.summary.clone() })
+                if r.status == .Failed {
+                    was_failed = true
+                    sum_msg = r.summary.clone()
+                }
+            }
+            if was_failed {
+                return err_envelope_with_data(.Some(req.site.clone()), ToolError {
+                    code: "REPLAYED_FAILED_OPERATION",
+                    message: "Replayed operation_id '${req.operation_id}' previously failed: ${sum_msg}",
+                    retry_safe: .Some(false),
+                }, obj.finish())
             }
             return ok_envelope(.Some(req.site.clone()), obj.finish())
         }
@@ -786,7 +843,16 @@ pub fn execute_ha_control(
             continue
         }
         let elapsed_ns = std.sys.Clock.now() - batch_start_ns
-        let rem_ms = if elapsed_ns >= max_batch_wait_ns { 500u64 } else { (max_batch_wait_ns - elapsed_ns) / 1_000_000u64 }
+        if elapsed_ns + 500_000_000u64 >= max_batch_wait_ns {
+            let na = std.json.object()
+            na.push("service", std.json.Value.Str { value: "${steps[i].domain}.${steps[i].service}" })
+            na.push("outcome", std.json.Value.Str { value: "not_attempted" })
+            na.push("error", std.json.Value.Str { value: "Cumulative 25s batch wait budget exhausted before dispatching step." })
+            step_results.push(na.finish())
+            failed_any = true
+            continue
+        }
+        let rem_ms = (max_batch_wait_ns - elapsed_ns) / 1_000_000u64
         let step_out = std.sync.Shared.with_mutex<SiteMirror, std.json.Value>(snap_for_host) { m =>
             dispatch_single_control_step(ep, m, steps[i].clone(), i == 0u64, rem_ms)
         }
@@ -816,9 +882,21 @@ pub fn execute_ha_control(
     out.push("operation_id", std.json.Value.Str { value: req.operation_id.clone() })
     out.push("status", std.json.Value.Str { value: final_status.clone() })
     out.push("steps", to_json_value(step_results))
-    let env = ok_envelope(.Some(req.site.clone()), out.finish())
-    if failed_any || unknown_any {
-        env.warnings.push("One or more control steps did not confirm; inspect per-step outcomes.")
+    let safe_out = redact_json_value(out.finish())
+    let env = if unknown_any || failed_any {
+        let ecode = if unknown_any { "CONTROL_OUTCOME_UNKNOWN" } else { "CONTROL_STEP_FAILED" }
+        let emsg = if unknown_any {
+            "One or more control steps timed out or had unknown outcome; inspect per-step results and read HA state before retrying."
+        } else {
+            "One or more control steps failed; inspect per-step outcomes."
+        }
+        err_envelope_with_data(.Some(req.site.clone()), ToolError {
+            code: ecode,
+            message: emsg,
+            retry_safe: .Some(false),
+        }, move safe_out)
+    } else {
+        ok_envelope(.Some(req.site.clone()), move safe_out)
     }
     if !journal_ok {
         env.warnings.push("Failed to finalize mutation journal entry; read HA state before reusing operation_id.")

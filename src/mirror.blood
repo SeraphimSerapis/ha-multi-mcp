@@ -46,6 +46,7 @@ pub struct DeviceRecord {
 
 @derive(std.Json)
 pub struct EntityRegistryRecord {
+    pub id: Option<str> = .None
     pub entity_id: str
     pub name: Option<str> = .None
     pub original_name: Option<str> = .None
@@ -427,6 +428,7 @@ pub fn apply_devices_json(mut reg: RegistryStore, raw: std.json.Value) {
 pub fn upsert_entity_registry_row(mut reg: RegistryStore, row: std.json.Value) {
     let eid = json_str_field(row, "entity_id") ?? return
     let _ = reg.entities.put(eid.clone(), EntityRegistryRecord {
+        id: json_str_field(row, "id"),
         entity_id: eid.clone(),
         name: json_str_field(row, "name"),
         original_name: json_str_field(row, "original_name"),
@@ -468,6 +470,90 @@ pub fn apply_config_entries_json(mut reg: RegistryStore, raw: std.json.Value) {
             })
         }
     }
+}
+
+// Apply a HA `config_entries/subscribe` event array (`[{"type": null|"added"|"updated"|"removed", "entry": {...}}]`).
+// Returns entries that newly transitioned into a failing/unhealthy state (excluding already-failing ones on reconnect).
+pub fn apply_config_entries_subscribe_event(
+    mut reg: RegistryStore,
+    exclusions: SiteExclusionRules,
+    ev: std.json.Value,
+    is_initial: bool,
+) -> Vec<ConfigEntryRecord> {
+    let newly_failed: Vec<ConfigEntryRecord> = []
+    if ev is .List { items } {
+        if is_initial {
+            // Preserve prior state map so reconnects do not re-emit faults for entries already failing.
+            let prev_states = std.Map.new<str, str>()
+            for i in 0..reg.config_entries.len() {
+                let _ = prev_states.put(reg.config_entries[i].entry_id.clone(), reg.config_entries[i].state.clone())
+            }
+            reg.config_entries = []
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let entry_val = item.get_view("entry") ?? continue
+                let eid = json_str_field(entry_val, "entry_id") ?? continue
+                let ce = ConfigEntryRecord {
+                    entry_id: eid.clone(),
+                    domain: json_str_field(entry_val, "domain") ?? "",
+                    title: json_str_field(entry_val, "title") ?? "",
+                    state: json_str_field(entry_val, "state") ?? "",
+                    disabled_by: json_str_field(entry_val, "disabled_by"),
+                    reason: json_str_field(entry_val, "reason"),
+                }
+                let prev = prev_states.lookup_str(eid) ?? ""
+                let was_bad = !prev.is_empty() && prev != "loaded"
+                let is_bad = ce.disabled_by.is_none() && ce.state != "loaded"
+                if is_bad && !was_bad && !is_domain_excluded(exclusions, ce.domain) {
+                    newly_failed.push(ce.clone())
+                }
+                reg.config_entries.push(move ce)
+            }
+            return move newly_failed
+        }
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let change = json_str_field(item, "type") ?? "updated"
+            let entry_val = item.get_view("entry") ?? continue
+            let eid = json_str_field(entry_val, "entry_id") ?? continue
+            if change == "removed" {
+                let kept: Vec<ConfigEntryRecord> = []
+                for j in 0..reg.config_entries.len() {
+                    if reg.config_entries[j].entry_id != eid {
+                        kept.push(reg.config_entries[j].clone())
+                    }
+                }
+                reg.config_entries = move kept
+                continue
+            }
+            let ce = ConfigEntryRecord {
+                entry_id: eid.clone(),
+                domain: json_str_field(entry_val, "domain") ?? "",
+                title: json_str_field(entry_val, "title") ?? "",
+                state: json_str_field(entry_val, "state") ?? "",
+                disabled_by: json_str_field(entry_val, "disabled_by"),
+                reason: json_str_field(entry_val, "reason"),
+            }
+            let prev_bad = false
+            let replaced = for j in 0..reg.config_entries.len() {
+                if reg.config_entries[j].entry_id == eid {
+                    prev_bad = reg.config_entries[j].disabled_by.is_none() && reg.config_entries[j].state != "loaded"
+                    reg.config_entries[j] = ce.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                reg.config_entries.push(ce.clone())
+            }
+            let is_bad = ce.disabled_by.is_none() && ce.state != "loaded"
+            if is_bad && !prev_bad && !is_domain_excluded(exclusions, ce.domain) {
+                newly_failed.push(move ce)
+            }
+        }
+    }
+    move newly_failed
 }
 
 // Rebuild pre-lowercased, pre-excluded search index covering every visible registered AND state-only entity.
@@ -857,6 +943,12 @@ pub fn build_site_overview(mirror: SiteMirror) -> std.json.Value {
         }
     }
 
+    let visible_devices: u64 = 0u64
+    let dkeys_ov = mirror.registry.devices.keys()
+    for i in 0..dkeys_ov.len() {
+        if !is_device_excluded(mirror, dkeys_ov[i]) { visible_devices += 1u64 }
+    }
+
     let out = std.json.object()
     out.push("site", std.json.Value.Str { value: mirror.config.name.clone() })
     out.push("policy", std.json.Value.Str { value: site_policy_label(mirror.config.policy) })
@@ -864,7 +956,7 @@ pub fn build_site_overview(mirror: SiteMirror) -> std.json.Value {
     out.push("mirror_status", std.json.Value.Str { value: mirror.registry.mirror_status.clone() })
     out.push("bridge_available", std.json.Value.Bool { value: mirror.registry.bridge_available })
     out.push("visible_entities", std.json.Value.from_u64(visible_entities))
-    out.push("devices", std.json.Value.from_u64(mirror.registry.devices.len()))
+    out.push("devices", std.json.Value.from_u64(visible_devices))
     out.push("areas_count", std.json.Value.from_u64(area_names.len()))
     out.push("areas", to_json_value(area_names))
     out.push("domains", dom_obj.finish())
@@ -933,6 +1025,11 @@ pub fn site_info_summary(mirror: SiteMirror) -> SiteInfoSummary {
             visible_states += 1u64
         }
     }
+    let visible_devices: u64 = 0u64
+    let dkeys_sum = mirror.registry.devices.keys()
+    for i in 0..dkeys_sum.len() {
+        if !is_device_excluded(mirror, dkeys_sum[i]) { visible_devices += 1u64 }
+    }
     SiteInfoSummary {
         name: mirror.config.name.clone(),
         url: sanitize_url_for_display(mirror.config.url),
@@ -941,21 +1038,169 @@ pub fn site_info_summary(mirror: SiteMirror) -> SiteInfoSummary {
         mirror_status: mirror.registry.mirror_status.clone(),
         bridge_available: mirror.registry.bridge_available,
         entity_count: mirror.registry.search_index.len(),
-        device_count: mirror.registry.devices.len(),
+        device_count: visible_devices,
         state_count: visible_states,
         last_error: mirror.registry.last_error.clone(),
     }
 }
 
+pub fn site_has_exclusions(ex: SiteExclusionRules) -> bool {
+    !ex.excluded_domains.is_empty() || !ex.excluded_entities.is_empty() || !ex.excluded_prefixes.is_empty()
+}
+
+// Deep-copy a SiteMirror snapshot (config, registries, live states, and search index) under a brief mutex lock.
+pub fn clone_site_mirror(m: SiteMirror) -> SiteMirror {
+    let snap = SiteMirror { config: clone_site_config(m.config) }
+    snap.registry.mirror_status = m.registry.mirror_status.clone()
+    snap.registry.ha_version = m.registry.ha_version.clone()
+    snap.registry.bridge_available = m.registry.bridge_available
+    let akeys = m.registry.areas.keys()
+    for j in 0..akeys.len() {
+        if m.registry.areas.lookup_str(akeys[j]) is .Some(a) { let _ = snap.registry.areas.put(a.area_id.clone(), move a) }
+    }
+    let fkeys = m.registry.floors.keys()
+    for j in 0..fkeys.len() {
+        if m.registry.floors.lookup_str(fkeys[j]) is .Some(fl) { let _ = snap.registry.floors.put(fl.floor_id.clone(), move fl) }
+    }
+    let lkeys = m.registry.labels.keys()
+    for j in 0..lkeys.len() {
+        if m.registry.labels.lookup_str(lkeys[j]) is .Some(lb) { let _ = snap.registry.labels.put(lb.label_id.clone(), move lb) }
+    }
+    let dkeys = m.registry.devices.keys()
+    for j in 0..dkeys.len() {
+        if m.registry.devices.lookup_str(dkeys[j]) is .Some(dv) { let _ = snap.registry.devices.put(dv.id.clone(), move dv) }
+    }
+    let ekeys = m.registry.entities.keys()
+    for j in 0..ekeys.len() {
+        if m.registry.entities.lookup_str(ekeys[j]) is .Some(e) { let _ = snap.registry.entities.put(e.entity_id.clone(), move e) }
+    }
+    let skeys = m.live.states.keys()
+    for j in 0..skeys.len() {
+        if m.live.states.lookup_str(skeys[j]) is .Some(st) { let _ = snap.live.states.put(st.entity_id.clone(), move st) }
+    }
+    rebuild_search_index(mut snap)
+    move snap
+}
+
+// Extract string OR integer JSON field as string (HA YAML automation `id:` can be an unquoted integer).
+pub fn json_id_str_field(v: std.json.Value, key: str) -> Option<str> {
+    let f = v.get_view(key) ?? return .None
+    if f.as_str() is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() { return .Some(t.clone()) }
+        return .None
+    }
+    if f.as_i64() is .Some(n) { return .Some("${n}") }
+    if f.as_u64() is .Some(n) { return .Some("${n}") }
+    .None
+}
+
+// True when a device owns any excluded entity (or when exclusions exist and mirror is not ready).
+pub fn is_device_excluded(mirror: SiteMirror, device_id: str) -> bool {
+    if !site_has_exclusions(mirror.config.exclusions) { return false }
+    if mirror.registry.mirror_status != "ready" { return true }
+    let want = std.text.ascii_lower_str(device_id.trim())
+    if want.is_empty() { return false }
+    let ekeys = mirror.registry.entities.keys()
+    for i in 0..ekeys.len() {
+        let eid = ekeys[i]
+        if !is_entity_excluded(mirror.config.exclusions, eid) { continue }
+        if mirror.registry.entities.get_view_str(eid) is .Some(ent) {
+            if ent.device_id is .Some(did) {
+                if std.text.ascii_lower_str(did.trim()) == want { return true }
+            }
+        }
+    }
+    false
+}
+
+// Resolve a 32-hex Home Assistant entity registry UUID (`entry.id`) to its canonical `domain.object_id`.
+pub fn resolve_entity_registry_uuid(mirror: SiteMirror, raw_id: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(raw_id.trim())
+    if want.len() != 32u64 { return .None }
+    for i in 0..32u64 {
+        if !std.text.is_ascii_hexdigit(std.text.byte(want, i)) { return .None }
+    }
+    let ekeys = mirror.registry.entities.keys()
+    for i in 0..ekeys.len() {
+        if mirror.registry.entities.get_view_str(ekeys[i]) is .Some(ent) {
+            if ent.id is .Some(uid) {
+                if std.text.ascii_lower_str(uid.trim()) == want {
+                    return .Some(ent.entity_id.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vec_contains_str(list: [str], target: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target { return true }
+    }
+    false
+}
+
+// Recursively expand a group or platform-group entity via mirrored `attributes.entity_id`.
+// Fails closed (.Err) if a group cannot be resolved while exclusions are active or depth > 8.
+pub fn expand_group_members(
+    mirror: SiteMirror,
+    entity_id: str,
+    mut out: Vec<str>,
+    depth: u64 = 0u64,
+) -> Result<(), str> {
+    if depth > 8u64 {
+        return .Err("Group nesting depth exceeds safety limit (8) for '${entity_id}'.")
+    }
+    let lower = std.text.ascii_lower_str(entity_id.trim())
+    let is_group_dom = lower.starts_with("group.")
+    let st_opt = mirror.live.states.get_view_str(lower)
+    let has_member_list = match st_opt {
+        .Some(st) => match st.attributes_redacted.get_view("entity_id") {
+            .Some(.List { .. }) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+    if is_group_dom && !has_member_list {
+        if site_has_exclusions(mirror.config.exclusions) || mirror.registry.mirror_status != "ready" {
+            return .Err("Cannot verify members of group '${lower}' from current mirror snapshot.")
+        }
+        if !vec_contains_str(out.view_of(), lower) { out.push(move lower) }
+        return .Ok(())
+    }
+    if !has_member_list {
+        if !vec_contains_str(out.view_of(), lower) { out.push(move lower) }
+        return .Ok(())
+    }
+    if st_opt is .Some(st) {
+        if st.attributes_redacted.get_view("entity_id") is .Some(.List { items }) {
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(mid) {
+                    let m_lower = std.text.ascii_lower_str(mid.trim())
+                    if m_lower.is_empty() || m_lower == lower { continue }
+                    expand_group_members(mirror, m_lower, mut out, depth + 1u64)?
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
 // Resolve either an entity_id (e.g. `automation.night_lights`) or raw config id to the
-// HA config id via mirrored `attributes.id` when available.
+// HA config id via mirrored `attributes.id` or entity registry `unique_id` when available.
 pub fn resolve_config_id_from_mirror(mirror: SiteMirror, kind: str, raw_id: str) -> str {
     let trimmed = raw_id.trim()
     let prefix = "${kind}."
     if trimmed.starts_with(prefix) {
         if mirror.live.states.get_view_str(trimmed) is .Some(st) {
-            if json_str_field(st.attributes_redacted, "id") is .Some(aid) {
-                if !aid.trim().is_empty() { return aid.trim().clone() }
+            if json_id_str_field(st.attributes_redacted, "id") is .Some(aid) {
+                return move aid
+            }
+        }
+        if mirror.registry.entities.get_view_str(trimmed) is .Some(ent) {
+            if ent.unique_id is .Some(uid) {
+                if !uid.trim().is_empty() { return uid.trim().clone() }
             }
         }
         return trimmed[prefix.len()..trimmed.len()].clone()
@@ -963,17 +1208,87 @@ pub fn resolve_config_id_from_mirror(mirror: SiteMirror, kind: str, raw_id: str)
     trimmed.clone()
 }
 
-// Check whether a config object (`automation`, `script`, `scene`) is excluded by domain,
-// by raw/hyphen-normalized candidate id, OR by reverse-mapping mirrored `attributes.id` -> `entity_id`.
+priv fn kind_has_entity_exclusions(ex: SiteExclusionRules, k: str) -> bool {
+    let p = "${k}."
+    for i in 0..ex.excluded_entities.len() {
+        if ex.excluded_entities[i].starts_with(p) { return true }
+    }
+    for i in 0..ex.excluded_prefixes.len() {
+        let ep = ex.excluded_prefixes[i]
+        if ep.starts_with(p) || p.starts_with(ep) { return true }
+    }
+    false
+}
+
+// Check whether a brand-new config object id (create) is excluded without requiring prior mirror presence.
+pub fn is_new_config_object_excluded(mirror: SiteMirror, kind: str, raw_id: str) -> bool {
+    let k = std.text.ascii_lower_str(kind.trim())
+    if is_domain_excluded(mirror.config.exclusions, k) { return true }
+    if site_has_exclusions(mirror.config.exclusions) && mirror.registry.mirror_status != "ready" {
+        return true
+    }
+    let trimmed = std.text.ascii_lower_str(raw_id.trim())
+    if trimmed.is_empty() { return true }
+    let direct_eid = if trimmed.starts_with("${k}.") { trimmed.clone() } else { "${k}.${trimmed}" }
+    let norm_id = std.text.replace(trimmed, "-", "_")
+    let norm_eid = if norm_id.starts_with("${k}.") { norm_id.clone() } else { "${k}.${norm_id}" }
+    if is_valid_entity_id(direct_eid) && is_entity_excluded(mirror.config.exclusions, direct_eid) { return true }
+    if is_valid_entity_id(norm_eid) && is_entity_excluded(mirror.config.exclusions, norm_eid) { return true }
+    for i in 0..mirror.config.exclusions.excluded_entities.len() {
+        if mirror.config.exclusions.excluded_entities[i] == direct_eid { return true }
+    }
+    for i in 0..mirror.config.exclusions.excluded_prefixes.len() {
+        if direct_eid.starts_with(mirror.config.exclusions.excluded_prefixes[i]) { return true }
+    }
+    false
+}
+
+// Check whether a storage helper id (which may have been renamed to a different entity_id) is excluded.
+pub fn is_helper_id_excluded(mirror: SiteMirror, htype: str, hid: str) -> bool {
+    let dom = std.text.ascii_lower_str(htype.trim())
+    let target = std.text.ascii_lower_str(hid.trim())
+    if is_domain_excluded(mirror.config.exclusions, dom) { return true }
+    if site_has_exclusions(mirror.config.exclusions) && mirror.registry.mirror_status != "ready" {
+        return true
+    }
+    if !target.is_empty() && is_entity_excluded(mirror.config.exclusions, "${dom}.${target}") {
+        return true
+    }
+    let ekeys = mirror.registry.entities.keys()
+    let dom_prefix = "${dom}."
+    let matched_any = false
+    for i in 0..ekeys.len() {
+        let eid = ekeys[i]
+        if !eid.starts_with(dom_prefix) { continue }
+        if mirror.registry.entities.get_view_str(eid) is .Some(ent) {
+            if ent.unique_id is .Some(uid) {
+                if std.text.ascii_lower_str(uid.trim()) == target {
+                    matched_any = true
+                    if is_entity_excluded(mirror.config.exclusions, eid) { return true }
+                }
+            }
+        }
+    }
+    if !matched_any && kind_has_entity_exclusions(mirror.config.exclusions, dom) {
+        return true
+    }
+    false
+}
+
+// Check whether an existing config object (`automation`, `script`, `scene`, `group`) is excluded by domain,
+// by raw/hyphen-normalized candidate id, by reverse-mapping mirrored `attributes.id` (string OR integer)
+// or entity registry `unique_id`, OR fail-closed when mirror is unready / unmapped under entity exclusions.
 pub fn is_config_object_excluded(mirror: SiteMirror, kind: str, raw_id: str) -> bool {
     let k = std.text.ascii_lower_str(kind.trim())
     if is_domain_excluded(mirror.config.exclusions, k) {
         return true
     }
+    if site_has_exclusions(mirror.config.exclusions) && mirror.registry.mirror_status != "ready" {
+        return true
+    }
     let trimmed = std.text.ascii_lower_str(raw_id.trim())
     if trimmed.is_empty() { return false }
     let direct_eid = if trimmed.starts_with("${k}.") { trimmed.clone() } else { "${k}.${trimmed}" }
-    // Check raw exact/prefix match without failing open on hyphenated config IDs.
     let norm_id = std.text.replace(trimmed, "-", "_")
     let norm_eid = if norm_id.starts_with("${k}.") { norm_id.clone() } else { "${k}.${norm_id}" }
     if is_valid_entity_id(direct_eid) && is_entity_excluded(mirror.config.exclusions, direct_eid) {
@@ -982,54 +1297,109 @@ pub fn is_config_object_excluded(mirror: SiteMirror, kind: str, raw_id: str) -> 
     if is_valid_entity_id(norm_eid) && is_entity_excluded(mirror.config.exclusions, norm_eid) {
         return true
     }
-    // Also check raw exclusion patterns directly against `${k}.${trimmed}` for hyphenated IDs.
     for i in 0..mirror.config.exclusions.excluded_entities.len() {
         if mirror.config.exclusions.excluded_entities[i] == direct_eid { return true }
     }
     for i in 0..mirror.config.exclusions.excluded_prefixes.len() {
         if direct_eid.starts_with(mirror.config.exclusions.excluded_prefixes[i]) { return true }
     }
-    // Reverse-map numeric/UUID HA config `id` via mirrored live states (`attributes.id == raw_id`).
+
     let target_id = if trimmed.starts_with("${k}.") { trimmed[(k.len() + 1u64)..trimmed.len()].clone() } else { trimmed.clone() }
-    let skeys = mirror.live.states.keys()
     let dom_prefix = "${k}."
+    let resolved_known = false
+
+    // 1) Reverse-map via live states (`attributes.id`, supporting both string and numeric YAML ids).
+    let skeys = mirror.live.states.keys()
     for i in 0..skeys.len() {
         let eid = skeys[i]
         if !eid.starts_with(dom_prefix) { continue }
+        if eid == direct_eid || eid == norm_eid {
+            resolved_known = true
+            if is_entity_excluded(mirror.config.exclusions, eid) { return true }
+        }
         if mirror.live.states.get_view_str(eid) is .Some(st) {
-            if json_str_field(st.attributes_redacted, "id") is .Some(aid) {
-                if std.text.ascii_lower_str(aid.trim()) == target_id {
-                    if is_entity_excluded(mirror.config.exclusions, eid) {
-                        return true
-                    }
+            if json_id_str_field(st.attributes_redacted, "id") is .Some(aid) {
+                if std.text.ascii_lower_str(aid) == target_id {
+                    resolved_known = true
+                    if is_entity_excluded(mirror.config.exclusions, eid) { return true }
                 }
             }
         }
     }
+
+    // 2) Reverse-map via entity registry `unique_id` (catches disabled automations and renamed scripts/scenes).
+    let ekeys = mirror.registry.entities.keys()
+    for i in 0..ekeys.len() {
+        let eid = ekeys[i]
+        if !eid.starts_with(dom_prefix) { continue }
+        if eid == direct_eid || eid == norm_eid {
+            resolved_known = true
+            if is_entity_excluded(mirror.config.exclusions, eid) { return true }
+        }
+        if mirror.registry.entities.get_view_str(eid) is .Some(ent) {
+            if ent.unique_id is .Some(uid) {
+                if std.text.ascii_lower_str(uid.trim()) == target_id {
+                    resolved_known = true
+                    if is_entity_excluded(mirror.config.exclusions, eid) { return true }
+                }
+            }
+        }
+    }
+
+    // Fail closed if this kind has entity/prefix exclusions and the config ID could not be mapped!
+    if !resolved_known && kind_has_entity_exclusions(mirror.config.exclusions, k) {
+        return true
+    }
     false
 }
 
-test "mirror is_config_object_excluded catches numeric attributes.id and hyphenated config ids" {
+test "mirror is_config_object_excluded catches numeric attributes.id, renamed scripts via unique_id, and fail-closed states" {
     let mirror = SiteMirror {
         config: SiteConfig {
             name: "home",
             url: "http://192.0.2.10:8123",
             token: "",
             policy: .FullEdit,
-            exclusions: parse_exclusion_rules("", "automation.secret_alarm,script.lock_house")?,
+            exclusions: parse_exclusion_rules("", "automation.secret_alarm,script.private_lock,input_boolean.secret_flag")?,
         },
     }
-    let attrs = std.json.Value.parse(r#"{"id":"1700001234567","friendly_name":"Secret Alarm"}"#)?
+    // Unready mirror with exclusions must fail closed!
+    assert is_config_object_excluded(mirror, "automation", "9999999")
+    mirror.registry.mirror_status = "ready"
+
+    let attrs_num = std.json.Value.parse(r#"{"id":1700001234567,"friendly_name":"Secret Alarm"}"#)?
     let _ = mirror.live.states.put("automation.secret_alarm", StateRecord {
         entity_id: "automation.secret_alarm",
         state: "on",
-        attributes_redacted: move attrs,
+        attributes_redacted: move attrs_num,
+    })
+    let attrs_vis = std.json.Value.parse(r#"{"id":"9999999","friendly_name":"Visible Lights"}"#)?
+    let _ = mirror.live.states.put("automation.visible_lights", StateRecord {
+        entity_id: "automation.visible_lights",
+        state: "on",
+        attributes_redacted: move attrs_vis,
+    })
+    // Renamed script (config key 'lock_house' -> entity 'script.private_lock' via registry unique_id)
+    let _ = mirror.registry.entities.put("script.private_lock", EntityRegistryRecord {
+        id: .Some("0123456789abcdef0123456789abcdef"),
+        entity_id: "script.private_lock",
+        platform: "script",
+        unique_id: .Some("lock_house"),
+    })
+    let _ = mirror.registry.entities.put("input_boolean.secret_flag", EntityRegistryRecord {
+        entity_id: "input_boolean.secret_flag",
+        platform: "input_boolean",
+        unique_id: .Some("orig_flag"),
     })
     assert is_config_object_excluded(mirror, "automation", "1700001234567")
     assert is_config_object_excluded(mirror, "automation", "secret_alarm")
-    assert is_config_object_excluded(mirror, "script", "lock-house")
+    assert is_config_object_excluded(mirror, "script", "lock_house")
+    assert is_helper_id_excluded(mirror, "input_boolean", "orig_flag")
     assert !is_config_object_excluded(mirror, "automation", "9999999")
+    // Unmapped automation id must fail closed when automation entity exclusions exist!
+    assert is_config_object_excluded(mirror, "automation", "8888888")
     assert resolve_config_id_from_mirror(mirror, "automation", "automation.secret_alarm") == "1700001234567"
+    assert resolve_entity_registry_uuid(mirror, "0123456789abcdef0123456789abcdef") == .Some("script.private_lock")
 }
 
 test "mirror resolves child-device via_device_id area inheritance with cycle guard" {

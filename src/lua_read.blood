@@ -512,6 +512,7 @@ priv fn dispatch_read_op(
                     for i in 0..keys.len() {
                         if chunk.len() >= rem { break }
                         if m.registry.devices.get_view_str(keys[i]) is .Some(d) {
+                            if is_device_excluded(m, d.id) { continue }
                             if !area_f.is_empty() && std.text.ascii_lower_str(d.area_id.clone() ?? "") != area_f { continue }
                             let row = std.json.object()
                             row.push("site", std.json.Value.Str { value: m.config.name.clone() })
@@ -603,16 +604,16 @@ priv fn dispatch_read_op(
             search: lua_table_str(arg, "search") ?? "",
             limit: lua_table_u64(arg, "limit") ?? 50u64,
         }
-        return unwrap_diag_for_site(site_slot, diag_logs_core(ep, f))?
+        return unwrap_diag_for_site(site_slot, diag_logs_core(ep, exclusions, f))?
     }
     if op == "logs.system" {
         let lim = lua_table_u64(arg, "limit") ?? 30u64
-        return unwrap_diag_for_site(site_slot, diag_logs_system(ep, lim))?
+        return unwrap_diag_for_site(site_slot, diag_logs_system(ep, exclusions, lim))?
     }
     if op == "logs.supervisor" {
         let svc = lua_table_str(arg, "service") ?? "core"
         let lines = lua_table_u64(arg, "lines") ?? 100u64
-        return unwrap_diag_for_site(site_slot, diag_logs_supervisor(ep, svc, lines))?
+        return unwrap_diag_for_site(site_slot, diag_logs_supervisor(ep, exclusions, svc, lines))?
     }
     if op == "history.get" {
         let ids = lua_table_str_list(arg, "ids")
@@ -629,7 +630,7 @@ priv fn dispatch_read_op(
         return unwrap_diag_for_site(site_slot, diag_stats_get(ep, exclusions, ids.view_of(), per, hrs))?
     }
     if op == "repairs.list" {
-        return unwrap_diag_for_site(site_slot, diag_repairs_list(ep))?
+        return unwrap_diag_for_site(site_slot, diag_repairs_list(ep, exclusions))?
     }
     if op == "config.check" {
         return unwrap_diag_for_site(site_slot, diag_config_check(ep))?
@@ -736,13 +737,16 @@ priv fn dispatch_read_op(
                 .TransportError(m) => fail lua.Error.host(m),
             }
             if raw_list is .List { items } {
-                let kept: Vec<std.json.Value> = []
-                for i in 0..items.len() {
-                    let row = items.get(i)
-                    if json_str_field(row, "id") is .Some(hid) {
-                        if is_entity_excluded(exclusions, "${htype}.${hid}") { continue }
+                let kept = std.sync.Shared.with_mutex<SiteMirror, Vec<std.json.Value>>(site_slot) { m =>
+                    let out_rows: Vec<std.json.Value> = []
+                    for i in 0..items.len() {
+                        let row = items.get(i)
+                        if json_str_field(row, "id") is .Some(hid) {
+                            if is_helper_id_excluded(m, htype, hid) { continue }
+                        }
+                        out_rows.push(redact_json_value(row))
                     }
-                    kept.push(redact_json_value(row))
+                    move out_rows
                 }
                 return to_json_value(kept)
             }
@@ -765,12 +769,14 @@ priv fn dispatch_read_op(
             fail lua.Error.host("Calendar entity '${eid}' not found on site '${site_name}'.")
         }
         let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
-        let start_s = lua_table_str(arg, "start") ?? format_iso_utc_from_epoch_secs(now_s)
-        let end_s = lua_table_str(arg, "end_time") ?? format_iso_utc_from_epoch_secs(now_s + 604_800i64)
-        if start_s.contains("&") || start_s.contains("#") || start_s.contains(" ") || end_s.contains("&") || end_s.contains("#") || end_s.contains(" ") {
-            fail lua.Error.host("Invalid ISO timestamp in calendar.events start/end_time.")
+        let start_s = (lua_table_str(arg, "start") ?? format_iso_utc_from_epoch_secs(now_s)).trim().clone()
+        let end_s = (lua_table_str(arg, "end_time") ?? format_iso_utc_from_epoch_secs(now_s + 604_800i64)).trim().clone()
+        if !is_safe_iso_timestamp(start_s) || !is_safe_iso_timestamp(end_s) {
+            fail lua.Error.host("Invalid ISO-8601 timestamp in calendar.events start/end_time.")
         }
-        let raw_txt = match ha_rest_get(ep, "/api/calendars/${eid}?start=${start_s}&end=${end_s}", 1_048_576u64) {
+        let start_q = std.text.replace(start_s, "+", "%2B")
+        let end_q = std.text.replace(end_s, "+", "%2B")
+        let raw_txt = match ha_rest_get(ep, "/api/calendars/${eid}?start=${start_q}&end=${end_q}", 1_048_576u64) {
             .Ok(t) => move t,
             .Err(m) => {
                 latch_if_auth_error(site_slot, m)
@@ -795,7 +801,7 @@ priv fn dispatch_read_op(
     }
     if op == "energy.get_prefs" {
         return match ha_ws_call(ep, r#"{"type":"energy/get_prefs"}"#, 10_000u64) {
-            .Ok(v) => redact_json_value(v),
+            .Ok(v) => scrub_excluded_json(exclusions, redact_json_value(v)),
             .HaError { code, message } => fail lua.Error.host("energy/get_prefs failed (${code}): ${message}"),
             .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
             .TransportError(m) => fail lua.Error.host(m),
@@ -815,6 +821,9 @@ priv fn dispatch_read_op(
         return unwrap_diag_for_site(site_slot, supervisor_api_call(ep, "get", "/jobs/${jid}", .None))?
     }
     if op == "yaml.list" {
+        if site_has_exclusions(exclusions) {
+            fail lua.Error.host("YAML file bridge is disabled on site '${site_name}' because entity/domain exclusions are configured.")
+        }
         return match ha_ws_call(ep, r#"{"type":"ha_multi_bridge/yaml_list"}"#, 10_000u64) {
             .Ok(v) => redact_json_value(v),
             .HaError { code, message } => {
@@ -826,6 +835,9 @@ priv fn dispatch_read_op(
         }
     }
     if op == "yaml.read" {
+        if site_has_exclusions(exclusions) {
+            fail lua.Error.host("YAML file bridge is disabled on site '${site_name}' because entity/domain exclusions are configured.")
+        }
         let path = lua_table_str(arg, "path") ?? fail lua.Error.host("yaml.read requires 'path'")
         let cmd = "{\"type\":\"ha_multi_bridge/yaml_read\",\"path\":${std.json.encode(path)}}"
         return match ha_ws_call(ep, cmd, 10_000u64) {
@@ -861,6 +873,18 @@ priv fn dispatch_read_op(
     fail lua.Error.host("Unknown ha_read operation '${op}'")
 }
 
+priv const READ_MAX_WALL_NS: u64 = 25_000_000_000u64
+
+priv fn is_safe_iso_timestamp(s: str) -> bool {
+    if s.len() < 10u64 || s.len() > 40u64 { return false }
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        let ok = std.text.is_ascii_digit(b) || b == 45u8 || b == 58u8 || b == 84u8 || b == 90u8 || b == 46u8 || b == 43u8
+        if !ok { return false }
+    }
+    true
+}
+
 priv layer ReadLuaHost(
     pool: SitePool,
     event_bus: std.sync.Shared<std.sync.Mutex<EventBus>>,
@@ -868,6 +892,7 @@ priv layer ReadLuaHost(
     default_site: Option<str>,
     prints: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     max_calls: u64,
+    start_ns: u64,
 ): lua.Host needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let call_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
 
@@ -883,6 +908,9 @@ priv layer ReadLuaHost(
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         if name != "__ha_read" {
             fail lua.Error.host("Unknown host function '${name}'")
+        }
+        if std.sys.Clock.now() - start_ns >= READ_MAX_WALL_NS {
+            fail lua.Error { kind: .Limit, message: "ha_read cumulative wall-clock budget (25s) exhausted" }
         }
         let prev = call_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
         if prev >= max_calls {
@@ -933,7 +961,8 @@ pub fn execute_ha_read_lua(
     defer std.sync.Shared.release_mutex(move prints)
 
     let full_src = "${READ_LUA_PRELUDE}\n${req.code}"
-    provide { ReadLuaHost(pool, event_bus, req.outer_site.clone(), req.default_site.clone(), prints, req.max_calls) } {
+    let start_ns = std.sys.Clock.now()
+    provide { ReadLuaHost(pool, event_bus, req.outer_site.clone(), req.default_site.clone(), prints, req.max_calls, start_ns) } {
         let ret = try { vm.eval_with_host(std.bytes.of_str(full_src).view_of())? } catch {
             lua.Error { kind: .Limit, message } => {
                 return err_envelope(req.outer_site, ToolError {

@@ -40,6 +40,12 @@ Make sure `./data` is writable by container nonroot uid `65532` (for read-only `
 
 Install `custom_components/ha_multi_bridge/` into Home Assistant if you want admin-only WebSocket access to allowlisted `/config/*.yaml` reads, opt-in raw YAML text patching (`allow_file_edits` defaults to `false`, with transactional config check and rollback), and bounded Supervisor journal logs.
 
+## Operational notes and v0.1 limitations
+
+* **Admin token requirement:** Home Assistant REST config, reload, log, and `ha_multi_bridge` companion endpoints require an admin Long-Lived Access Token. Non-admin tokens receive HTTP 401 on admin-only endpoints; a REST 401 rejects that request without latching the site offline.
+* **Bounded `events/stream` SSE:** In v0.1, `events/stream` is a bounded snapshot-and-close SSE stream that emits available events since the requested cursor and then closes. Use `events/poll` with `boot_id:seq` cursors for continuous polling.
+* **Concurrency and external edits:** Concurrent `ha_edit` mutations are serialized per site in-process and guarded with revision checks and atomic backups. Out-of-band Home Assistant UI edits or non-cooperating external filesystem editors still have an inherent TOCTOU window because Home Assistant's upstream config endpoints lack atomic compare-and-swap.
+
 ## Benchmarks
 
 See [benchmarks/suite.md](benchmarks/suite.md) for the frozen 10-task benchmark protocol and live head-to-head LAN and VPN measurements against `homeassistant-ai/ha-mcp`.

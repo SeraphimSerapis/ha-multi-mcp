@@ -37,6 +37,7 @@ priv struct SharedApp {
     rw_server: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>
     full_server: std.sync.Shared<std.sync.Mutex<mcp.http.Server>>
     mirror_slots: Vec<std.sync.Shared<std.sync.Mutex<SiteMirror>>>
+    site_edit_locks: Vec<std.sync.Shared<std.sync.Mutex<u64>>>
     journal: std.sync.Shared<std.sync.Mutex<JournalStore>>
     event_bus: std.sync.Shared<std.sync.Mutex<EventBus>>
     events_catalog: mcp.events.Catalog
@@ -114,11 +115,18 @@ priv fn release_pool(move pool: SitePool) {
     release_mirror_vec(move slots)
 }
 
+priv fn release_u64_lock_vec(move locks: Vec<std.sync.Shared<std.sync.Mutex<u64>>>) {
+    std.Vec.drain_with<std.sync.Shared<std.sync.Mutex<u64>>>(move locks) { move l =>
+        std.sync.Shared.release_mutex<u64>(move l)
+    }
+}
+
 priv fn release_shared_app(move app: SharedApp) {
     std.sync.Shared.release_mutex<mcp.http.Server>(move app.ro_server)
     std.sync.Shared.release_mutex<mcp.http.Server>(move app.rw_server)
     std.sync.Shared.release_mutex<mcp.http.Server>(move app.full_server)
     release_mirror_vec(move app.mirror_slots)
+    release_u64_lock_vec(move app.site_edit_locks)
     std.sync.Shared.release_mutex<JournalStore>(move app.journal)
     std.sync.Shared.release_mutex<EventBus>(move app.event_bus)
     std.sync.Shared.release<std.sync.Atomic<u64>>(move app.last_evict_ns)
@@ -134,46 +142,18 @@ priv fn snapshot_site_summaries(app: SharedApp) -> Vec<SiteInfoSummary> {
     move out
 }
 
-priv fn snapshot_mirror_for_site(app: SharedApp, site_name: str) -> Option<SiteMirror> {
+priv fn find_site_index(app: SharedApp, site_name: str) -> Option<u64> {
     for i in 0..app.site_names.len() {
-        if app.site_names[i] == site_name {
-            let s = app.mirror_slots[i].share()
-            defer std.sync.Shared.release_mutex(move s)
-            return .Some(std.sync.Shared.with_mutex<SiteMirror, SiteMirror>(s) { m =>
-                // Snapshot config + areas/floors/labels/devices/entities + live states so device-inherited
-                // area_id and floor_id target expansion works accurately in ha_control and ha_edit.
-                let snap = SiteMirror { config: clone_site_config(m.config) }
-                snap.registry.mirror_status = m.registry.mirror_status.clone()
-                let akeys = m.registry.areas.keys()
-                for j in 0..akeys.len() {
-                    if m.registry.areas.lookup_str(akeys[j]) is .Some(a) { let _ = snap.registry.areas.put(a.area_id.clone(), move a) }
-                }
-                let fkeys = m.registry.floors.keys()
-                for j in 0..fkeys.len() {
-                    if m.registry.floors.lookup_str(fkeys[j]) is .Some(fl) { let _ = snap.registry.floors.put(fl.floor_id.clone(), move fl) }
-                }
-                let lkeys = m.registry.labels.keys()
-                for j in 0..lkeys.len() {
-                    if m.registry.labels.lookup_str(lkeys[j]) is .Some(lb) { let _ = snap.registry.labels.put(lb.label_id.clone(), move lb) }
-                }
-                let dkeys = m.registry.devices.keys()
-                for j in 0..dkeys.len() {
-                    if m.registry.devices.lookup_str(dkeys[j]) is .Some(dv) { let _ = snap.registry.devices.put(dv.id.clone(), move dv) }
-                }
-                let ekeys = m.registry.entities.keys()
-                for j in 0..ekeys.len() {
-                    if m.registry.entities.lookup_str(ekeys[j]) is .Some(e) { let _ = snap.registry.entities.put(e.entity_id.clone(), move e) }
-                }
-                let skeys = m.live.states.keys()
-                for j in 0..skeys.len() {
-                    if m.live.states.lookup_str(skeys[j]) is .Some(st) { let _ = snap.live.states.put(st.entity_id.clone(), move st) }
-                }
-                rebuild_search_index(mut snap)
-                move snap
-            })
-        }
+        if app.site_names[i] == site_name { return .Some(i) }
     }
     .None
+}
+
+priv fn snapshot_mirror_for_site(app: SharedApp, site_name: str) -> Option<SiteMirror> {
+    let idx = find_site_index(app, site_name) ?? return .None
+    let s = app.mirror_slots[idx].share()
+    defer std.sync.Shared.release_mutex(move s)
+    .Some(std.sync.Shared.with_mutex<SiteMirror, SiteMirror>(s) { m => clone_site_mirror(m) })
 }
 
 priv fn random_sip_seed() -> Result<[u8; 16], str> needs { std.sys.Random } {
@@ -223,12 +203,21 @@ priv fn handle_tool_call(
                 }))
             }
         }
-        if args.code.trim().is_empty() {
+        if args.code.trim().is_empty() || args.code.len() > 8_192u64 {
             return envelope_to_tool_result(err_envelope(args.site, ToolError {
-                code: "EMPTY_CODE",
-                message: "Lua code must not be empty.",
+                code: "INVALID_ARGUMENTS",
+                message: "Lua code must be 1..8192 bytes.",
                 retry_safe: .Some(false),
             }))
+        }
+        if args.site is .Some(s) {
+            if s.len() > 64u64 {
+                return envelope_to_tool_result(err_envelope(.Some(slice_utf8_prefix(s, 64u64)), ToolError {
+                    code: "INVALID_ARGUMENTS",
+                    message: "site must be <= 64 bytes.",
+                    retry_safe: .Some(false),
+                }))
+            }
         }
         let seed = match random_sip_seed() {
             .Ok(s) => s,
@@ -258,10 +247,18 @@ priv fn handle_tool_call(
                 }))
             }
         }
-        if args.operation_id.trim().is_empty() || args.code.trim().is_empty() {
-            return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
+        let max_code_len: u64 = if call.name == "ha_edit" { 16_384u64 } else { 8_192u64 }
+        if args.site.len() > 64u64 || args.operation_id.trim().is_empty() || args.operation_id.len() > 128u64 || args.code.trim().is_empty() || args.code.len() > max_code_len {
+            return envelope_to_tool_result(err_envelope(.Some(slice_utf8_prefix(args.site, 64u64)), ToolError {
                 code: "INVALID_ARGUMENTS",
-                message: "operation_id and code must be non-empty.",
+                message: "site (<=64B), operation_id (1..128B), and code (1..${max_code_len}B) must be valid.",
+                retry_safe: .Some(false),
+            }))
+        }
+        let site_idx = find_site_index(app, args.site) ?? {
+            return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
+                code: "UNKNOWN_SITE",
+                message: "Unknown site '${args.site}'. Query ha_sdk 'sites' for configured sites.",
                 retry_safe: .Some(false),
             }))
         }
@@ -306,7 +303,7 @@ priv fn handle_tool_call(
             .Err(m) => return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError { code: "RNG_ERROR", message: move m, retry_safe: .Some(false) })),
         }
         let exec_req = ControlExecRequest {
-            principal: principal_label_for_profile(profile),
+            principal: principal_label_for_auth(app.auth, profile),
             site: args.site.clone(),
             operation_id: args.operation_id.clone(),
             code: args.code.clone(),
@@ -316,36 +313,34 @@ priv fn handle_tool_call(
         let env = if call.name == "ha_control" {
             execute_ha_control(exec_req, move snap, app.journal)
         } else {
-            execute_ha_edit(exec_req, move snap, app.journal)
+            // Serialize concurrent ha_edit mutations per site so revision checks, backups, writes, and read-backs cannot interleave.
+            let edit_lock = app.site_edit_locks[site_idx].share()
+            defer std.sync.Shared.release_mutex(move edit_lock)
+            let site_slot = app.mirror_slots[site_idx].share()
+            defer std.sync.Shared.release_mutex(move site_slot)
+            std.sync.Shared.with_mutex<u64, ToolEnvelope>(edit_lock) { _ =>
+                execute_ha_edit(exec_req, site_slot, app.journal)
+            }
         }
-        // Latch auth_invalid onto the live site mirror ONLY on explicit HA_AUTH_INVALID sentinel errors
-        // (never on arbitrary success payloads or user-supplied entity IDs containing "auth_invalid").
+        // Latch auth_invalid onto the live site mirror on explicit HA_AUTH_INVALID sentinel errors
+        // across both top-level ToolError and per-step ha_control results.
         let saw_auth_err = match env.error {
             .Some(e) => is_auth_invalid_error_text(e.message),
-            .None => {
-                // For ha_control step errors, inspect only step `.error` fields.
-                let hit = false
-                if !env.ok {
-                    if env.data.get_view("steps") is .Some(.List { items }) {
-                        for si in 0..items.len() {
-                            if json_str_field(items.get(si), "error") is .Some(se) {
-                                if is_auth_invalid_error_text(se) { hit = true; break }
-                            }
-                        }
+            .None => false,
+        }
+        if !saw_auth_err {
+            if env.data.get_view("steps") is .Some(.List { items }) {
+                for si in 0..items.len() {
+                    if json_str_field(items.get(si), "error") is .Some(se) {
+                        if is_auth_invalid_error_text(se) { saw_auth_err = true; break }
                     }
                 }
-                hit
             }
         }
         if saw_auth_err {
-            for i in 0..app.site_names.len() {
-                if app.site_names[i] == args.site {
-                    let s = app.mirror_slots[i].share()
-                    defer std.sync.Shared.release_mutex(move s)
-                    latch_site_auth_invalid(s, "Authentication rejected by Home Assistant during ${call.name} (auth_invalid)")
-                    break
-                }
-            }
+            let s = app.mirror_slots[site_idx].share()
+            defer std.sync.Shared.release_mutex(move s)
+            latch_site_auth_invalid(s, "Authentication rejected by Home Assistant during ${call.name} (auth_invalid)")
         }
         return envelope_to_tool_result(move env)
     }
@@ -385,6 +380,13 @@ priv fn handle_events_request(
             }
         }
         .Some(.Ok(.Poll { params })) => {
+            if app.events_catalog.get_cloned(params.name).is_none() {
+                let _ = srv.reply_error(stream_id, jsonrpc.RpcError {
+                    code: -32602i32,
+                    message: "Unknown event name '${params.name}'. Call events/list for supported event names.",
+                })
+                return
+            }
             let site_f = extract_event_arg_str(params.arguments, "site")
             let dom_f = extract_event_arg_str(params.arguments, "domain")
             let poll_res = std.sync.Shared.with_mutex<EventBus, mcp.events.PollResult>(app.event_bus) { bus =>
@@ -404,6 +406,13 @@ priv fn handle_events_request(
             }
         }
         .Some(.Ok(.Stream { params })) => {
+            if app.events_catalog.get_cloned(params.name).is_none() {
+                let _ = srv.reply_error(stream_id, jsonrpc.RpcError {
+                    code: -32602i32,
+                    message: "Unknown event name '${params.name}'. Call events/list for supported event names.",
+                })
+                return
+            }
             // Emit SEP-3415 stream Active + any pending occurrences + Heartbeat + clean stream end.
             let site_f = extract_event_arg_str(params.arguments, "site")
             let dom_f = extract_event_arg_str(params.arguments, "domain")
@@ -756,10 +765,12 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.E
         defer std.sync.Shared.release(move stop_flag)
 
         let mirror_slots: Vec<std.sync.Shared<std.sync.Mutex<SiteMirror>>> = []
+        let site_edit_locks: Vec<std.sync.Shared<std.sync.Mutex<u64>>> = []
         for i in 0..loaded.sites.len() {
             mirror_slots.push(std.sync.Shared.new_mutex<SiteMirror>(SiteMirror {
                 config: clone_site_config(loaded.sites[i]),
             }))
+            site_edit_locks.push(std.sync.Shared.new_mutex<u64>(0u64))
         }
         let mirror_slots_for_app: Vec<std.sync.Shared<std.sync.Mutex<SiteMirror>>> = []
         for i in 0..mirror_slots.len() {
@@ -776,6 +787,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, mcp.Error, mcp.http.E
             rw_server: rw_shared.share(),
             full_server: full_shared.share(),
             mirror_slots: move mirror_slots_for_app,
+            site_edit_locks: move site_edit_locks,
             journal: journal_shared.share(),
             event_bus: bus_shared.share(),
             events_catalog: move ev_catalog,
