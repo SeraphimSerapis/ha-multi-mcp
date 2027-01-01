@@ -103,9 +103,11 @@ pub struct SearchRecord {
     pub integration: str
     pub integration_lower: str
     pub labels_lower: Vec<str>
+    pub inherited_labels_lower: Vec<str>
     pub haystack: str
     pub disabled: bool
     pub hidden: bool
+    pub has_entity_category: bool
 }
 
 pub struct RegistryStore {
@@ -599,9 +601,11 @@ priv fn build_search_record(mirror: SiteMirror, eid: str) -> SearchRecord {
     let integration = ""
     let device_id = ""
     let labels_lower: Vec<str> = []
+    let inherited_labels_lower: Vec<str> = []
     let aliases_lower: Vec<str> = []
     let disabled = false
     let hidden = false
+    let has_entity_category = false
 
     if ent_opt is .Some(ent) {
         if fname.is_empty() {
@@ -613,6 +617,7 @@ priv fn build_search_record(mirror: SiteMirror, eid: str) -> SearchRecord {
         for j in 0..ent.aliases.len() { aliases_lower.push(std.text.ascii_lower_str(ent.aliases[j])) }
         disabled = ent.disabled_by.is_some()
         hidden = ent.hidden_by.is_some()
+        has_entity_category = ent.entity_category.is_some()
     }
     if fname.is_empty() { fname = eid.clone() }
 
@@ -623,12 +628,36 @@ priv fn build_search_record(mirror: SiteMirror, eid: str) -> SearchRecord {
         if mirror.registry.areas.get_view_str(area_id) is .Some(ar) {
             area_name = ar.name.clone()
             floor_id = ar.floor_id.clone() ?? ""
+            for j in 0..ar.labels.len() {
+                let lbl = std.text.ascii_lower_str(ar.labels[j])
+                if !vec_contains_str(inherited_labels_lower.view_of(), lbl) {
+                    inherited_labels_lower.push(move lbl)
+                }
+            }
         }
     }
     let device_name = ""
     if !device_id.is_empty() {
         if mirror.registry.devices.get_view_str(device_id) is .Some(dev) {
             device_name = dev.name.clone()
+        }
+        // Collect labels from device and its via_device_id parent chain (bounded cycle guard).
+        let cur_did = device_id.clone()
+        let seen_devs: Vec<str> = []
+        for _ in 0..8u64 {
+            if cur_did.is_empty() || vec_contains_str(seen_devs.view_of(), cur_did) { break }
+            seen_devs.push(cur_did.clone())
+            if mirror.registry.devices.get_view_str(cur_did) is .Some(drec) {
+                for j in 0..drec.labels.len() {
+                    let lbl = std.text.ascii_lower_str(drec.labels[j])
+                    if !vec_contains_str(inherited_labels_lower.view_of(), lbl) {
+                        inherited_labels_lower.push(move lbl)
+                    }
+                }
+                cur_did = drec.via_device_id.clone() ?? ""
+            } else {
+                break
+            }
         }
     }
 
@@ -641,6 +670,7 @@ priv fn build_search_record(mirror: SiteMirror, eid: str) -> SearchRecord {
     let hay = "${eid_l} ${fn_l} ${area_l} ${dev_l} ${int_l}"
     for a in aliases_lower { hay.push(" "); hay.push(a) }
     for l in labels_lower { hay.push(" "); hay.push(l) }
+    for l in inherited_labels_lower { hay.push(" "); hay.push(l) }
 
     SearchRecord {
         entity_id: eid.clone(),
@@ -661,9 +691,11 @@ priv fn build_search_record(mirror: SiteMirror, eid: str) -> SearchRecord {
         integration: move integration,
         integration_lower: move int_l,
         labels_lower: move labels_lower,
+        inherited_labels_lower: move inherited_labels_lower,
         haystack: move hay,
         disabled,
         hidden,
+        has_entity_category,
     }
 }
 
@@ -945,7 +977,7 @@ pub fn build_site_overview(mirror: SiteMirror) -> std.json.Value {
     for i in 0..mirror.registry.config_entries.len() {
         let ce = mirror.registry.config_entries[i]
         if is_domain_excluded(mirror.config.exclusions, ce.domain) { continue }
-        if ce.disabled_by.is_none() && ce.state != "loaded" {
+        if ce.disabled_by.is_none() && is_config_entry_fault_state(ce.state) {
             failing_entries += 1u64
         }
     }
@@ -1005,7 +1037,7 @@ pub fn build_site_broken(mirror: SiteMirror, group_by: str, limit: u64) -> std.j
     for i in 0..mirror.registry.config_entries.len() {
         let ce = mirror.registry.config_entries[i]
         if is_domain_excluded(mirror.config.exclusions, ce.domain) { continue }
-        if ce.disabled_by.is_none() && ce.state != "loaded" {
+        if ce.disabled_by.is_none() && is_config_entry_fault_state(ce.state) {
             bad_entries.push(ce.clone())
         }
     }
@@ -1186,8 +1218,17 @@ priv fn vec_contains_str(list: [str], target: str) -> bool {
     false
 }
 
+priv fn is_controllable_group_domain(dom: str) -> bool {
+    match dom {
+        "group" | "light" | "switch" | "fan" | "cover" | "lock" | "media_player" | "valve" | "notify" | "climate" => true,
+        _ => false,
+    }
+}
+
 // Recursively expand a group or platform-group entity via mirrored `attributes.entity_id`.
-// Fails closed (.Err) if a group cannot be resolved while exclusions are active or depth > 8.
+// Preserves non-group containers like `scene.*` (which expose `attributes.entity_id` lists) as
+// their own target while still verifying referenced members against site exclusions!
+// Fails closed (.Err) if membership cannot be verified while exclusions are active or depth > 8.
 pub fn expand_group_members(
     mirror: SiteMirror,
     entity_id: str,
@@ -1198,7 +1239,8 @@ pub fn expand_group_members(
         return .Err("Group nesting depth exceeds safety limit (8) for '${entity_id}'.")
     }
     let lower = std.text.ascii_lower_str(entity_id.trim())
-    let is_group_dom = lower.starts_with("group.")
+    let dom = entity_domain(lower)
+    let is_group_dom = dom == "group"
     let st_opt = mirror.live.states.get_view_str(lower)
     let has_member_list = match st_opt {
         .Some(st) => match st.attributes_redacted.get_view("entity_id") {
@@ -1211,6 +1253,42 @@ pub fn expand_group_members(
         .Some(ent) => std.text.ascii_lower_str(ent.platform.trim()) == "group",
         .None => false,
     }
+    let expands_as_group = is_group_dom || is_platform_group || (has_member_list && is_controllable_group_domain(dom))
+
+    // Non-group containers with `attributes.entity_id` (e.g. HA-native `scene.*`, min_max `sensor.*`):
+    // keep `lower` as the dispatched target, while still enforcing member exclusion checks!
+    if !expands_as_group {
+        if site_has_exclusions(mirror.config.exclusions) {
+            if mirror.registry.mirror_status != "ready" {
+                return .Err("Cannot verify group/member exclusions of '${lower}' while mirror is '${mirror.registry.mirror_status}'.")
+            }
+            if has_member_list {
+                if st_opt is .Some(st) {
+                    if st.attributes_redacted.get_view("entity_id") is .Some(.List { items }) {
+                        for i in 0..items.len() {
+                            if items.get(i).as_str() is .Some(mid) {
+                                let m_lower = std.text.ascii_lower_str(mid.trim())
+                                if m_lower.is_empty() || m_lower == lower { continue }
+                                if is_entity_excluded(mirror.config.exclusions, m_lower) {
+                                    return .Err("Entity '${lower}' references an excluded entity on site '${mirror.config.name}'.")
+                                }
+                                let chk: Vec<str> = []
+                                expand_group_members(mirror, m_lower, mut chk, depth + 1u64)?
+                                for k in 0..chk.len() {
+                                    if is_entity_excluded(mirror.config.exclusions, chk[k]) {
+                                        return .Err("Entity '${lower}' references an excluded entity on site '${mirror.config.name}'.")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !vec_contains_str(out.view_of(), lower) { out.push(move lower) }
+        return .Ok(())
+    }
+
     if (is_group_dom || is_platform_group) && !has_member_list {
         if site_has_exclusions(mirror.config.exclusions) || mirror.registry.mirror_status != "ready" {
             return .Err("Cannot verify members of group '${lower}' from current mirror snapshot.")
@@ -1589,4 +1667,46 @@ test "resources RES-02: O(D+E) excluded_device_ids_map and count_visible_devices
     let _ = open_m.registry.devices.put("d1", DeviceRecord { id: "d1", name: "D1" })
     let _ = open_m.registry.devices.put("d2", DeviceRecord { id: "d2", name: "D2" })
     assert count_visible_devices(open_m) == 2u64
+}
+
+test "final review O-P1-2 & O-P2-1: scene.turn_on keeps scene target with exclusion check and overview/broken ignore not_loaded" {
+    let m = SiteMirror {
+        config: SiteConfig {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            token: "",
+            policy: .FullEdit,
+            exclusions: parse_exclusion_rules("lock", "")?,
+        },
+    }
+    m.registry.mirror_status = "ready"
+    let _ = m.live.states.put("scene.movie", StateRecord {
+        entity_id: "scene.movie",
+        state: "2026-12-31T20:00:00Z",
+        attributes_redacted: std.json.Value.parse(r#"{"entity_id":["light.a","light.b"]}"#)?,
+    })
+    let _ = m.live.states.put("scene.with_lock", StateRecord {
+        entity_id: "scene.with_lock",
+        state: "2026-12-31T20:00:00Z",
+        attributes_redacted: std.json.Value.parse(r#"{"entity_id":["light.a","lock.front"]}"#)?,
+    })
+    let out_ok: Vec<str> = []
+    assert expand_group_members(m, "scene.movie", mut out_ok) is .Ok(())
+    assert out_ok == ["scene.movie"]
+    let out_ex: Vec<str> = []
+    assert expand_group_members(m, "scene.with_lock", mut out_ex) is .Err(_)
+
+    // Ignored discovery (not_loaded) and setup_in_progress must NOT count as failing in overview/broken!
+    m.registry.config_entries.push(ConfigEntryRecord { entry_id: "e1", domain: "hue", title: "Hue", state: "loaded" })
+    m.registry.config_entries.push(ConfigEntryRecord { entry_id: "e2", domain: "ipp", title: "Ignored Printer", state: "not_loaded" })
+    m.registry.config_entries.push(ConfigEntryRecord { entry_id: "e3", domain: "mqtt", title: "Starting", state: "setup_in_progress" })
+    m.registry.config_entries.push(ConfigEntryRecord { entry_id: "e4", domain: "zha", title: "Broken ZHA", state: "setup_error" })
+    let ov = build_site_overview(m)
+    assert ov.encode().contains("\"failing_config_entries\":1")
+    let br = build_site_broken(m, "integration", 50u64)
+    if br.get_view("failing_entries") is .Some(.List { items }) {
+        assert items.len() == 1u64
+    } else {
+        assert false
+    }
 }

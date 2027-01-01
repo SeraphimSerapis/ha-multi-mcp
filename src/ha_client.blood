@@ -545,6 +545,9 @@ priv fn run_one_mirror_session(
     let last_rx_ns = std.sys.Clock.now()
 
     while !is_stopped(stop) {
+        if is_site_auth_latched(mirror_slot) {
+            return .AuthInvalid
+        }
         let now = std.sys.Clock.now()
 
         // Liveness check: if zero frames/pongs arrived for 65s, force reconnect!
@@ -627,6 +630,9 @@ priv fn run_one_mirror_session(
             http.WsConnError.Transport(.Timeout {}) => continue,
             http.WsConnError.Protocol(_) => { set_mirror_err(mirror_slot, "WebSocket protocol error"); return session_outcome(reached_ready) }
             http.WsConnError.Transport(e) => { set_mirror_err(mirror_slot, describe_ws_transport(e)); return session_outcome(reached_ready) }
+        }
+        if is_site_auth_latched(mirror_slot) {
+            return .AuthInvalid
         }
         match ev_res {
             .None => continue,

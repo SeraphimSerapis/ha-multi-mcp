@@ -191,6 +191,84 @@ pub fn scrub_excluded_json(ex: SiteExclusionRules, v: std.json.Value, depth: u64
     }
 }
 
+// Index-preserving exclusion masker for config documents (automations, scripts, scenes, dashboards).
+// Replaces strings/keys mentioning excluded entities with "[EXCLUDED]" WITHOUT dropping array items
+// so 0-based JSON Pointer patch indices remain aligned with the raw document.
+pub fn mask_excluded_json_in_place(ex: SiteExclusionRules, v: std.json.Value, depth: u64 = 0u64) -> std.json.Value {
+    if !site_has_exclusions(ex) { return v.clone() }
+    if depth > 20u64 { return std.json.Value.Str { value: EXCLUDED_MARKER } }
+    match v {
+        .Str { value } => {
+            if text_mentions_excluded(ex, value) { std.json.Value.Str { value: EXCLUDED_MARKER } }
+            else { std.json.Value.Str { value: value.clone() } }
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(mask_excluded_json_in_place(ex, items.get(i), depth + 1u64))
+            }
+            to_json_value(out)
+        }
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if text_mentions_excluded(ex, k) {
+                    obj.push(EXCLUDED_MARKER, std.json.Value.Str { value: EXCLUDED_MARKER })
+                } else {
+                    obj.push(k, mask_excluded_json_in_place(ex, val, depth + 1u64))
+                }
+            }
+            obj.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn trace_run_start_ts(row: std.json.Value) -> str {
+    if row.get_view("timestamp") is .Some(ts) {
+        if json_str_field(ts.to_owned(), "start") is .Some(s) {
+            return move s
+        }
+    }
+    ""
+}
+
+// Sort trace runs newest-first by ISO-8601 `timestamp.start` and return the top `cap` entries.
+pub fn select_newest_trace_runs(rows: [std.json.Value], cap: u64) -> Vec<std.json.Value> {
+    let n = rows.len()
+    if n == 0u64 || cap == 0u64 { return [] }
+    let idx: Vec<u64> = []
+    let ts: Vec<str> = []
+    for i in 0..n {
+        idx.push(i)
+        ts.push(trace_run_start_ts(rows[i]))
+    }
+    let take = if cap < n { cap } else { n }
+    for k in 0..take {
+        let best = k
+        for j in (k + 1u64)..n {
+            if ts[j] > ts[best] {
+                best = j
+            }
+        }
+        if best != k {
+            let ti = idx[k]
+            idx[k] = idx[best]
+            idx[best] = ti
+            let tt = ts[k].clone()
+            ts[k] = ts[best].clone()
+            ts[best] = move tt
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for k in 0..take {
+        out.push(rows[idx[k]].clone())
+    }
+    move out
+}
+
 pub fn diag_traces_list(
     ep: HaEndpoint,
     mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
@@ -205,11 +283,11 @@ pub fn diag_traces_list(
     }
     let raw = rpc_to_result(ha_ws_call(ep, payload, 10_000u64))?
     let cap = if limit == 0u64 { 10u64 } else if limit > 30u64 { 30u64 } else { limit }
-    let rows: Vec<std.json.Value> = []
+    let candidates: Vec<std.json.Value> = []
     if raw is .List { items } {
         std.sync.Shared.with_mutex<SiteMirror, ()>(mirror_slot) { m =>
-            for i in 0..items.len() {
-                if rows.len() >= cap { break }
+            let scan_cap = if items.len() > 500u64 { 500u64 } else { items.len() }
+            for i in 0..scan_cap {
                 let r = items.get(i)
                 if json_str_field(r, "item_id") is .Some(rid) {
                     if is_config_object_excluded(m, dom, rid) { continue }
@@ -227,10 +305,11 @@ pub fn diag_traces_list(
                     row.push("error", std.json.Value.Str { value: if text_mentions_excluded(m.config.exclusions, v) { "[EXCLUDED]" } else { move v } })
                 }
                 if r.get_view("timestamp") is .Some(ts) { row.push("timestamp", ts.to_owned()) }
-                rows.push(row.finish())
+                candidates.push(row.finish())
             }
         }
     }
+    let rows = select_newest_trace_runs(candidates.view_of(), cap)
     let out = std.json.object()
     out.push("domain", std.json.Value.Str { value: dom.clone() })
     out.push("runs", to_json_value(rows))
@@ -555,6 +634,10 @@ pub fn summarize_history_series(entity_id: str, raw_series: std.json.Value, max_
     out.finish()
 }
 
+pub fn build_history_period_path(start_iso: str, end_iso: str, filter_csv: str) -> str {
+    "/api/history/period/${start_iso}?end_time=${end_iso}&filter_entity_id=${filter_csv}&minimal_response&no_attributes"
+}
+
 pub fn diag_history_get(
     ep: HaEndpoint,
     exclusions: SiteExclusionRules,
@@ -565,6 +648,7 @@ pub fn diag_history_get(
     let hrs = if hours == 0u64 { 24u64 } else if hours > 168u64 { 168u64 } else { hours }
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
     let start_iso = format_iso_utc_from_epoch_secs(now_s - (hrs.to_i64() * 3_600i64))
+    let end_iso = format_iso_utc_from_epoch_secs(now_s)
     let allowed: Vec<str> = []
     for i in 0..entity_ids.len() {
         let eid = std.text.ascii_lower_str(entity_ids[i].trim())
@@ -576,6 +660,7 @@ pub fn diag_history_get(
         let empty_list: Vec<std.json.Value> = []
         let out = std.json.object()
         out.push("start_time", std.json.Value.Str { value: move start_iso })
+        out.push("end_time", std.json.Value.Str { value: move end_iso })
         out.push("hours", std.json.Value.from_u64(hrs))
         out.push("series", to_json_value(empty_list))
         return .Ok(out.finish())
@@ -585,7 +670,7 @@ pub fn diag_history_get(
         if i > 0u64 { filter_csv.push(",") }
         filter_csv.push(allowed[i])
     }
-    let path = "/api/history/period/${start_iso}?filter_entity_id=${filter_csv}&minimal_response&no_attributes"
+    let path = build_history_period_path(start_iso, end_iso, filter_csv)
     let raw_txt = ha_rest_get(ep, path, 2_097_152u64)?
     let doc = std.json.Value.parse(raw_txt) ?? return .Err("Malformed JSON from HA history API")
 
@@ -604,6 +689,7 @@ pub fn diag_history_get(
     }
     let out = std.json.object()
     out.push("start_time", std.json.Value.Str { value: move start_iso })
+    out.push("end_time", std.json.Value.Str { value: move end_iso })
     out.push("hours", std.json.Value.from_u64(hrs))
     out.push("series", to_json_value(summaries))
     .Ok(out.finish())
@@ -865,4 +951,37 @@ test "diag computes exact history stats, ISO timestamps, and exact entity token 
     assert contains_exact_entity_token(r#"{"entity":"light.kitchen"}"#, "light.kitchen")
     assert !contains_exact_entity_token(r#"{"entity":"light.kitchen_strip"}"#, "light.kitchen")
     assert !contains_exact_entity_token(r#"{"entity":"my_light.kitchen"}"#, "light.kitchen")
+}
+
+test "final review O-P1-4, O-P2-2, O-P2-4: history end_time, index-preserving exclusion mask, and newest-first traces" {
+    let hp = build_history_period_path("2026-12-28T00:00:00Z", "2026-12-31T00:00:00Z", "sensor.temp")
+    assert hp.contains("end_time=2026-12-31T00:00:00Z")
+    assert hp.contains("filter_entity_id=sensor.temp")
+
+    let ex = parse_exclusion_rules("lock", "sensor.secret_pin")?
+    let dash = std.json.Value.parse(r#"{"entities":["light.a","lock.front_door","light.b"],"map":{"lock.front_door":{"state":"locked"},"light.a":{"state":"on"}}}"#)?
+    let masked = mask_excluded_json_in_place(ex, dash)
+    let enc = masked.encode()
+    assert !enc.contains("lock.front_door")
+    assert enc.contains("\"[EXCLUDED]\"")
+    assert json_contains_redacted_marker(masked)
+    // Array indices MUST stay aligned (len == 3, element 2 still "light.b")!
+    if masked.get_view("entities") is .Some(.List { items }) {
+        assert items.len() == 3u64
+        assert items.get(0u64).as_str() == .Some("light.a")
+        assert items.get(1u64).as_str() == .Some("[EXCLUDED]")
+        assert items.get(2u64).as_str() == .Some("light.b")
+    } else {
+        assert false
+    }
+
+    let runs = [
+        std.json.Value.parse(r#"{"run_id":"r1","timestamp":{"start":"2026-12-31T01:00:00Z"}}"#)?,
+        std.json.Value.parse(r#"{"run_id":"r3","timestamp":{"start":"2026-12-31T09:00:00Z"}}"#)?,
+        std.json.Value.parse(r#"{"run_id":"r2","timestamp":{"start":"2026-12-31T05:00:00Z"}}"#)?,
+    ]
+    let top2 = select_newest_trace_runs(runs, 2u64)
+    assert top2.len() == 2u64
+    assert json_str_field(top2[0], "run_id") == .Some("r3")
+    assert json_str_field(top2[1], "run_id") == .Some("r2")
 }

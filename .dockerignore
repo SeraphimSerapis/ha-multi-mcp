@@ -13,5 +13,10 @@ custom_components
 docs
 tests
 README.md
+AGENTS.md
 PLAN.md
 hacs.json
+data
+.env
+.env.*
+config/sites.json

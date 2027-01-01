@@ -722,9 +722,22 @@ priv fn check_entity_ref(mirror: SiteMirror, eid: str, mut rep: ValidationReport
         return
     }
     let lower = std.text.ascii_lower_str(t)
+    if lower == "none" {
+        return
+    }
     if lower == "all" {
         if site_has_exclusions(mirror.config.exclusions) {
             rep.errors.push("Broad target 'all' is forbidden on sites with entity/domain exclusions.")
+        }
+        return
+    }
+    // Split comma-separated entity_id lists (e.g. "light.a, light.b") except custom JS card templates ("[[[...]]]").
+    if t.contains(",") && !t.contains("[[[") {
+        for part in t.split(",") {
+            let pt = part.trim()
+            if !pt.is_empty() {
+                check_entity_ref(mirror, pt, mut rep)
+            }
         }
         return
     }
@@ -741,6 +754,14 @@ priv fn check_entity_ref(mirror: SiteMirror, eid: str, mut rep: ValidationReport
                     rep.errors.push("Unresolved entity registry UUID '${t}' is blocked on sites with exclusions.")
                 }
             }
+        }
+        return
+    }
+    if !is_valid_entity_id(lower) {
+        if site_has_exclusions(mirror.config.exclusions) {
+            rep.errors.push("Unparseable entity reference '${t}' is forbidden on sites with entity/domain exclusions.")
+        } else {
+            rep.warnings.push("Non-standard entity reference '${t}' skipped strict entity_id validation.")
         }
         return
     }
@@ -890,6 +911,15 @@ test "pre-edit validator blocks Jinja service dispatch, service_template, exclud
     }
     let j5 = std.json.Value.parse(r#"{"triggers":[{"type":"turned_on","entity_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"actions":[{"action":"light.turn_on","target":{"entity_id":"all","area_id":"{{ target_area }}"}}]}"#)?
     assert validate_ha_config_object(m_open, j5).errors.is_empty()
+
+    // O-P2-3: open site allows "none", comma-separated entity_id lists, and custom:button-card JS templates;
+    // excluded site rejects unparseable refs and catches excluded entries inside comma lists!
+    let j6 = std.json.Value.parse(r#"{"cards":[{"entity":"none"},{"entity":"[[[ return entity.state ]]]"},{"entity_id":"light.a, light.b"}]}"#)?
+    assert validate_ha_config_object(m_open, j6).errors.is_empty()
+    let j7_bad = std.json.Value.parse(r#"{"actions":[{"action":"light.turn_on","target":{"entity_id":"light.office_lamp, lock.office_safe"}}]}"#)?
+    assert !validate_ha_config_object(m_ex, j7_bad).errors.is_empty()
+    let j8_bad = std.json.Value.parse(r#"{"cards":[{"entity":"[[[ return states['lock.office_safe'] ]]]"}]}"#)?
+    assert !validate_ha_config_object(m_ex, j8_bad).errors.is_empty()
 }
 
 test "atomic object backup writes and restores cleanly" {

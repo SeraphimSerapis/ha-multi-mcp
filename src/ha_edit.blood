@@ -128,7 +128,7 @@ pub fn supervisor_api_call(
         .Some(d) => ",\"data\":${d}",
         .None => "",
     }
-    let payload = "{\"type\":\"supervisor/api\",\"endpoint\":${std.json.encode(endpoint_path)},\"method\":${std.json.encode(m)}${data_clause}}"
+    let payload = "{\"type\":\"supervisor/api\",\"endpoint\":${std.json.encode(endpoint_path)},\"method\":${std.json.encode(m)},\"timeout\":18${data_clause}}"
     match ha_ws_call(ep, payload, 20_000u64) {
         .Ok(v) => .Ok(redact_json_value(v)),
         .HaError { code, message } => .Err("Supervisor API error (${code}): ${message}"),
@@ -137,8 +137,8 @@ pub fn supervisor_api_call(
     }
 }
 
-// Mutating variant of supervisor_api_call that marks write_attempted ONLY on success or
-// ambiguous transport failure (never on clean .HaError or .AuthInvalid refusals).
+// Mutating variant of supervisor_api_call that marks write_attempted on success, ambiguous
+// transport failure, or HA `unknown_error` (which HA emits when Supervisor times out while mutating).
 priv fn supervisor_api_call_mut(
     ep: HaEndpoint,
     method: str,
@@ -161,10 +161,15 @@ priv fn supervisor_api_call_mut(
         .Some(d) => ",\"data\":${d}",
         .None => "",
     }
-    let payload = "{\"type\":\"supervisor/api\",\"endpoint\":${std.json.encode(endpoint_path)},\"method\":${std.json.encode(m)}${data_clause}}"
+    let payload = "{\"type\":\"supervisor/api\",\"endpoint\":${std.json.encode(endpoint_path)},\"method\":${std.json.encode(m)},\"timeout\":18${data_clause}}"
     match ha_ws_call(ep, payload, 20_000u64) {
         .Ok(v) => { mark_write_attempted(wrote_flag); .Ok(redact_json_value(v)) }
-        .HaError { code, message } => .Err("Supervisor API error (${code}): ${message}"),
+        .HaError { code, message } => {
+            if code == "unknown_error" {
+                mark_write_attempted(wrote_flag)
+            }
+            .Err("Supervisor API error (${code}): ${message}")
+        }
         .AuthInvalid(msg) => .Err("HA_AUTH_INVALID: ${msg}"),
         .TransportError(msg) => { mark_write_attempted(wrote_flag); .Err(move msg) }
     }
@@ -319,6 +324,44 @@ priv fn mark_write_attempted(flag: std.sync.Shared<std.sync.Atomic<u32>>) {
     std.sync.Shared.with<std.sync.Atomic<u32>, ()>(flag) { a => a.store(1u32, .Release) }
 }
 
+// Verify that a REST config document's root is a JSON object and its top-level `id`
+// matches the URL config key on automation/scene writes (HA 2026.12 `_write_value` lets
+// body `id` overwrite the URL key, which would create duplicate IDs and break read-back, A-1).
+pub fn validate_rest_doc_id(
+    kind: str,
+    url_id: str,
+    doc: std.json.Value,
+    require_id_present: bool,
+) -> Result<(), str> {
+    if !doc.is_object() {
+        return .Err("${kind} config document must be a JSON object")
+    }
+    if kind == "automation" || kind == "scene" {
+        match doc.get_view("id") {
+            .Some(v) => {
+                let matches = if v.as_str() is .Some(s) {
+                    s == url_id
+                } else if v.as_i64() is .Some(n) {
+                    "${n}" == url_id
+                } else if v.as_u64() is .Some(n) {
+                    "${n}" == url_id
+                } else {
+                    false
+                }
+                if !matches {
+                    return .Err("Refusing ${kind} write: top-level 'id' must match resource id '${url_id}'.")
+                }
+            }
+            .None => {
+                if require_id_present {
+                    return .Err("Refusing ${kind} patch: cannot remove top-level 'id' from '${url_id}'.")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
 priv fn patch_rest_config_object(
     ep: HaEndpoint,
     mirror: SiteMirror,
@@ -349,6 +392,7 @@ priv fn patch_rest_config_object(
     }
 
     let patched = apply_json_patches(live_doc, ops.view_of())?
+    validate_rest_doc_id(kind, id, patched, live_doc.get_view("id").is_some())?
     let vrep = validate_ha_config_object(mirror, patched)
     if !vrep.errors.is_empty() {
         return .Err("Pre-edit validation failed: ${vrep.errors[0]}")
@@ -401,6 +445,7 @@ priv fn create_rest_config_object(
     }
     let cfg = try { arg_val.get("config")? } catch { std.NotFound { .. } => return .Err("${kind}s.create requires 'config'") }
     let clean_cfg = unwrap_lossless_sentinels(cfg)
+    validate_rest_doc_id(kind, id, clean_cfg, false)?
     let vrep = validate_ha_config_object(mirror, clean_cfg)
     if !vrep.errors.is_empty() { return .Err("Validation failed: ${vrep.errors[0]}") }
     let _ = post_rest_mutation(ep, "${api_prefix}/${id}", clean_cfg.encode(), 262_144u64, wrote_flag)?
@@ -480,6 +525,7 @@ priv fn restore_rest_config_object(
     }
     let bspec = BackupSpec { data_dir: data_dir.clone(), site: mirror.config.name.clone(), kind: kind.clone(), resource_id: id.clone() }
     let doc = try { read_object_backup(bspec, bid)? } catch { std.sys.IoError { .. } => return .Err("Backup '${bid}' not found") }
+    validate_rest_doc_id(kind, id, doc, false)?
     let vrep = validate_ha_config_object(mirror, doc)
     if !vrep.errors.is_empty() { return .Err("Backup validation failed: ${vrep.errors[0]}") }
 
@@ -796,6 +842,20 @@ pub fn dispatch_edit_op(
             return .Err("Helper domain '${htype}' is excluded on site '${mirror.config.name}'.")
         }
         if is_storage_helper_domain(htype) {
+            if op == "helpers.create" {
+                if site_has_exclusions(mirror.config.exclusions) && mirror.registry.mirror_status != "ready" {
+                    return .Err("Cannot verify helper exclusions while mirror is '${mirror.registry.mirror_status}'.")
+                }
+                if json_str_field(arg_val, "name") is .Some(nm) {
+                    let slug = slugify_ha_name(nm)
+                    if !slug.is_empty() && is_new_config_object_excluded(mirror, htype, slug) {
+                        return .Err("Helper '${htype}.${slug}' is excluded on site '${mirror.config.name}'.")
+                    }
+                    if is_new_config_object_excluded(mirror, htype, nm) {
+                        return .Err("Helper '${htype}.${nm}' is excluded on site '${mirror.config.name}'.")
+                    }
+                }
+            }
             let id_field = "${htype}_id"
             if json_str_field(arg_val, id_field) is .Some(hid) {
                 if op == "helpers.create" {
@@ -1414,4 +1474,25 @@ test "invariants I3: external_modification marks write attempted and config-flow
         .Unexpected(s) => assert s == "external",
         _ => assert false,
     }
+}
+
+test "final review A-1: validate_rest_doc_id enforces top-level id binding on automation and scene writes" {
+    let ok_auto = std.json.Value.parse(r#"{"id":"night_lights","alias":"Night"}"#)?
+    let ok_num = std.json.Value.parse(r#"{"id":1700001234,"alias":"Num"}"#)?
+    let ok_omit = std.json.Value.parse(r#"{"alias":"New Auto"}"#)?
+    let bad_mismatch = std.json.Value.parse(r#"{"id":"other_auto","alias":"Hijack"}"#)?
+    let bad_null = std.json.Value.parse(r#"{"id":null,"alias":"Null"}"#)?
+    let bad_root = std.json.Value.parse(r#"[1,2,3]"#)?
+
+    assert validate_rest_doc_id("automation", "night_lights", ok_auto, true) is .Ok(())
+    assert validate_rest_doc_id("automation", "1700001234", ok_num, true) is .Ok(())
+    assert validate_rest_doc_id("automation", "new_auto", ok_omit, false) is .Ok(())
+    assert validate_rest_doc_id("automation", "night_lights", ok_omit, true) is .Err(_)
+    assert validate_rest_doc_id("automation", "night_lights", bad_mismatch, true) is .Err(_)
+    assert validate_rest_doc_id("scene", "movie_night", bad_mismatch, false) is .Err(_)
+    assert validate_rest_doc_id("automation", "night_lights", bad_null, false) is .Err(_)
+    assert validate_rest_doc_id("automation", "night_lights", bad_root, false) is .Err(_)
+    // Scripts use key-based storage without mandatory id binding, but root must still be an object.
+    assert validate_rest_doc_id("script", "my_script", ok_omit, false) is .Ok(())
+    assert validate_rest_doc_id("script", "my_script", bad_root, false) is .Err(_)
 }

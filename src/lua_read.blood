@@ -687,7 +687,7 @@ priv fn dispatch_read_op(
         out.push("site", std.json.Value.Str { value: move site_name })
         out.push("id", std.json.Value.Str { value: move resolved_id })
         out.push("revision", std.json.Value.Str { value: move rev })
-        out.push("config", redact_json_value(doc))
+        out.push("config", mask_excluded_json_in_place(exclusions, redact_json_value(doc)))
         return out.finish()
     }
     if op == "dashboards.list" {
@@ -723,7 +723,7 @@ priv fn dispatch_read_op(
             .None => std.json.Value.Null,
         })
         out.push("revision", std.json.Value.Str { value: move rev })
-        out.push("config", redact_json_value(doc))
+        out.push("config", mask_excluded_json_in_place(exclusions, redact_json_value(doc)))
         return out.finish()
     }
     if op == "helpers.list" {
@@ -762,7 +762,37 @@ priv fn dispatch_read_op(
                 .AuthInvalid(m) => { latch_site_auth_invalid(site_slot, m); fail lua.Error.host(m) }
                 .TransportError(m) => fail lua.Error.host(m),
             }
-            return redact_json_value(entries_raw)
+            if entries_raw is .List { items } {
+                let kept = std.sync.Shared.with_mutex<SiteMirror, Vec<std.json.Value>>(site_slot) { m =>
+                    let out_rows: Vec<std.json.Value> = []
+                    if site_has_exclusions(m.config.exclusions) && m.registry.mirror_status != "ready" {
+                        return move out_rows
+                    }
+                    // Build set of config_entry_ids owning any excluded entity so they stay hidden.
+                    let ex_ce = std.Map.new<str, bool>()
+                    if site_has_exclusions(m.config.exclusions) {
+                        let ekeys = m.registry.entities.keys()
+                        for j in 0..ekeys.len() {
+                            if !is_entity_excluded(m.config.exclusions, ekeys[j]) { continue }
+                            if m.registry.entities.get_view_str(ekeys[j]) is .Some(ent) {
+                                if ent.config_entry_id is .Some(ceid) {
+                                    let _ = ex_ce.put(ceid.clone(), true)
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..items.len() {
+                        let row = items.get(i)
+                        if json_str_field(row, "entry_id") is .Some(eid) {
+                            if ex_ce.contains_str(eid) { continue }
+                        }
+                        out_rows.push(mask_excluded_json_in_place(exclusions, redact_json_value(row)))
+                    }
+                    move out_rows
+                }
+                return to_json_value(kept)
+            }
+            return mask_excluded_json_in_place(exclusions, redact_json_value(entries_raw))
         }
         fail lua.Error.host("Helper type '${htype}' is not in the allowlisted storage/config-flow helper list.")
     }

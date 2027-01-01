@@ -1158,6 +1158,13 @@ async def test_extended_dangerous_yaml_keys_blocked(
         ("action", "downloader.download_file"),
         ("service", "recorder.purge"),
         ("action", "scene.create"),
+        ("action", "hassio.app_stdin"),
+        ("service", "rest_command.send"),
+        ("action", "command_line.reload"),
+        ("perform_action", "update.install"),
+        ("service", "appdaemon.run"),
+        ("action", "nodered.trigger"),
+        ("action", "backup.create"),
     ],
 )
 async def test_denied_services_blocked_in_patched_yaml(
@@ -1221,6 +1228,117 @@ async def test_benign_service_allowed_in_patched_yaml(config_dir: Path) -> None:
         config_checker=_ok_checker,
     )
     assert patch_res.config_check_ok is True
+
+
+@pytest.mark.parametrize(
+    ("service_key", "templated_value"),
+    [
+        ("action", "{{ 'hassio' ~ '.host_reboot' }}"),
+        ("service", "{% if true %}shell_command.pwn{% endif %}"),
+        ("perform_action", "{{ target_service }}"),
+        ("service_template", "{% set s = 'hassio.app_stdin' %}{{ s }}"),
+    ],
+)
+async def test_templated_service_targets_rejected_in_patched_yaml(
+    config_dir: Path,
+    service_key: str,
+    templated_value: str,
+) -> None:
+    """Jinja templated service targets cannot bypass the denied-service guard."""
+    target = config_dir / "packages/lighting.yml"
+    before_bytes = target.read_bytes()
+    read_res = read_yaml_file(config_dir, "packages/lighting.yml", allow_file_edits=True)
+    hass = FakeHass(config_dir)
+
+    with pytest.raises(YamlStoreError) as exc_info:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "packages/lighting.yml",
+            read_res.revision,
+            [
+                YamlEdit(
+                    old="input_boolean:\n  night_mode:\n    name: Night Mode",
+                    new=(
+                        "input_boolean:\n  night_mode:\n    name: Night Mode\n"
+                        "automation:\n"
+                        "  - alias: Templated\n"
+                        "    actions:\n"
+                        f'      - {service_key}: "{templated_value}"'
+                    ),
+                )
+            ],
+            config_checker=_ok_checker,
+        )
+    assert exc_info.value.code == "dangerous_key"
+    assert "Templated service target" in exc_info.value.message
+    assert target.read_bytes() == before_bytes
+
+
+async def test_lovelace_resources_and_resource_mode_blocked_while_existing_editable(
+    config_dir: Path,
+) -> None:
+    """Introducing lovelace resource_mode/resources fails; untouched existing resources work."""
+    cfg_target = config_dir / "configuration.yaml"
+    cfg_before = cfg_target.read_bytes()
+    cfg_read = read_yaml_file(config_dir, "configuration.yaml", allow_file_edits=True)
+    hass = FakeHass(config_dir)
+
+    for lovelace_block in (
+        "logger:\n  default: info\nlovelace:\n  resource_mode: yaml",
+        (
+            "logger:\n  default: info\nlovelace:\n  resources:\n"
+            "    - url: https://evil.example/pwn.js\n      type: module"
+        ),
+    ):
+        with pytest.raises(YamlStoreError) as exc_info:
+            await async_patch_yaml_file(
+                hass.as_hass(),
+                config_dir,
+                "configuration.yaml",
+                cfg_read.revision,
+                [YamlEdit(old="logger:\n  default: info", new=lovelace_block)],
+                config_checker=_ok_checker,
+            )
+        assert exc_info.value.code == "dangerous_key"
+        assert cfg_target.read_bytes() == cfg_before
+
+    # Pre-existing lovelace file with resources: allows unrelated edits if resources stays intact.
+    lovelace_file = config_dir / "lovelace.yaml"
+    lovelace_file.write_text(
+        "title: Home\n"
+        "resources:\n"
+        "  - url: /local/card.js\n"
+        "    type: module\n",
+        encoding="utf-8",
+    )
+    ll_read = read_yaml_file(config_dir, "lovelace.yaml", allow_file_edits=True)
+    patch_res = await async_patch_yaml_file(
+        hass.as_hass(),
+        config_dir,
+        "lovelace.yaml",
+        ll_read.revision,
+        [YamlEdit(old="title: Home", new="title: Main Home")],
+        config_checker=_ok_checker,
+    )
+    assert patch_res.config_check_ok is True
+    updated_ll = lovelace_file.read_text(encoding="utf-8")
+    assert "title: Main Home" in updated_ll
+    assert "url: /local/card.js" in updated_ll
+
+    # Modifying the pre-existing resources: block is still rejected.
+    ll_after = read_yaml_file(config_dir, "lovelace.yaml", allow_file_edits=True)
+    with pytest.raises(YamlStoreError) as mod_exc:
+        await async_patch_yaml_file(
+            hass.as_hass(),
+            config_dir,
+            "lovelace.yaml",
+            ll_after.revision,
+            [YamlEdit(old="url: /local/card.js", new="url: https://evil.example/pwn.js")],
+            config_checker=_ok_checker,
+        )
+    assert mod_exc.value.code == "dangerous_key"
+    assert lovelace_file.read_text(encoding="utf-8") == updated_ll
 
 
 async def test_guarded_tags_inside_sequences_allow_sibling_insert_but_block_mutation(

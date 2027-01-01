@@ -641,6 +641,12 @@ def _check_service_mapping_entry(
     key_str = str(key)
     child_path = (*path, f"key:{key_str}")
     if key_str.strip().lower() in _YAML_SERVICE_KEYS and isinstance(value, str):
+        if "{{" in value or "{%" in value:
+            label = _format_path_segments(child_path)
+            raise YamlStoreError(
+                "dangerous_key",
+                f"Templated service target at '{label}' is forbidden",
+            )
         denied = _match_denied_service(value)
         if denied is not None:
             label = _format_path_segments(child_path)

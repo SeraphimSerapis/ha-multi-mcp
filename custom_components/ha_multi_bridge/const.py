@@ -50,6 +50,8 @@ DANGEROUS_YAML_KEYS: frozenset[str] = frozenset(
         "extra_module_url",
         "extra_html_url",
         "extra_html_url_es5",
+        "resources",
+        "resource_mode",
     }
 )
 
@@ -57,9 +59,16 @@ DANGEROUS_YAML_KEYS: frozenset[str] = frozenset(
 DENIED_YAML_SERVICE_DOMAINS: frozenset[str] = frozenset(
     {
         "shell_command",
+        "command_line",
         "python_script",
         "pyscript",
         "downloader",
+        "rest_command",
+        "hassio",
+        "update",
+        "appdaemon",
+        "nodered",
+        "backup",
     }
 )
 DENIED_YAML_SERVICES: frozenset[str] = frozenset(

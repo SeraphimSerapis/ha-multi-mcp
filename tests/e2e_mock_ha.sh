@@ -681,6 +681,7 @@ for op_id, code in [
     ("ctrl-deny-9", 'return ha.call{service = "group.set", data = {object_id = "probe", add_entities = {"lock.front_door"}}}'),
     ("ctrl-deny-10", 'return ha.call{service = "scene.create", data = {scene_id = "snap", snapshot_entities = {"light.kitchen_main"}}}'),
     ("ctrl-deny-11", 'return ha.call{service = "tts.speak", data = {media_player_entity_id = "lock.front_door"}}'),
+    ("ctrl-deny-12", 'return ha.call{service = "light.turn_off", target = {area_id = "kitchen", exclude = {entity_id = "light.kitchen_main"}}}'),
 ]:
     env_den, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {"site": "home", "operation_id": op_id, "code": code})
     assert not env_den["ok"], (op_id, env_den)
@@ -800,13 +801,25 @@ add_exist, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
     "code": f'return ha.automations.patch{{id = "night_lights", if_revision = "{rev}", ops = {{{{op = "add", path = "/alias", value = "Clobbered"}}}}}}',
 })
 assert not add_exist["ok"] and "already exists" in add_exist["error"]["message"].lower(), add_exist
-# Reject [REDACTED] value
+# Reject [REDACTED] and [EXCLUDED] values, and reject top-level /id mutation (A-1)!
 red_edit, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
     "site": "home",
     "operation_id": "edit-red-1",
     "code": f'return ha.automations.patch{{id = "night_lights", if_revision = "{rev}", ops = {{{{op = "replace", path = "/alias", expected = "Night Lights", value = "[REDACTED]"}}}}}}',
 })
 assert not red_edit["ok"] and "REDACTED" in red_edit["error"]["message"], red_edit
+excl_edit, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
+    "site": "home",
+    "operation_id": "edit-excl-1",
+    "code": f'return ha.automations.patch{{id = "night_lights", if_revision = "{rev}", ops = {{{{op = "replace", path = "/alias", expected = "Night Lights", value = "[EXCLUDED]"}}}}}}',
+})
+assert not excl_edit["ok"], excl_edit
+id_hijack, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
+    "site": "home",
+    "operation_id": "edit-id-hijack",
+    "code": f'return ha.automations.patch{{id = "night_lights", if_revision = "{rev}", ops = {{{{op = "replace", path = "/id", expected = "night_lights", value = "hijacked_id"}}}}}}',
+})
+assert not id_hijack["ok"] and "id" in id_hijack["error"]["message"].lower(), id_hijack
 # Valid lossless patch WITH multi-key object expected check (proves order-independent structural equality)!
 ok_edit, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_edit", {
     "site": "home",

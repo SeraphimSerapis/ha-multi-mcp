@@ -1,9 +1,11 @@
 ---
 name: Publish image
 
-# Publishes ghcr.io/seraphimserapis/ha-multi-mcp on main pushes, semver tags,
-# or the weekly base-image rebuild. Uses YYYY.MDD.<run> (no leading zero on M)
-# on main to match homelab Renovate version sorting, plus semver tags on v* releases.
+# Publishes ghcr.io/seraphimserapis/ha-multi-mcp on main pushes, semver releases,
+# or manual dispatch. Base-image @sha256 digests in Dockerfile.build are refreshed
+# via Renovate PRs rather than a no-op weekly cron. Uses YYYY.MDD.<run> (no leading
+# zero on M) on main to match homelab Renovate version sorting, plus semver tags on
+# v* releases.
 "on":
   push:
     branches: [main]
@@ -17,8 +19,6 @@ name: Publish image
       - ".github/workflows/publish.yml"
   release:
     types: [published]
-  schedule:
-    - cron: "23 2 * * 1"
   workflow_dispatch:
 
 concurrency:
@@ -66,6 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           ./tests/spike_smoke.sh ha-multi-mcp:gate
+          ./tests/harness_matrix.sh ha-multi-mcp:gate
           ./tests/e2e_mock_ha.sh ha-multi-mcp:gate
 
   publish:

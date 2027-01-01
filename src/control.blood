@@ -81,7 +81,46 @@ priv fn is_binary_power_domain(domain: str) -> bool {
     }
 }
 
-priv fn collect_service_data_entities(v: std.json.Value, mut out: Vec<str>, depth: u64 = 0u64) -> Result<(), str> {
+priv fn is_explicit_entity_data_key(k: str) -> bool {
+    k == "entities" || k == "entity_id" || k == "snapshot_entities"
+        || k == "add_entities" || k == "remove_entities" || k == "group_members"
+        || k.ends_with("_entity_id") || k.ends_with("_entities")
+}
+
+priv fn push_entity_strings_from_val(val: std.json.Value, mut out: Vec<str>) {
+    match val {
+        .Object { keys: ekeys, .. } => {
+            for j in 0..ekeys.len() { push_unique_str(mut out, ekeys.get(j)) }
+        }
+        .List { items } => {
+            for j in 0..items.len() {
+                if items.get(j).as_str() is .Some(s) { push_unique_str(mut out, s) }
+            }
+        }
+        .Str { value } => {
+            let trimmed = value.trim()
+            if trimmed.contains(",") {
+                for part in trimmed.split(",") {
+                    let pt = part.trim()
+                    if !pt.is_empty() { push_unique_str(mut out, pt) }
+                }
+            } else if !trimmed.is_empty() {
+                push_unique_str(mut out, trimmed)
+            }
+        }
+        _ => (),
+    }
+}
+
+// Collect entity references from service_data, separating explicit entity fields from
+// arbitrary dotted string scalars so benign dotted strings (e.g. "example.com", "key.power")
+// are still exclusion-checked without falsely inflating the non-idempotent 1-target cap.
+priv fn collect_service_data_entities(
+    v: std.json.Value,
+    mut explicit_out: Vec<str>,
+    mut scanned_out: Vec<str>,
+    depth: u64 = 0u64,
+) -> Result<(), str> {
     if depth > 12u64 {
         return .Err("service_data nesting depth exceeds safety limit (12)")
     }
@@ -90,48 +129,26 @@ priv fn collect_service_data_entities(v: std.json.Value, mut out: Vec<str>, dept
             for i in 0..keys.len() {
                 let k = keys.get(i)
                 let val = values.get(i)
-                if k == "entities" {
-                    match val {
-                        .Object { keys: ekeys, .. } => {
-                            for j in 0..ekeys.len() { push_unique_str(mut out, ekeys.get(j)) }
-                        }
-                        .List { items } => {
-                            for j in 0..items.len() {
-                                if items.get(j).as_str() is .Some(s) { push_unique_str(mut out, s) }
-                            }
-                        }
-                        .Str { value } => push_unique_str(mut out, value),
-                        _ => (),
-                    }
-                } else if k == "entity_id" {
-                    match val {
-                        .Str { value } => push_unique_str(mut out, value),
-                        .List { items } => {
-                            for j in 0..items.len() {
-                                if items.get(j).as_str() is .Some(s) { push_unique_str(mut out, s) }
-                            }
-                        }
-                        _ => (),
-                    }
+                if is_explicit_entity_data_key(k) {
+                    push_entity_strings_from_val(val, mut explicit_out)
                 }
-                collect_service_data_entities(val, mut out, depth + 1u64)?
+                collect_service_data_entities(val, mut explicit_out, mut scanned_out, depth + 1u64)?
             }
         }
         .List { items } => {
             for i in 0..items.len() {
-                collect_service_data_entities(items.get(i), mut out, depth + 1u64)?
+                collect_service_data_entities(items.get(i), mut explicit_out, mut scanned_out, depth + 1u64)?
             }
         }
         .Str { value } => {
-            // Scan arbitrary scalar strings (e.g. `media_player_entity_id`, `group_members`, `snapshot_entities`, `add_entities`).
             let trimmed = value.trim()
             if is_valid_entity_id(trimmed) {
-                push_unique_str(mut out, std.text.ascii_lower_str(trimmed))
+                push_unique_str(mut scanned_out, std.text.ascii_lower_str(trimmed))
             } else if trimmed.contains(",") {
                 for part in trimmed.split(",") {
                     let pt = part.trim()
                     if is_valid_entity_id(pt) {
-                        push_unique_str(mut out, std.text.ascii_lower_str(pt))
+                        push_unique_str(mut scanned_out, std.text.ascii_lower_str(pt))
                     }
                 }
             }
@@ -215,7 +232,8 @@ pub fn expand_control_targets(
     if has_selector {
         for i in 0..mirror.registry.search_index.len() {
             let rec = mirror.registry.search_index[i]
-            if rec.disabled { continue }
+            // Match HA 2026.12 helpers/target.py: indirect selectors always skip disabled & hidden entities.
+            if rec.disabled || rec.hidden { continue }
             if !dom_lower.is_empty() && dom_lower != "homeassistant" && rec.domain != dom_lower {
                 continue
             }
@@ -235,7 +253,7 @@ pub fn expand_control_targets(
             } else {
                 false
             }
-            let matched_lbl = for j in 0..label_ids.len() {
+            let matched_direct_lbl = for j in 0..label_ids.len() {
                 let want = std.text.ascii_lower_str(label_ids[j].trim())
                 let hit = for k in 0..rec.labels_lower.len() {
                     if rec.labels_lower[k] == want { break true }
@@ -246,7 +264,21 @@ pub fn expand_control_targets(
             } else {
                 false
             }
-            if matched_area || matched_floor || matched_dev || matched_lbl {
+            let matched_inherited_lbl = for j in 0..label_ids.len() {
+                let want = std.text.ascii_lower_str(label_ids[j].trim())
+                let hit = for k in 0..rec.inherited_labels_lower.len() {
+                    if rec.inherited_labels_lower[k] == want { break true }
+                } else {
+                    false
+                }
+                if hit { break true }
+            } else {
+                false
+            }
+            // Match HA 2026.12: indirect area/floor/device/inherited-label matches skip config/diagnostic entities,
+            // while direct entity labels remain eligible.
+            let matched_indirect = matched_area || matched_floor || matched_dev || matched_inherited_lbl
+            if matched_direct_lbl || (matched_indirect && !rec.has_entity_category) {
                 if is_entity_excluded(mirror.config.exclusions, rec.entity_id) { continue }
                 let members: Vec<str> = []
                 expand_group_members(mirror, rec.entity_id, mut members)?
@@ -307,6 +339,7 @@ priv layer ControlPlanHost(
         let req_timeout = lua_table_u64(tbl, "timeout_ms") ?? DEFAULT_WAIT_TIMEOUT_MS
         let timeout_ms = if req_timeout < 500u64 { 500u64 } else if req_timeout > MAX_WAIT_TIMEOUT_MS { MAX_WAIT_TIMEOUT_MS } else { req_timeout }
 
+        let auto_power_expected: Option<str> = .None
         if op == "power" {
             let id = lua_table_str(tbl, "id") ?? (lua_table_str(tbl, "entity_id") ?? fail lua.Error.host("ha.power requires 'id'"))
             let power = std.text.ascii_lower_str((lua_table_str(tbl, "power") ?? fail lua.Error.host("ha.power requires power='on'|'off'")).trim())
@@ -315,16 +348,27 @@ priv layer ControlPlanHost(
             }
             let dom = entity_domain(id)
             if dom.is_empty() { fail lua.Error.host("Invalid entity_id '${id}'") }
-            domain = move dom
+            // HA has no `group.turn_on`/`group.turn_off`; route `group.*` through `homeassistant`.
+            domain = if dom == "group" { "homeassistant" } else { dom.clone() }
             service = if power == "on" { "turn_on" } else { "turn_off" }
             raw_entities.push(move id)
-            expected_state = .Some(move power)
+            let exp_a = lua_table_str(tbl, "expect_state")
+            let exp_b = if exp_a.is_some() { exp_a } else { lua_table_str(tbl, "expected_state") }
+            if exp_b is .Some(es) {
+                expected_state = .Some(move es)
+            } else {
+                // Only auto-expect literal "on"/"off" if every expanded target belongs to a binary power domain.
+                auto_power_expected = .Some(move power)
+            }
         } else if op == "call" {
             let full_svc = lua_table_str(tbl, "service") ?? fail lua.Error.host("ha.call requires 'service' (e.g. 'light.turn_on')")
             let dot = full_svc.find(".") ?? fail lua.Error.host("service must be 'domain.service'")
             domain = std.text.ascii_lower_str(full_svc[0..dot].trim())
             service = std.text.ascii_lower_str(full_svc[(dot + 1u64)..full_svc.len()].trim())
             if tbl.get_view("data") is .Some(dv) {
+                if dv.get_view("exclude").is_some() {
+                    fail lua.Error.host("Unsupported 'exclude' key in service data; resolve and pass explicit entity_ids instead.")
+                }
                 if dv.get_view("entity_id") is .Some(ev) {
                     let more = extract_str_or_list(ev.to_owned())
                     for j in 0..more.len() { push_unique_str(mut raw_entities, more[j]) }
@@ -348,6 +392,15 @@ priv layer ControlPlanHost(
                 data_json = strip_target_keys_from_service_data(lua_to_json_str(dv.to_owned())?)
             }
             if tbl.get_view("target") is .Some(tv) {
+                // Fail closed on `exclude` or any unrecognized target key (prevents silent over-actuation!).
+                if tv.to_owned() is .Table(entries) {
+                    for ti in 0..entries.len() {
+                        let tk = entries[ti].key.to_str() ?? fail lua.Error.host("target keys must be strings")
+                        if tk != "entity_id" && tk != "area_id" && tk != "floor_id" && tk != "label_id" && tk != "device_id" {
+                            fail lua.Error.host("Unsupported target key '${tk}' (target.exclude is not supported; pass explicit entity_ids instead).")
+                        }
+                    }
+                }
                 if tv.get_view("entity_id") is .Some(v) {
                     let more = extract_str_or_list(v.to_owned())
                     for j in 0..more.len() { push_unique_str(mut raw_entities, more[j]) }
@@ -399,11 +452,12 @@ priv layer ControlPlanHost(
         if script_check_err is .Some(msg) { fail lua.Error.host(msg) }
 
         // Inspect service_data for embedded entity maps/lists (e.g. `scene.apply` `data.entities`)
-        // and enforce site exclusions + non-idempotent target caps without corrupting service_data schemas.
-        let data_entities: Vec<str> = []
+        // and enforce site exclusions + non-idempotent target caps without penalizing benign dotted text.
+        let explicit_data_entities: Vec<str> = []
+        let scanned_data_tokens: Vec<str> = []
         if data_json != "{}" && !data_json.is_empty() {
             let dval = std.json.Value.parse(data_json) ?? std.json.Value.Null
-            match collect_service_data_entities(dval, mut data_entities) {
+            match collect_service_data_entities(dval, mut explicit_data_entities, mut scanned_data_tokens) {
                 .Ok(()) => (),
                 .Err(msg) => fail lua.Error.host(msg),
             }
@@ -424,12 +478,35 @@ priv layer ControlPlanHost(
             }
             let any_data_non_idemp = false
             let expanded_data_entities: Vec<str> = []
-            for j in 0..data_entities.len() {
-                let deid = std.text.ascii_lower_str(data_entities[j].trim())
+            for j in 0..explicit_data_entities.len() {
+                let deid = std.text.ascii_lower_str(explicit_data_entities[j].trim())
                 if deid.is_empty() { continue }
                 if is_entity_excluded(m.config.exclusions, deid) {
                     return .Err("Entity '${deid}' in service_data was not found on site '${m.config.name}'.")
                 }
+                let dmembers: Vec<str> = []
+                expand_group_members(m, deid, mut dmembers)?
+                for mi in 0..dmembers.len() {
+                    if is_entity_excluded(m.config.exclusions, dmembers[mi]) {
+                        return .Err("Group '${deid}' in service_data covers an excluded entity on site '${m.config.name}'.")
+                    }
+                    push_unique_str(mut expanded_data_entities, dmembers[mi])
+                    if is_non_idempotent_domain(entity_domain(dmembers[mi])) {
+                        any_data_non_idemp = true
+                    }
+                }
+            }
+            for j in 0..scanned_data_tokens.len() {
+                let deid = std.text.ascii_lower_str(scanned_data_tokens[j].trim())
+                if deid.is_empty() { continue }
+                if is_entity_excluded(m.config.exclusions, deid) {
+                    return .Err("Entity '${deid}' in service_data was not found on site '${m.config.name}'.")
+                }
+                let is_known_entity = m.live.states.contains_str(deid)
+                    || m.registry.entities.contains_str(deid)
+                    || deid.starts_with("group.")
+                    || (site_has_exclusions(m.config.exclusions) && m.registry.mirror_status != "ready")
+                if !is_known_entity { continue }
                 let dmembers: Vec<str> = []
                 expand_group_members(m, deid, mut dmembers)?
                 for mi in 0..dmembers.len() {
@@ -454,6 +531,18 @@ priv layer ControlPlanHost(
         let (target_eids, data_non_idemp) = match move expanded {
             .Ok(pair) => move pair,
             .Err(msg) => fail lua.Error.host(msg),
+        }
+        if expected_state.is_none() {
+            if auto_power_expected is .Some(pw) {
+                let all_binary = !target_eids.is_empty() && for k in 0..target_eids.len() {
+                    if !is_binary_power_domain(entity_domain(target_eids[k])) { break false }
+                } else {
+                    true
+                }
+                if all_binary {
+                    expected_state = .Some(move pw)
+                }
+            }
         }
         // Check non-idempotency on BOTH service domain AND every expanded target/data entity's domain
         // (prevents homeassistant.turn_on and scene.apply from bypassing non-idempotent 1-target/1-call caps).
@@ -525,12 +614,13 @@ priv fn dispatch_single_control_step(
     res_obj.push("service", std.json.Value.Str { value: "${step.domain}.${step.service}" })
     res_obj.push("targets", to_json_value(step.entity_ids.clone()))
 
-    // Fast path: strictly idempotent turn_on->on and turn_off->off already satisfied in a READY live mirror (step 0 only).
-    if allow_fast_path && mirror.registry.mirror_status == "ready" && step.service_data_json == "{}" && !step.entity_ids.is_empty() {
+    // Fast path: strictly idempotent binary-domain turn_on->on and turn_off->off already satisfied in a READY live mirror (step 0 only).
+    if allow_fast_path && !step.non_idempotent && mirror.registry.mirror_status == "ready" && step.service_data_json == "{}" && !step.entity_ids.is_empty() {
         if step.expected_state is .Some(exp) {
             let fast_path_allowed = (step.service == "turn_on" && exp == "on") || (step.service == "turn_off" && exp == "off")
             if fast_path_allowed {
                 let all_match = for i in 0..step.entity_ids.len() {
+                    if !is_binary_power_domain(entity_domain(step.entity_ids[i])) { break false }
                     let st = mirror.live.states.get_view_str(step.entity_ids[i]) ?? break false
                     if st.state != exp { break false }
                 } else {
@@ -653,8 +743,16 @@ priv fn dispatch_single_control_step(
                     }
                     if !ok {
                         let eobj = try { msg.get("error")? } catch { std.NotFound { .. } => std.json.Value.Null }
+                        let ecode = json_str_field(eobj, "code") ?? ""
                         let emsg = redact_error_message(json_str_field(eobj, "message") ?? "HA call_service rejected")
-                        res_obj.push("outcome", std.json.Value.Str { value: "failed" })
+                        // HA executes multi-entity service calls concurrently and returns home_assistant_error/unknown_error
+                        // even if sibling entities already mutated -> record outcome_unknown (O-P1-3).
+                        let outcome = if step.entity_ids.len() > 1u64 && (ecode == "home_assistant_error" || ecode == "unknown_error") {
+                            "outcome_unknown"
+                        } else {
+                            "failed"
+                        }
+                        res_obj.push("outcome", std.json.Value.Str { value: outcome })
                         res_obj.push("error", std.json.Value.Str { value: move emsg })
                         return res_obj.finish()
                     }
@@ -1043,4 +1141,47 @@ test "invariants CAND-13: partial ha_control batch mutation followed by failure 
     assert classify_control_batch_status(ControlBatchFlags { mutated_any: true }) == .Confirmed
     assert classify_control_batch_status(ControlBatchFlags { mutated_any: true, accepted_only: true }) == .Accepted
     assert classify_control_batch_status(ControlBatchFlags {}) == .Confirmed
+}
+
+test "final review O-P1-1: indirect selectors skip hidden and config/diagnostic entities and inherit device/area labels" {
+    let m = SiteMirror {
+        config: SiteConfig {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            token: "",
+            policy: .SafeControl,
+            exclusions: SiteExclusionRules {},
+        },
+    }
+    m.registry.mirror_status = "ready"
+    apply_areas_json(mut m.registry, std.json.Value.parse(r#"[{"area_id":"kitchen","name":"Kitchen","labels":["area_lbl"]}]"#)?)
+    apply_devices_json(mut m.registry, std.json.Value.parse(r#"[{"id":"dev1","name":"Smart Plug","area_id":"kitchen","labels":["dev_lbl"]}]"#)?)
+    apply_entities_json(mut m.registry, std.json.Value.parse(
+        r#"[
+            {"entity_id":"switch.plug_main","name":"Main","device_id":"dev1","platform":"zha"},
+            {"entity_id":"switch.plug_led","name":"LED","device_id":"dev1","entity_category":"config","labels":["direct_cfg"],"platform":"zha"},
+            {"entity_id":"switch.plug_hidden","name":"Hidden","device_id":"dev1","hidden_by":"user","platform":"zha"}
+        ]"#
+    )?)
+    rebuild_search_index(mut m)
+
+    // Area selector must include only primary switch.plug_main (skipping config & hidden).
+    match expand_control_targets(m, "switch", [], ["kitchen"], [], [], []) {
+        .Ok(v) => assert v == ["switch.plug_main"],
+        .Err(_) => assert false,
+    }
+    // Device label & area label expand primary switch.plug_main (skipping config & hidden).
+    match expand_control_targets(m, "switch", [], [], [], ["dev_lbl"], []) {
+        .Ok(v) => assert v == ["switch.plug_main"],
+        .Err(_) => assert false,
+    }
+    match expand_control_targets(m, "switch", [], [], [], ["area_lbl"], []) {
+        .Ok(v) => assert v == ["switch.plug_main"],
+        .Err(_) => assert false,
+    }
+    // Direct entity label on a config entity still matches (HA helpers/target.py parity).
+    match expand_control_targets(m, "switch", [], [], [], ["direct_cfg"], []) {
+        .Ok(v) => assert v == ["switch.plug_led"],
+        .Err(_) => assert false,
+    }
 }

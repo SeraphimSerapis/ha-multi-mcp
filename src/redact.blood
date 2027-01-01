@@ -6,6 +6,7 @@ namespace hamulti
 
 pub const REDACTED_MARKER: str = "[REDACTED]"
 pub const DEPTH_LIMIT_MARKER: str = "[DEPTH_LIMIT]"
+pub const EXCLUDED_MARKER: str = "[EXCLUDED]"
 
 priv fn normalize_key(key: str) -> str {
     let s1 = std.text.replace(std.text.ascii_lower_str(key.trim()), "-", "_")
@@ -637,11 +638,11 @@ pub fn redact_yaml_content(text: str) -> str {
     move out
 }
 
-// Fail-closed check rejecting echoed "[REDACTED]" or "[DEPTH_LIMIT]" markers in keys OR values.
+// Fail-closed check rejecting echoed "[REDACTED]", "[DEPTH_LIMIT]", or "[EXCLUDED]" markers in keys OR values.
 pub fn json_contains_redacted_marker(v: std.json.Value, depth: u64 = 0u64) -> bool {
     if depth > 24u64 { return true } // Fail closed past max depth!
     match v {
-        .Str { value } => value.contains(REDACTED_MARKER) || value.contains(DEPTH_LIMIT_MARKER),
+        .Str { value } => value.contains(REDACTED_MARKER) || value.contains(DEPTH_LIMIT_MARKER) || value.contains(EXCLUDED_MARKER),
         .List { items } => {
             for i in 0..items.len() {
                 if json_contains_redacted_marker(items.get(i), depth + 1u64) { return true }
@@ -651,7 +652,7 @@ pub fn json_contains_redacted_marker(v: std.json.Value, depth: u64 = 0u64) -> bo
         .Object { keys, values } => {
             for i in 0..keys.len() {
                 let k = keys.get(i)
-                if k.contains(REDACTED_MARKER) || k.contains(DEPTH_LIMIT_MARKER) { return true }
+                if k.contains(REDACTED_MARKER) || k.contains(DEPTH_LIMIT_MARKER) || k.contains(EXCLUDED_MARKER) { return true }
                 if json_contains_redacted_marker(values.get(i), depth + 1u64) { return true }
             }
             false
