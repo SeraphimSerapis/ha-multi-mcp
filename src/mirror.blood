@@ -472,6 +472,13 @@ pub fn apply_config_entries_json(mut reg: RegistryStore, raw: std.json.Value) {
     }
 }
 
+pub fn is_config_entry_fault_state(state: str) -> bool {
+    match state {
+        "setup_error" | "setup_retry" | "failed_unload" | "migration_error" => true,
+        _ => false,
+    }
+}
+
 // Apply a HA `config_entries/subscribe` event array (`[{"type": null|"added"|"updated"|"removed", "entry": {...}}]`).
 // Returns entries that newly transitioned into a failing/unhealthy state (excluding already-failing ones on reconnect).
 pub fn apply_config_entries_subscribe_event(
@@ -502,8 +509,8 @@ pub fn apply_config_entries_subscribe_event(
                     reason: json_str_field(entry_val, "reason"),
                 }
                 let prev = prev_states.lookup_str(eid) ?? ""
-                let was_bad = !prev.is_empty() && prev != "loaded"
-                let is_bad = ce.disabled_by.is_none() && ce.state != "loaded"
+                let was_bad = is_config_entry_fault_state(prev)
+                let is_bad = ce.disabled_by.is_none() && is_config_entry_fault_state(ce.state)
                 if is_bad && !was_bad && !is_domain_excluded(exclusions, ce.domain) {
                     newly_failed.push(ce.clone())
                 }
@@ -537,7 +544,7 @@ pub fn apply_config_entries_subscribe_event(
             let prev_bad = false
             let replaced = for j in 0..reg.config_entries.len() {
                 if reg.config_entries[j].entry_id == eid {
-                    prev_bad = reg.config_entries[j].disabled_by.is_none() && reg.config_entries[j].state != "loaded"
+                    prev_bad = reg.config_entries[j].disabled_by.is_none() && is_config_entry_fault_state(reg.config_entries[j].state)
                     reg.config_entries[j] = ce.clone()
                     break true
                 }
@@ -547,7 +554,7 @@ pub fn apply_config_entries_subscribe_event(
             if !replaced {
                 reg.config_entries.push(ce.clone())
             }
-            let is_bad = ce.disabled_by.is_none() && ce.state != "loaded"
+            let is_bad = ce.disabled_by.is_none() && is_config_entry_fault_state(ce.state)
             if is_bad && !prev_bad && !is_domain_excluded(exclusions, ce.domain) {
                 newly_failed.push(move ce)
             }
@@ -1467,4 +1474,18 @@ test "mirror handles subscribe_entities diffs, u64::MAX cursor safely, and hides
     assert max_cur is .Ok(_)
     // Malformed cursor MUST fail cleanly!
     assert find_entities_in_site(mirror, FindFilter { query: "kitchen", cursor: .Some("bad_cursor") }) is .Err(_)
+}
+
+test "invariants I1: config_entries fault transitions ignore transient states and emit setup_error" {
+    let reg = RegistryStore {}
+    let ex = SiteExclusionRules {}
+    let init_ev = std.json.Value.parse(r#"[{"type":null,"entry":{"entry_id":"ce-1","domain":"hue","title":"Hue","state":"loaded"}}]"#)?
+    let f0 = apply_config_entries_subscribe_event(mut reg, ex, init_ev, true)
+    assert f0.is_empty()
+    let unload_ev = std.json.Value.parse(r#"[{"type":"updated","entry":{"entry_id":"ce-1","domain":"hue","title":"Hue","state":"unload_in_progress"}}]"#)?
+    let f1 = apply_config_entries_subscribe_event(mut reg, ex, unload_ev, false)
+    assert f1.is_empty()
+    let err_ev = std.json.Value.parse(r#"[{"type":"updated","entry":{"entry_id":"ce-1","domain":"hue","title":"Hue","state":"setup_error"}}]"#)?
+    let f2 = apply_config_entries_subscribe_event(mut reg, ex, err_ev, false)
+    assert f2.len() == 1u64 && f2[0].state == "setup_error"
 }

@@ -343,6 +343,37 @@ priv enum MirrorSessionOutcome {
     AuthInvalid
 }
 
+// Transition mirror_status unless already latched in terminal "auth_invalid".
+// Returns (previous_status, applied) where applied == false means auth_invalid latch held firm.
+pub fn try_transition_mirror_status(mut reg: RegistryStore, next_status: str) -> (str, bool) {
+    let prev = reg.mirror_status.clone()
+    if prev == "auth_invalid" && next_status != "auth_invalid" {
+        return (move prev, false)
+    }
+    reg.mirror_status = next_status.clone()
+    (move prev, true)
+}
+
+priv fn is_site_auth_latched(mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>) -> bool {
+    std.sync.Shared.with_mutex<SiteMirror, bool>(mirror_slot) { m =>
+        m.registry.mirror_status == "auth_invalid"
+    }
+}
+
+// Enforce both domain and payload entity/prefix exclusions on repairs_issue_registry_updated events.
+pub fn should_publish_repair_event(
+    exclusions: SiteExclusionRules,
+    rep_dom: str,
+    data_opt: Option<std.json.Value>,
+) -> bool {
+    if !site_has_exclusions(exclusions) { return true }
+    if rep_dom.is_empty() || is_domain_excluded(exclusions, rep_dom) { return false }
+    if data_opt is .Some(dv) {
+        if json_mentions_excluded(exclusions, dv) { return false }
+    }
+    true
+}
+
 // Persistent subscribe-before-fetch WebSocket mirror loop for one isolated SiteMirror mutex.
 pub fn run_site_mirror_loop(
     mirror_slot: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
@@ -369,13 +400,15 @@ pub fn run_site_mirror_loop(
 
     let backoff_ms: u64 = 1_000u64
     while !is_stopped(stop) {
+        if is_site_auth_latched(mirror_slot) {
+            return
+        }
         let outcome = run_one_mirror_session(site_cfg, ws_url, mirror_slot, event_bus, stop)
         if is_stopped(stop) { break }
-        if outcome == .AuthInvalid {
+        if outcome == .AuthInvalid || is_site_auth_latched(mirror_slot) {
             // NEVER retry invalid credentials — Home Assistant ip_ban_enabled bans the host after ~5 failures.
             let prev = std.sync.Shared.with_mutex<SiteMirror, str>(mirror_slot) { mut m =>
-                let p = m.registry.mirror_status.clone()
-                m.registry.mirror_status = "auth_invalid"
+                let (p, _) = try_transition_mirror_status(mut m.registry, "auth_invalid")
                 move p
             }
             emit_connectivity_event(
@@ -393,15 +426,14 @@ pub fn run_site_mirror_loop(
             backoff_ms = backoff_ms * 2u64
             if backoff_ms > 15_000u64 { backoff_ms = 15_000u64 }
         }
-        let prev = std.sync.Shared.with_mutex<SiteMirror, str>(mirror_slot) { mut m =>
-            let p = m.registry.mirror_status.clone()
-            m.registry.mirror_status = "reconnecting"
-            move p
+        let (prev, applied) = std.sync.Shared.with_mutex<SiteMirror, (str, bool)>(mirror_slot) { mut m =>
+            try_transition_mirror_status(mut m.registry, "reconnecting")
         }
+        if !applied { return }
         emit_connectivity_event(event_bus, site_cfg.name, prev, "reconnecting", .None)
         let waited: u64 = 0u64
         while waited < backoff_ms {
-            if is_stopped(stop) { break }
+            if is_stopped(stop) || is_site_auth_latched(mirror_slot) { return }
             std.sys.Clock.sleep(std.time.millis(250i64))
             waited += 250u64
         }
@@ -449,12 +481,15 @@ priv fn run_one_mirror_session(
             return .TransientError
         }
     }
-    std.sync.Shared.with_mutex<SiteMirror, ()>(mirror_slot) { mut m =>
+    let synced_ok = std.sync.Shared.with_mutex<SiteMirror, bool>(mirror_slot) { mut m =>
+        let (_, applied) = try_transition_mirror_status(mut m.registry, "syncing")
+        if !applied { return false }
         m.registry.ha_version = ver.clone()
-        m.registry.mirror_status = "syncing"
         m.registry.bridge_available = false
         m.registry.last_error = .None
+        true
     }
+    if !synced_ok { return .AuthInvalid }
 
     // Track every outbound RPC id -> exact command kind (no field-sniffing guesswork!).
     let pending_cmds = std.Map.new<u64, str>()
@@ -617,9 +652,11 @@ priv fn run_one_mirror_session(
                                 synced_states = true
                                 if synced_entities && synced_areas && synced_devices {
                                     rebuild_search_index(mut m)
-                                    m.registry.mirror_status = "ready"
-                                    m.registry.last_sync_ms = now_ms
-                                    reached_ready = true
+                                    let (_, applied) = try_transition_mirror_status(mut m.registry, "ready")
+                                    if applied {
+                                        m.registry.last_sync_ms = now_ms
+                                        reached_ready = true
+                                    }
                                 }
                             } else if d.name_or_membership_changed {
                                 rebuild_search_index(mut m)
@@ -699,23 +736,21 @@ priv fn run_one_mirror_session(
                         if debounce_first_ns == 0u64 { debounce_first_ns = tnow }
                         debounce_due_ns = tnow + 200_000_000u64
                     } else if msg_id == 7u64 {
-                        // repairs_issue_registry_updated -> filter domain exclusions, set EventEmit.domain, emit `ha.repair_changed`.
-                        let data_opt = ev_view.get_view("data")
+                        // repairs_issue_registry_updated -> filter domain + payload entity exclusions, set EventEmit.domain, emit `ha.repair_changed`.
+                        let data_opt: Option<std.json.Value> = match ev_view.get_view("data") {
+                            .Some(dv) => .Some(dv.to_owned()),
+                            .None => .None,
+                        }
                         let rep_dom = match data_opt {
-                            .Some(dv) => std.text.ascii_lower_str((json_str_field(dv.to_owned(), "domain") ?? "").trim()),
+                            .Some(dv) => std.text.ascii_lower_str((json_str_field(dv, "domain") ?? "").trim()),
                             .None => "",
                         }
-                        let skip_repair = if site_has_exclusions(site_cfg.exclusions) {
-                            rep_dom.is_empty() || is_domain_excluded(site_cfg.exclusions, rep_dom)
-                        } else {
-                            false
-                        }
-                        if !skip_repair {
+                        if should_publish_repair_event(site_cfg.exclusions, rep_dom, data_opt) {
                             let ts = now_iso_utc()
                             let p = std.json.object()
                             p.push("site", std.json.Value.Str { value: site_cfg.name.clone() })
                             if !rep_dom.is_empty() { p.push("domain", std.json.Value.Str { value: rep_dom.clone() }) }
-                            if data_opt is .Some(dv) { p.push("event", dv.to_owned()) }
+                            if data_opt is .Some(dv) { p.push("event", dv) }
                             std.sync.Shared.with_mutex<EventBus, ()>(event_bus) { mut bus =>
                                 let _ = push_bus_event(mut bus, EventEmit {
                                     name: "ha.repair_changed",
@@ -807,8 +842,8 @@ priv fn run_one_mirror_session(
                                     let ce = m.registry.config_entries[ci]
                                     if is_domain_excluded(m.config.exclusions, ce.domain) { continue }
                                     let prev = prev_states.lookup_str(ce.entry_id) ?? ""
-                                    let was_bad = !prev.is_empty() && prev != "loaded"
-                                    if !was_bad && ce.disabled_by.is_none() && (ce.state == "setup_error" || ce.state == "setup_retry" || ce.state == "failed_unload" || ce.state == "migration_error") {
+                                    let was_bad = is_config_entry_fault_state(prev)
+                                    if !was_bad && ce.disabled_by.is_none() && is_config_entry_fault_state(ce.state) {
                                         fault_entries.push((ce.domain.clone(), ce.title.clone(), ce.state.clone()))
                                     }
                                 }
@@ -830,10 +865,12 @@ priv fn run_one_mirror_session(
                         if synced_entities && synced_areas && synced_devices && synced_states {
                             rebuild_search_index(mut m)
                             if !reached_ready {
-                                m.registry.mirror_status = "ready"
-                                m.registry.last_sync_ms = now_ms
-                                reached_ready = true
-                                became_ready = true
+                                let (_, applied) = try_transition_mirror_status(mut m.registry, "ready")
+                                if applied {
+                                    m.registry.last_sync_ms = now_ms
+                                    reached_ready = true
+                                    became_ready = true
+                                }
                             }
                         }
                     }
@@ -873,4 +910,22 @@ test "http_to_ws_url converts http/https endpoints cleanly" {
     assert http_to_ws_url("http://192.0.2.20:80/") == .Some("ws://192.0.2.20:80/api/websocket")
     assert http_to_ws_url("https://ha.example.com/") == .Some("wss://ha.example.com/api/websocket")
     assert http_to_ws_url("ftp://bad").is_none()
+}
+
+test "invariants I1: auth_invalid latch is terminal and repair events filter excluded payloads" {
+    let reg = RegistryStore { mirror_status: "ready" }
+    let (p1, ok1) = try_transition_mirror_status(mut reg, "auth_invalid")
+    assert p1 == "ready" && ok1 && reg.mirror_status == "auth_invalid"
+    // Subsequent background loop transitions MUST NOT clobber auth_invalid!
+    let (_, ok2) = try_transition_mirror_status(mut reg, "reconnecting")
+    let (_, ok3) = try_transition_mirror_status(mut reg, "syncing")
+    let (_, ok4) = try_transition_mirror_status(mut reg, "ready")
+    assert !ok2 && !ok3 && !ok4 && reg.mirror_status == "auth_invalid"
+
+    let ex = parse_exclusion_rules("lock", "sensor.secret_pin")?
+    let leak_payload = std.json.Value.parse(r#"{"domain":"automation","issue_id":"bad_ref_sensor.secret_pin"}"#)?
+    assert !should_publish_repair_event(ex, "automation", .Some(move leak_payload))
+    let ok_payload = std.json.Value.parse(r#"{"domain":"zha","issue_id":"offline_coord"}"#)?
+    assert should_publish_repair_event(ex, "zha", .Some(move ok_payload))
+    assert !should_publish_repair_event(ex, "lock", .None)
 }

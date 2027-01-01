@@ -78,11 +78,26 @@ priv fn check_and_resolve_trace_target(
     }
 }
 
+priv fn contains_excluded_entity_substr(lower: str, target: str) -> bool {
+    if target.is_empty() || lower.len() < target.len() { return false }
+    let cur: u64 = 0u64
+    while cur < lower.len() {
+        let pos = lower.find_from(target, cur) ?? return false
+        // Allow '_' before entity_id so HA repair issue_ids like "bad_ref_sensor.secret_pin" are caught!
+        let before_ok = pos == 0u64 || (!std.text.is_ascii_alnum(std.text.byte(lower, pos - 1u64)) && std.text.byte(lower, pos - 1u64) != 46u8)
+        let end = pos + target.len()
+        let after_ok = end >= lower.len() || (!std.text.is_ascii_alnum(std.text.byte(lower, end)) && std.text.byte(lower, end) != 95u8 && std.text.byte(lower, end) != 46u8)
+        if before_ok && after_ok { return true }
+        cur = pos + 1u64
+    }
+    false
+}
+
 priv fn text_mentions_excluded(ex: SiteExclusionRules, raw: str) -> bool {
     if !site_has_exclusions(ex) || raw.is_empty() { return false }
     let lower = std.text.ascii_lower_str(raw)
     for i in 0..ex.excluded_entities.len() {
-        if contains_exact_entity_token(lower, ex.excluded_entities[i]) { return true }
+        if contains_excluded_entity_substr(lower, ex.excluded_entities[i]) { return true }
     }
     for i in 0..ex.excluded_domains.len() {
         let dp = "${ex.excluded_domains[i]}."
