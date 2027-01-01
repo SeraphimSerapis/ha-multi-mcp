@@ -69,12 +69,12 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 
 ### Machine 2: Mutation Intent Journal Lifecycle
 
-**Symbols:** `hamulti.JournalStatus`, `hamulti.JournalRecord`, `hamulti.JournalStore`, `hamulti.BeginResult`, `hamulti.IntentKey`, `hamulti.IntentOutcome`, `hamulti.load_journal`, `hamulti.persist_journal`, `hamulti.recover_journal_on_boot`, `hamulti.begin_intent`, `hamulti.finish_intent`, `hamulti.is_unresolved_status`.
+**Symbols:** `hamulti.JournalStatus`, `hamulti.JournalRecord`, `hamulti.JournalStore`, `hamulti.BeginResult`, `hamulti.IntentKey`, `hamulti.IntentOutcome`, `hamulti.load_journal`, `hamulti.persist_journal`, `hamulti.recover_journal_on_boot`, `hamulti.begin_intent`, `hamulti.finish_intent`, `hamulti.reconcile_unresolved_intent`, `hamulti.is_unresolved_status`.
 
 **State Space:**
 - Persisted at `<data_dir>/mutation_journal.json` (`version: u64 = 2`, `records: Vec<JournalRecord>`) and mirrored behind `std.sync.Shared<std.sync.Mutex<JournalStore>>`.
 - Explicit `JournalStatus` enum per `(principal, site, operation_id)`: `Pending` | `Confirmed` | `AlreadySatisfied` | `Accepted` | `TimedOut` | `Failed` | `OutcomeUnknown` | `NotAttempted`. Note: `AlreadySatisfied` and `NotAttempted` are defined in the enum and handled cleanly on replay, but `execute_ha_control` and `execute_ha_edit` never persist them to the journal (an all-`already_satisfied` control batch persists as `Confirmed`; `not_attempted` appears only on per-step outcomes).
-- Operator reconciliation CLI subcommands: `journal-status` reports unresolved records in `<data_dir>/mutation_journal.json`, and `journal-reconcile <site> <operation_id> <confirmed|failed>` durably transitions matching unresolved records to `Confirmed` or `Failed` via atomic fsync.
+- Operator reconciliation CLI subcommands: `journal-status` reports unresolved records in `<data_dir>/mutation_journal.json`, and `journal-reconcile <site> <operation_id> <confirmed|failed>` (run offline while the server is stopped so the live in-memory `JournalStore` does not overwrite the reconciled file) durably transitions matching unresolved records to `Confirmed` or `Failed` via atomic fsync.
 - **Enforced vs assumed:** Mutex serializes reads and writes; `std.sys.Fs.write_atomic` enforces atomic fsync and rename; `JournalStatus` enum constrains status values.
 
 **Invariants:**
@@ -97,6 +97,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 | `Confirmed` / `AlreadySatisfied` / `Accepted` / `Failed` / `NotAttempted` | `begin_intent(key, same_hash)` | Unchanged (`.ReplayCompleted`) | `!is_unresolved_status(rec.status)` | Returns cached status (`REPLAYED_FAILED_OPERATION` if `.Failed`) |
 | `Pending` | `finish_intent(key, outcome)` | `outcome.status` (`true`) | Key exists and `persist_journal` succeeds | Updates status, `retry_safe`, `updated_ms`, `summary`, atomic fsync |
 | `Pending` | `finish_intent` I/O failure or crash | Remains `Pending` | `persist_journal` fails or process terminates | Retries see `.ReplayUnknown`; next boot recovers to `.OutcomeUnknown` |
+| `Pending` / `OutcomeUnknown` / `TimedOut` | Offline `journal-reconcile` (`reconcile_unresolved_intent`) | `Confirmed` or `Failed` | Server stopped; matching `(site, operation_id)` is unresolved; `persist_journal` succeeds | Atomic fsync; next server boot loads reconciled state |
 
 ---
 
@@ -259,7 +260,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 
 ### Machine 8: HTTP/MCP Lock-Split Dispatch and Session Lifecycle
 
-**Symbols:** `hamulti.HttpExchange`, `hamulti.McpWorker`, `hamulti.validate_http_request_headers`, `hamulti.validate_raw_headers`, `hamulti.host_matches_allowlist`, `hamulti.authorize_request`, `hamulti.dispatch_mcp_unlocked`, `hamulti.ServerTicker`, `hamulti.SharedApp`.
+**Symbols:** `hamulti.HttpExchange`, `hamulti.McpWorker`, `hamulti.validate_http_request_headers`, `hamulti.validate_raw_headers`, `hamulti.host_matches_allowlist`, `hamulti.authorize_request`, `hamulti.check_request_auth`, `hamulti.dispatch_mcp_unlocked`, `hamulti.ServerTicker`, `hamulti.SharedApp`.
 
 **State Space:**
 - Three isolated `mcp.http.Server` instances (`ro_server`, `rw_server`, `full_server`), each behind its own `Shared<Mutex<mcp.http.Server>>`, `era: .Dual`, `max_sessions: 64`, `session_ttl_ns = session_ttl_secs * 1e9`, `max_streams: 64`.
@@ -279,7 +280,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 | `Incoming` | Worker queue full | `503 Service Unavailable` | `max_in_flight` reached | `Retry-After: 2` |
 | `HttpGuard` | Framing error, duplicate singleton, CL+TE, missing Host | `400 Bad Request` | `validate_http_request_headers` | Rejects before auth |
 | `HttpGuard` | Any `Origin` header or non-allowlisted `Host` | `403 Forbidden` | `ForbiddenOrigin` / `host_matches_allowlist` | Rejects before auth |
-| `Auth` | Missing/invalid bearer (`401`) or valid RO bearer on `/mcp/rw` (`403`) | `401` / `403` | Constant-time SHA-256 `authorize_request` | `WWW-Authenticate: Bearer` on `401`; `403` on route ceiling refusal |
+| `Auth` | Missing/invalid bearer (`401`) or valid RO bearer on `/mcp/rw` (`403`) | `401` / `403` | Constant-time SHA-256 `check_request_auth` | `WWW-Authenticate: Bearer` on `401`; `403` on route ceiling refusal |
 | `Phase1Locked` | Fast MCP method or `events/*` | Finished `http.Response` | Non-tool event | Finishes response and releases `srv_slot` |
 | `Phase1Locked` | `.CallTool { call }` | `Phase2Unlocked` | Moves `(response, call, stream_id)` out | Releases `srv_slot` |
 | `Phase3Locked` | Re-acquire `srv_slot` | Finished `http.Response` | Inspects `srv.reply_tool`: `.Queued` -> `finish_http_response`; `.Unknown` -> HTTP `404` JSON; `.Cancelled` -> `finish_stream` + HTTP `409` JSON | Prevents empty `200 text/event-stream` on mid-flight eviction/DELETE/cancel |

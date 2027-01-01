@@ -102,6 +102,12 @@ DENIED_YAML_SERVICES: frozenset[str] = frozenset(
         "scene.create",
         "camera.snapshot",
         "camera.record",
+        "image.snapshot",
+        "blink.save_video",
+        "blink.save_recent_clips",
+        "minio.get",
+        "telegram_bot.download_file",
+        "homematicip_cloud.dump_hap_config",
     }
 )
 

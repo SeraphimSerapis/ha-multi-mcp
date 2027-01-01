@@ -141,14 +141,17 @@ Check container readiness (unauthenticated):
 curl -s http://127.0.0.1:8765/healthz
 ```
 
-Run a read-only `ha_read` call against `/mcp/ro`:
+Run a read-only `ha_read` call against `/mcp/ro` (loading `HA_MULTI_RO_BEARER_TOKEN` from `.env` if you used Compose, or substituting `$RO_TOKEN` from Option B):
 
 ```sh
+set -a && . ./.env && set +a
 curl -s http://127.0.0.1:8765/mcp/ro \
   -H "Authorization: Bearer $HA_MULTI_RO_BEARER_TOKEN" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -H "MCP-Protocol-Version: 2026-07-28" \
+  -H "Mcp-Method: tools/call" \
+  -H "Mcp-Name: ha_read" \
   -d '{
     "jsonrpc": "2.0",
     "id": 1,
@@ -157,6 +160,10 @@ curl -s http://127.0.0.1:8765/mcp/ro \
       "name": "ha_read",
       "arguments": {
         "code": "return ha.overview { site = \"all\" }"
+      },
+      "_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
       }
     }
   }'
@@ -303,11 +310,13 @@ Missing or invalid bearer tokens return HTTP `401 Unauthorized` with `WWW-Authen
 
 ### `ha_edit` safety guarantees by operation type
 
-| Operation group | `if_revision` + `expected` | Top-level `id` binding | Pre-edit atomic backup | Post-write verification & reload |
+| Operation group | `if_revision` / `expected` | Top-level `id` binding | Pre-edit atomic backup | Post-write verification & reload |
 |---|---|---|---|---|
-| Automations, scenes (`patch`/`create`/`delete`/`restore`) | Yes (`patch`, `delete`, `restore`) | Yes (automations & scenes) | Yes (`/data/backups/`) | Yes (postcondition verify + domain reload) |
-| Scripts (`patch`/`create`/`delete`/`restore`) | Yes (`patch`, `delete`, `restore`) | No | Yes (`/data/backups/`) | Yes (postcondition verify + domain reload) |
-| Lovelace dashboards (`patch`/`restore`) | Yes | No | Yes (`/data/backups/`) | Yes (postcondition verify; WS save) |
+| Automations, scenes (`patch`) | `if_revision` + `expected` | Yes | Yes (`/data/backups/`) | Yes (full-document read-back verify + domain reload) |
+| Automations, scenes (`create` / `restore`) | `create`: none; `restore`: `if_revision` (optional with `allow_missing=true`) | Yes | `create`: no; `restore`: yes | Yes (full-document read-back verify + domain reload) |
+| Automations, scenes, scripts (`delete`) | `if_revision` | No | Yes (`/data/backups/`) | Domain reload (no read-back) |
+| Scripts (`patch` / `create` / `restore`) | `patch`: `if_revision` + `expected`; `restore`: `if_revision` | No | `patch`/`restore`: yes; `create`: no | Yes (full-document read-back verify + domain reload) |
+| Lovelace dashboards (`patch` / `restore`) | `patch`: `if_revision` + `expected`; `restore`: `if_revision` | No | Yes (`/data/backups/`) | Yes (full-document read-back verify; WS save) |
 | YAML files (`ha.yaml.patch` via `ha_multi_bridge`) | Yes (`sha256:` revision) | No | Yes (`.ha_multi_bridge_backups/`) | Yes (HA config check + automatic rollback on error) |
 | Helpers, registries, calendars, to-dos, energy, Supervisor add-ons | No | No | No | Mutation journaled (`fsync`); direct HA API verification |
 
@@ -334,7 +343,7 @@ Missing or invalid bearer tokens return HTTP `401 Unauthorized` with `WWW-Authen
 
 ### Performance snapshot
 
-Measured on an Intel Core i9-13900H (10 vCPUs, Linux 7.0, Docker 29.10) running `ha-multi-mcp:v0.1` (`32.6 MB` distroless `linux/amd64` image, `4.9 MB` native binary, 256 MiB memory limit) over same-host Docker bridge HTTP/1.1 keep-alive (fresh-TCP `N=100` latencies were typically within +0.03 to +0.9 ms at p50 aside from shared-host jitter). Both sites ran Home Assistant `2026.12.4` with policy `full_edit` and empty exclusion lists: **Site A** (7,431 entities, 684 devices, 3,908 live states, LAN, `ha_multi_bridge` enabled) and **Site B** (337 entities, 40 devices, 219 live states, site-to-site VPN, no bridge). Slower boards (Raspberry Pi, Intel N100) will see proportionally higher mirror-query latencies.
+Measured on an Intel Core i9-13900H (10 vCPUs, Linux 7.0, Docker 29.10) running `ha-multi-mcp:v0.1` (`32.6 MB` distroless `linux/amd64` image, `4.9 MB` native binary, 256 MiB memory limit) over same-host Docker bridge HTTP/1.1 keep-alive (fresh-TCP `N=100` latencies were typically within +0.03 to +0.9 ms at p50; on `ha.find{domain="light", limit=20}`, shared-host jitter made fresh-TCP `0.92 ms` faster than keep-alive `1.96 ms`). Both sites ran Home Assistant `2026.12.4` with policy `full_edit` and empty exclusion lists: **Site A** (7,431 entities, 684 devices, 3,908 live states, LAN, `ha_multi_bridge` enabled) and **Site B** (337 entities, 40 devices, 219 live states, site-to-site VPN, no bridge). Slower boards (Raspberry Pi, Intel N100) will see proportionally higher mirror-query latencies.
 
 **In-RAM mirror and local endpoints (`N=100` warm, zero HA network hops at query time)**
 
@@ -408,12 +417,17 @@ Even with `allow_file_edits` enabled, `ha_multi_bridge` always blocks UI-owned f
 * **A site entered `auth_invalid`. How do I recover?**
   A WebSocket authentication failure latches `mirror_status: "auth_invalid"` permanently for the process lifetime so the server never hammers Home Assistant with bad credentials (note: a REST HTTP `401` on an admin-only endpoint with a non-admin token rejects only that request and does not latch `auth_invalid`). Replace the site's `HA_*` token in `.env` and restart the container (`docker compose up -d --force-recreate`).
 * **How do I inspect or clear unresolved mutation journal records?**
-  Unresolved records (`pending`, `outcome_unknown`, `timed_out`) are never evicted automatically so ambiguous mutations are never silently replayed. If the journal fills up (512 records), inspect and reconcile unresolved entries with the built-in CLI subcommands:
+  Unresolved records (`pending`, `outcome_unknown`, `timed_out`) are never evicted automatically so ambiguous mutations are never silently replayed. You can inspect unresolved entries live with `journal-status`, and reconcile them **offline** (stopping the server first so the in-memory journal cannot overwrite your edit, then restarting to load the reconciled file):
   ```sh
+  # Read-only status check (safe while running)
   docker compose exec ha-multi-mcp /ha-multi-mcp journal-status
-  docker compose exec ha-multi-mcp /ha-multi-mcp journal-reconcile <site> <operation_id> confirmed
+
+  # Offline reconciliation (stop server before editing /data/mutation_journal.json)
+  docker compose stop ha-multi-mcp
+  docker compose run --rm ha-multi-mcp journal-reconcile <site> <operation_id> confirmed
   # or mark as failed after verifying Home Assistant was not changed:
-  docker compose exec ha-multi-mcp /ha-multi-mcp journal-reconcile <site> <operation_id> failed
+  # docker compose run --rm ha-multi-mcp journal-reconcile <site> <operation_id> failed
+  docker compose up -d ha-multi-mcp
   ```
 * **How do I rotate MCP bearer tokens?**
   Generate a new token with `openssl rand -hex 32`, update `HA_MULTI_RO_BEARER_TOKEN` or `HA_MULTI_RW_BEARER_TOKEN` in `.env`, recreate the container, and update your MCP clients. Note that mutation journal principals are scoped by a SHA-256 prefix of the bearer credential (`cred:<hex>`), so rotating the RW token starts a fresh idempotency principal.

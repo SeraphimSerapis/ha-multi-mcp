@@ -326,7 +326,7 @@ priv layer ControlPlanHost(
         let op = args[0].to_str() ?? fail lua.Error.host("Control op must be a string")
         let tbl = args[1].clone()
         let tbl_json = lua_to_json_str(tbl)?
-        let tbl_val = std.json.Value.parse(tbl_json) ?? std.json.Value.Null
+        let tbl_val = std.json.Value.parse(tbl_json) ?? fail lua.Error.host("Malformed JSON in ha_control arguments")
         match reject_echoed_redaction_markers(tbl_val, "ha_control arguments") {
             .Ok(()) => (),
             .Err(msg) => fail lua.Error.host(msg),

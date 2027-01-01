@@ -14,7 +14,13 @@ docs
 tests
 README.md
 AGENTS.md
-PLAN.md
+CHANGELOG.md
+CONTRIBUTING.md
+SECURITY.md
+THIRD_PARTY_NOTICES.md
+LICENSE
+docker-compose.yml
+pyproject.toml
 hacs.json
 data
 .env

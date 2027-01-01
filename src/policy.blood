@@ -226,6 +226,21 @@ pub fn is_control_service_denied(domain: str, service: str) -> bool {
     if d == "camera" && (s == "snapshot" || s == "record") {
         return true
     }
+    if d == "image" && s == "snapshot" {
+        return true
+    }
+    if d == "blink" && (s == "save_video" || s == "save_recent_clips") {
+        return true
+    }
+    if d == "minio" && s == "get" {
+        return true
+    }
+    if d == "telegram_bot" && s == "download_file" {
+        return true
+    }
+    if d == "homematicip_cloud" && s == "dump_hap_config" {
+        return true
+    }
     false
 }
 

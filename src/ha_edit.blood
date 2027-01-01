@@ -367,87 +367,115 @@ priv fn pointer_path_is_ancestor(ancestor: str, path: str) -> bool {
     path.starts_with("${ancestor}/")
 }
 
-// Verify that every mutating JSON Pointer patch op survived in the post-write read-back document.
-// Rejects unrelated or corrupted read-back documents even when their revision differs from live_rev.
-pub fn verify_patch_postconditions(verify_doc: std.json.Value, ops: [JsonPatchOp]) -> Result<(), str> {
+priv fn json_id_matches(want: std.json.Value, got: std.json.Value) -> bool {
+    if json_values_equal(want, got) { return true }
+    match (want, got) {
+        (.Number { .. }, .Str { value: gs }) => want.encode() == gs,
+        (.Str { value: ws }, .Number { .. }) => ws == got.encode(),
+        _ => false,
+    }
+}
+
+priv fn verify_json_subset(
+    intended: std.json.Value,
+    actual: std.json.Value,
+    path: str,
+    allow_id_coerce: bool,
+    depth: u64,
+) -> Result<(), str> {
+    if depth > 64u64 {
+        return .Err("Post-write verification failed: document nesting depth exceeded at '${path}'")
+    }
+    match (intended, actual) {
+        (.Object { keys, values }, .Object { .. }) => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let wv = values.get(i)
+                let child_path = if path.is_empty() { "/${k}" } else { "${path}/${k}" }
+                if wv.is_null() {
+                    if actual.get_view(k) is .Some(gv) {
+                        if !gv.is_null() {
+                            return .Err("Post-write verification failed: field '${child_path}' expected null in read-back")
+                        }
+                    }
+                    continue
+                }
+                let gv_view = actual.get_view(k) ?? return .Err("Post-write verification failed: field '${child_path}' is missing in read-back")
+                let gv = gv_view.to_owned()
+                if allow_id_coerce && depth == 0u64 && k == "id" {
+                    if !json_id_matches(wv, gv) {
+                        return .Err("Post-write verification failed: top-level 'id' mismatch in read-back")
+                    }
+                    continue
+                }
+                verify_json_subset(wv, gv, child_path, false, depth + 1u64)?
+            }
+            .Ok(())
+        }
+        (.List { items: want_items }, .List { items: got_items }) => {
+            if got_items.len() != want_items.len() {
+                return .Err("Post-write verification failed: array length at '${path}' (${got_items.len()}) differs from intended (${want_items.len()})")
+            }
+            for i in 0..want_items.len() {
+                let child_path = "${path}/${i}"
+                verify_json_subset(want_items.get(i), got_items.get(i), child_path, false, depth + 1u64)?
+            }
+            .Ok(())
+        }
+        (w, g) => {
+            if json_values_equal(w, g) {
+                .Ok(())
+            } else {
+                .Err("Post-write verification failed: value mismatch at '${path}'")
+            }
+        }
+    }
+}
+
+// Verify full-document postconditions after patching: every key and array element in the
+// intended patched document must survive in read-back (allowing only extra HA-added object keys
+// and numeric/string top-level id coercion), and explicitly removed object keys must stay absent.
+pub fn verify_patch_postconditions(
+    kind: str,
+    patched_doc: std.json.Value,
+    verify_doc: std.json.Value,
+    ops: [JsonPatchOp],
+) -> Result<(), str> {
+    let allow_id_coerce = kind == "automation" || kind == "scene"
+    verify_json_subset(patched_doc, verify_doc, "", allow_id_coerce, 0u64)?
     for i in 0..ops.len() {
         let p = ops[i]
         let op = std.text.ascii_lower_str(p.op.trim())
-        if op == "test" { continue }
-
-        let superseded = false
-        let refined = false
-        for j in (i + 1u64)..ops.len() {
+        if op != "remove" { continue }
+        let superseded = for j in (i + 1u64)..ops.len() {
             let later_op = std.text.ascii_lower_str(ops[j].op.trim())
             if later_op == "test" { continue }
             if ops[j].path == p.path || pointer_path_is_ancestor(ops[j].path, p.path) {
-                superseded = true
-                break
+                break true
             }
-            if pointer_path_is_ancestor(p.path, ops[j].path) {
-                refined = true
-            }
+        } else {
+            false
         }
         if superseded { continue }
-
         let tokens = parse_json_pointer(p.path)?
-        if op == "add" || op == "replace" {
-            let raw_val = p.value.clone() ?? return .Err("Post-write verification failed: missing expected value for '${op}' at '${p.path}'")
-            let want = unwrap_lossless_sentinels(raw_val)
-            if op == "add" && !tokens.is_empty() && tokens[tokens.len() - 1u64] == "-" {
-                let parent_tokens: Vec<str> = []
-                for t in 0..(tokens.len() - 1u64) {
-                    parent_tokens.push(tokens[t].clone())
-                }
-                let parent = resolve_json_pointer(verify_doc, parent_tokens.view_of()) ?? return .Err("Post-write verification failed: parent array for '${p.path}' is missing in read-back document")
-                match parent {
-                    .List { items } => {
-                        let found = for k in 0..items.len() {
-                            if json_values_equal(items.get(k), want) { break true }
-                        } else {
-                            false
-                        }
-                        if !found {
-                            return .Err("Post-write verification failed: appended value at '${p.path}' did not survive in read-back document")
-                        }
-                    }
-                    _ => return .Err("Post-write verification failed: parent of '${p.path}' is not an array in read-back document"),
-                }
-                continue
-            }
-            let actual = resolve_json_pointer(verify_doc, tokens.view_of()) ?? return .Err("Post-write verification failed: patched path '${p.path}' is missing in read-back document")
-            if !refined && !json_values_equal(actual, want) {
-                return .Err("Post-write verification failed: value at '${p.path}' does not match patched value")
-            }
-        } else if op == "remove" {
-            if tokens.is_empty() { continue }
-            let parent_tokens: Vec<str> = []
-            for t in 0..(tokens.len() - 1u64) {
-                parent_tokens.push(tokens[t].clone())
-            }
-            let parent_opt = resolve_json_pointer(verify_doc, parent_tokens.view_of())
-            let is_parent_list = match parent_opt {
-                .Some(.List { .. }) => true,
-                _ => false,
-            }
-            if is_parent_list {
-                if resolve_json_pointer(verify_doc, tokens.view_of()) is .Some(remaining) {
-                    if p.expected is .Some(exp_raw) {
-                        if json_values_equal(remaining, unwrap_lossless_sentinels(exp_raw)) {
-                            return .Err("Post-write verification failed: removed element at '${p.path}' is still present in read-back document")
-                        }
-                    }
-                }
-            } else if resolve_json_pointer(verify_doc, tokens.view_of()).is_some() {
-                return .Err("Post-write verification failed: removed path '${p.path}' is still present in read-back document")
-            }
+        if tokens.is_empty() { continue }
+        let parent_tokens: Vec<str> = []
+        for t in 0..(tokens.len() - 1u64) {
+            parent_tokens.push(tokens[t].clone())
+        }
+        let is_parent_obj = match resolve_json_pointer(patched_doc, parent_tokens.view_of()) {
+            .Some(.Object { .. }) => true,
+            _ => false,
+        }
+        if is_parent_obj && resolve_json_pointer(verify_doc, tokens.view_of()).is_some() {
+            return .Err("Post-write verification failed: removed path '${p.path}' is still present in read-back document")
         }
     }
     .Ok(())
 }
 
-// Verify key identity and defining fields survived on REST create/restore or dashboard restore
-// when Home Assistant normalizes the saved document.
+// Verify full-document postconditions on REST create/restore or dashboard restore when
+// Home Assistant normalizes the saved document.
 pub fn verify_doc_postconditions(
     kind: str,
     expected_id: str,
@@ -463,53 +491,8 @@ pub fn verify_doc_postconditions(
             .Err(msg) => return .Err("Post-write verification failed: ${msg}"),
         }
     }
-    let identity_keys = ["id", "alias", "name", "title", "mode", "description"]
-    let checked_any = false
-    for i in 0..identity_keys.len() {
-        let k = identity_keys[i]
-        if intended_doc.get_view(k) is .Some(want) {
-            if want.is_null() { continue }
-            checked_any = true
-            let actual = verify_doc.get_view(k) ?? return .Err("Post-write verification failed: ${kind} read-back is missing field '${k}'")
-            if !json_values_equal(actual.to_owned(), want.to_owned()) {
-                return .Err("Post-write verification failed: ${kind} read-back field '${k}' does not match written value")
-            }
-        }
-    }
-    if kind == "dashboard" {
-        if intended_doc.get_view("views") is .Some(.List { items: want_views }) {
-            checked_any = true
-            match verify_doc.get_view("views") {
-                .Some(.List { items: got_views }) => {
-                    if got_views.len() != want_views.len() {
-                        return .Err("Post-write verification failed: dashboard read-back view count (${got_views.len()}) differs from written count (${want_views.len()})")
-                    }
-                    for vi in 0..want_views.len() {
-                        if want_views.get(vi).get_view("title") is .Some(wt) {
-                            let gt = got_views.get(vi).get_view("title") ?? return .Err("Post-write verification failed: dashboard view[${vi}] missing title in read-back")
-                            if !json_values_equal(gt.to_owned(), wt.to_owned()) {
-                                return .Err("Post-write verification failed: dashboard view[${vi}] title mismatch in read-back")
-                            }
-                        }
-                    }
-                }
-                _ => return .Err("Post-write verification failed: dashboard read-back is missing 'views' list"),
-            }
-        }
-    }
-    if !checked_any {
-        if intended_doc is .Object { keys, values } {
-            for i in 0..keys.len() {
-                let k = keys.get(i)
-                if k == "trigger" || k == "condition" || k == "action" { continue }
-                let actual = verify_doc.get_view(k) ?? return .Err("Post-write verification failed: ${kind} read-back is missing field '${k}'")
-                if !json_values_equal(actual.to_owned(), values.get(i)) {
-                    return .Err("Post-write verification failed: ${kind} read-back field '${k}' does not match written value")
-                }
-            }
-        }
-    }
-    .Ok(())
+    let allow_id_coerce = kind == "automation" || kind == "scene"
+    verify_json_subset(intended_doc, verify_doc, "", allow_id_coerce, 0u64)
 }
 
 priv fn patch_rest_config_object(
@@ -568,9 +551,9 @@ priv fn patch_rest_config_object(
     let warnings = vrep.warnings.clone()
     let normalized = false
     if new_rev != intended_rev {
-        verify_patch_postconditions(verify_doc, ops.view_of())?
+        verify_patch_postconditions(kind, patched, verify_doc, ops.view_of())?
         normalized = true
-        warnings.push("Home Assistant normalized the saved ${kind} document (revision differs from intended_revision); all patched fields were verified.")
+        warnings.push("Home Assistant normalized the saved ${kind} document (revision differs from intended_revision); all intended fields were verified.")
     }
 
     let out = std.json.object()
@@ -817,9 +800,9 @@ priv fn patch_dashboard_object(
     let warnings = vrep.warnings.clone()
     let normalized = false
     if new_rev != intended_rev {
-        verify_patch_postconditions(verify_doc, ops.view_of())?
+        verify_patch_postconditions("dashboard", patched, verify_doc, ops.view_of())?
         normalized = true
-        warnings.push("Home Assistant normalized the saved dashboard document (revision differs from intended_revision); all patched fields were verified.")
+        warnings.push("Home Assistant normalized the saved dashboard document (revision differs from intended_revision); all intended fields were verified.")
     }
     let out = std.json.object()
     out.push("kind", std.json.Value.Str { value: "dashboard" })
@@ -1742,33 +1725,68 @@ test "ha_edit post-write verification rejects unrelated changed read-back docume
         .Ok(v) => move v,
         .Err(_) => fail std.NotFound {},
     }
-    assert verify_patch_postconditions(doc_b, ops) is .Ok(())
+    assert verify_patch_postconditions("automation", doc_b, doc_b, ops) is .Ok(())
 
-    // Legitimate HA normalization (reordered keys + default empty description) changes revision but preserves all patched fields.
+    // Legitimate HA normalization (reordered keys + default empty description) changes revision but preserves all intended fields.
     let doc_b_norm = std.json.Value.parse(
         r#"{"description":"","mode":"single","max":2,"alias":"Evening Lights","id":"night_lights","actions":[{"action":"light.turn_on"},{"action":"light.turn_off"}]}"#
     )?
     assert compute_doc_revision(doc_b_norm) != compute_doc_revision(doc_b)
-    assert verify_patch_postconditions(doc_b_norm, ops) is .Ok(())
+    assert verify_patch_postconditions("automation", doc_b, doc_b_norm, ops) is .Ok(())
 
-    // Changed, valid, WRONG document C (different revision from A, but missing patched /alias and /max) must fail verification.
+    // Changed, valid, WRONG document C (different revision from A, missing patched /alias and /max) must fail verification.
     let doc_c_wrong = std.json.Value.parse(
         r#"{"id":"night_lights","alias":"Corrupted Unrelated Alias","mode":"queued","actions":[{"action":"light.turn_on"}]}"#
     )?
     assert compute_doc_revision(doc_c_wrong) != compute_doc_revision(doc_a)
     assert compute_doc_revision(doc_c_wrong) != compute_doc_revision(doc_b)
-    assert verify_patch_postconditions(doc_c_wrong, ops) is .Err(_)
+    assert verify_patch_postconditions("automation", doc_b, doc_c_wrong, ops) is .Err(_)
 
     // Document where removed key survived must fail verification.
     let doc_c_unremoved = std.json.Value.parse(
         r#"{"id":"night_lights","alias":"Evening Lights","mode":"single","max":2,"extra":"remove_me","actions":[{"action":"light.turn_on"},{"action":"light.turn_off"}]}"#
     )?
-    assert verify_patch_postconditions(doc_c_unremoved, ops) is .Err(_)
+    assert verify_patch_postconditions("automation", doc_b, doc_c_unremoved, ops) is .Err(_)
 
-    // REST create/restore doc postconditions pass on normalized read-back and fail on corrupted alias or id.
-    let intended = std.json.Value.parse(r#"{"id":"night_lights","alias":"Evening Lights","mode":"single"}"#)?
-    let norm_readback = std.json.Value.parse(r#"{"id":"night_lights","alias":"Evening Lights","mode":"single","description":""}"#)?
-    let wrong_readback = std.json.Value.parse(r#"{"id":"night_lights","alias":"Wrong Doc","mode":"single"}"#)?
-    assert verify_doc_postconditions("automation", "night_lights", intended, norm_readback) is .Ok(())
-    assert verify_doc_postconditions("automation", "night_lights", intended, wrong_readback) is .Err(_)
+    // Multi-append (two /- ops), index shift (replace /actions/1 + remove /actions/0), and duplicate removal must all verify cleanly.
+    let doc_arr = std.json.Value.parse(
+        r#"{"id":"arr_test","alias":"Arr","tags":["x","x"],"actions":[{"action":"a"},{"action":"b"}]}"#
+    )?
+    let ops_arr = [
+        JsonPatchOp {
+            op: "replace",
+            path: "/actions/1",
+            expected: .Some(std.json.Value.parse(r#"{"action":"b"}"#)?),
+            value: .Some(std.json.Value.parse(r#"{"action":"b2"}"#)?),
+        },
+        JsonPatchOp { op: "remove", path: "/actions/0", expected: .Some(std.json.Value.parse(r#"{"action":"a"}"#)?) },
+        JsonPatchOp { op: "add", path: "/actions/-", value: .Some(std.json.Value.parse(r#"{"action":"c"}"#)?) },
+        JsonPatchOp { op: "add", path: "/actions/-", value: .Some(std.json.Value.parse(r#"{"action":"d"}"#)?) },
+        JsonPatchOp { op: "remove", path: "/tags/0", expected: .Some(std.json.Value.Str { value: "x" }) },
+    ]
+    let doc_arr_b = match apply_json_patches(doc_arr, ops_arr) {
+        .Ok(v) => move v,
+        .Err(_) => fail std.NotFound {},
+    }
+    let doc_arr_norm = std.json.Value.parse(
+        r#"{"id":"arr_test","alias":"Arr","description":"","tags":["x"],"actions":[{"action":"b2"},{"action":"c"},{"action":"d"}]}"#
+    )?
+    let doc_arr_dropped_first_append = std.json.Value.parse(
+        r#"{"id":"arr_test","alias":"Arr","tags":["x"],"actions":[{"action":"b2"},{"action":"d"}]}"#
+    )?
+    assert verify_patch_postconditions("automation", doc_arr_b, doc_arr_norm, ops_arr) is .Ok(())
+    assert verify_patch_postconditions("automation", doc_arr_b, doc_arr_dropped_first_append, ops_arr) is .Err(_)
+
+    // REST create/restore & dashboard postconditions verify full structure (actions/cards), allow HA numeric->string id coercion and null titles.
+    let intended = std.json.Value.parse(r#"{"id":1700001234,"alias":"Evening Lights","mode":"single","actions":[{"action":"light.turn_on"}]}"#)?
+    let norm_readback = std.json.Value.parse(r#"{"id":"1700001234","alias":"Evening Lights","mode":"single","description":"","actions":[{"action":"light.turn_on","data":{}}]}"#)?
+    let dropped_actions = std.json.Value.parse(r#"{"id":"1700001234","alias":"Evening Lights","mode":"single","actions":[]}"#)?
+    assert verify_doc_postconditions("automation", "1700001234", intended, norm_readback) is .Ok(())
+    assert verify_doc_postconditions("automation", "1700001234", intended, dropped_actions) is .Err(_)
+
+    let dash_intended = std.json.Value.parse(r#"{"views":[{"title":null,"cards":[{"type":"entities"}]}]}"#)?
+    let dash_ok = std.json.Value.parse(r#"{"views":[{"cards":[{"type":"entities"}]}]}"#)?
+    let dash_dropped_cards = std.json.Value.parse(r#"{"views":[{"cards":[]}]}"#)?
+    assert verify_doc_postconditions("dashboard", "default", dash_intended, dash_ok) is .Ok(())
+    assert verify_doc_postconditions("dashboard", "default", dash_intended, dash_dropped_cards) is .Err(_)
 }

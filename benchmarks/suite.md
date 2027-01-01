@@ -17,7 +17,7 @@ This document has two distinct parts:
   * **Site A (LAN):** `7,431` entities, `684` devices, `3,908` live states, `ha_multi_bridge` enabled.
   * **Site B (site-to-site VPN):** `337` entities, `40` devices, `219` live states, no companion bridge.
   * **Combined:** `7,768` entities, `724` devices, `4,127` live states held simultaneously in one container.
-* **Transport and percentiles:** MCP `2026-07-28` stateless HTTP over same-host Docker bridge HTTP/1.1 keep-alive (5 warmups excluded on mirror-local calls, 2 warmups excluded on live HA calls). Fresh-TCP `N=100` latencies were typically within +0.03 to +0.9 ms at p50 aside from shared-host jitter. Percentiles use linear interpolation; `p99` is omitted wherever `N < 100`.
+* **Transport and percentiles:** MCP `2026-07-28` stateless HTTP over same-host Docker bridge HTTP/1.1 keep-alive (5 warmups excluded on mirror-local calls, 2 warmups excluded on live HA calls). Fresh-TCP `N=100` latencies were typically within +0.03 to +0.9 ms at p50 (on `ha.find{domain="light", limit=20}`, shared-host jitter made fresh-TCP `0.92 ms` faster than keep-alive `1.96 ms`). Percentiles use linear interpolation; `p99` is omitted wherever `N < 100`.
 * **What direct-call microbenchmarks do and do not measure:** Mirror-local lookups read an in-RAM WebSocket cache (trading ~53.5 MiB of RAM for zero HA network round trips), while live HA diagnostics, bridge calls, and mutations are bounded by Home Assistant processing time and link RTT. Comparing an in-RAM mirror query against a live HA API call measures caching, not end-to-end LLM task performance.
 
 ### Container footprint, memory stability, and cold startup

@@ -46,6 +46,8 @@ pub fn is_placeholder_bearer_token(tok: str) -> bool {
         || lower.contains("placeholder")
         || lower.contains("your-token")
         || lower.contains("example-token")
+        || lower.starts_with("your_")
+        || lower.starts_with("your-")
         || lower.contains("<")
         || lower.contains(">")
 }
@@ -74,6 +76,7 @@ pub fn validate_bearer_config(ro_token: str, rw_token: str) -> Result<(), str> {
     .Ok(())
 }
 
+@derive(Copy)
 pub enum AuthDecision {
     Authorized(AuthProfile)
     Unauthorized
