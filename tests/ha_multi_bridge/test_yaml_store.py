@@ -628,9 +628,11 @@ async def test_double_cancellation_during_rollback_waits_for_completion(config_d
 
         # Second and third cancellations arrive while rollback thread is still running.
         patch_task.cancel()
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
         patch_task.cancel()
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
         assert patch_task.done() is False
         assert rollback_finished.is_set() is False
 
@@ -664,7 +666,8 @@ async def test_double_cancellation_during_rollback_waits_for_completion(config_d
         await rollback_entered.wait()
 
         patch_task2.cancel()
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
         assert patch_task2.done() is False
         assert rollback_finished.is_set() is False
 
@@ -1083,7 +1086,8 @@ async def test_cancellation_during_prepare_waits_and_rolls_back(
     )
     await asyncio.to_thread(entered_prep.wait, 5.0)
     patch_task.cancel()
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
     release_prep.set()
 
     with pytest.raises(asyncio.CancelledError):

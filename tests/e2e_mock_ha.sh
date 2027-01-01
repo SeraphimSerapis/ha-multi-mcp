@@ -351,18 +351,35 @@ async def main():
 asyncio.run(main())
 PY
 
-python3 "$TMPDIR_ROOT/mock_ha.py" 19123 "$HA_TOK" "$CANARY" >/dev/null 2>&1 &
-MOCK_PID=$!
-sleep 0.4
+set -- $(python3 -c 'import socket; socks=[socket.socket() for _ in range(3)]; [s.bind(("127.0.0.1",0)) for s in socks]; print(" ".join(str(s.getsockname()[1]) for s in socks)); [s.close() for s in socks]')
+MOCK_PORT="$1"
+RW_PORT="$2"
+RO_PORT="$3"
 
-cat > "$TMPDIR_ROOT/sites.json" <<'JSON'
+python3 "$TMPDIR_ROOT/mock_ha.py" "$MOCK_PORT" "$HA_TOK" "$CANARY" >/dev/null 2>&1 &
+MOCK_PID=$!
+python3 - "$MOCK_PORT" <<'PY'
+import sys, time, urllib.request
+url = f"http://127.0.0.1:{sys.argv[1]}/__mock/stats"
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=1) as r:
+            if r.status == 200:
+                sys.exit(0)
+    except Exception:
+        time.sleep(0.05)
+sys.exit("FAIL: mock HA did not become ready in time")
+PY
+
+cat > "$TMPDIR_ROOT/sites.json" <<JSON
 {
   "version": 1,
   "default_site": "home",
   "sites": [
     {
       "name": "home",
-      "url": "http://127.0.0.1:19123",
+      "url": "http://127.0.0.1:${MOCK_PORT}",
       "token_env": "HA_HOME_TOKEN",
       "policy": "full_edit",
       "exclude_domains": ["lock"],
@@ -370,7 +387,7 @@ cat > "$TMPDIR_ROOT/sites.json" <<'JSON'
     },
     {
       "name": "cabin",
-      "url": "http://127.0.0.1:19123",
+      "url": "http://127.0.0.1:${MOCK_PORT}",
       "token_env": "HA_HOME_TOKEN",
       "policy": "read_only",
       "exclude_domains": ["lock"],
@@ -378,7 +395,7 @@ cat > "$TMPDIR_ROOT/sites.json" <<'JSON'
     },
     {
       "name": "open",
-      "url": "http://127.0.0.1:19123",
+      "url": "http://127.0.0.1:${MOCK_PORT}",
       "token_env": "HA_HOME_TOKEN",
       "policy": "full_edit",
       "exclude_domains": [],
@@ -386,7 +403,7 @@ cat > "$TMPDIR_ROOT/sites.json" <<'JSON'
     },
     {
       "name": "badauth",
-      "url": "http://127.0.0.1:19123",
+      "url": "http://127.0.0.1:${MOCK_PORT}",
       "token_env": "HA_BAD_TOKEN",
       "policy": "read_only",
       "exclude_domains": [],
@@ -396,7 +413,7 @@ cat > "$TMPDIR_ROOT/sites.json" <<'JSON'
 }
 JSON
 
-# Run RW container on host network (isolated port 18771) so it reaches 127.0.0.1:19123 cleanly.
+# Run RW container on host network with ephemeral loopback port so it reaches mock HA cleanly.
 docker run -d --name "$NAME_RW" \
     --user "$(id -u):$(id -g)" \
     --network host \
@@ -407,16 +424,16 @@ docker run -d --name "$NAME_RW" \
     -v "$TMPDIR_ROOT/data-rw:/data" \
     -v "$TMPDIR_ROOT/sites.json:/config/sites.json:ro" \
     -e HA_MULTI_MODE=rw \
-    -e HA_MULTI_PORT=18771 \
+    -e HA_MULTI_PORT="$RW_PORT" \
     -e HA_MULTI_DATA_DIR=/data \
     -e HA_MULTI_RO_BEARER_TOKEN="$RO_TOK" \
     -e HA_MULTI_RW_BEARER_TOKEN="$RW_TOK" \
     -e HA_HOME_TOKEN="$HA_TOK" \
     -e HA_BAD_TOKEN="deliberately-wrong-token" \
-    -e HA_MULTI_ALLOWED_HOSTS="127.0.0.1,127.0.0.1:18771,localhost,localhost:18771" \
+    -e HA_MULTI_ALLOWED_HOSTS="127.0.0.1,127.0.0.1:${RW_PORT},localhost,localhost:${RW_PORT}" \
     "$IMAGE" >/dev/null
 
-# Also run RO-mode container on port 18772 to prove HA_MULTI_MODE=ro refuses /mcp/rw & writes!
+# Also run RO-mode container on an ephemeral loopback port to prove HA_MULTI_MODE=ro refuses /mcp/rw & writes!
 docker run -d --name "$NAME_RO" \
     --user "$(id -u):$(id -g)" \
     --network host \
@@ -427,13 +444,13 @@ docker run -d --name "$NAME_RO" \
     -v "$TMPDIR_ROOT/data-ro:/data" \
     -v "$TMPDIR_ROOT/sites.json:/config/sites.json:ro" \
     -e HA_MULTI_MODE=ro \
-    -e HA_MULTI_PORT=18772 \
+    -e HA_MULTI_PORT="$RO_PORT" \
     -e HA_MULTI_DATA_DIR=/data \
     -e HA_MULTI_RO_BEARER_TOKEN="$RO_TOK" \
     -e HA_MULTI_RW_BEARER_TOKEN="$RW_TOK" \
     -e HA_HOME_TOKEN="$HA_TOK" \
     -e HA_BAD_TOKEN="deliberately-wrong-token" \
-    -e HA_MULTI_ALLOWED_HOSTS="127.0.0.1,127.0.0.1:18772,localhost,localhost:18772" \
+    -e HA_MULTI_ALLOWED_HOSTS="127.0.0.1,127.0.0.1:${RO_PORT},localhost,localhost:${RO_PORT}" \
     "$IMAGE" >/dev/null
 
 for c in "$NAME_RW" "$NAME_RO"; do
@@ -445,13 +462,14 @@ for c in "$NAME_RW" "$NAME_RO"; do
     if [ "$ok" -ne 1 ]; then docker logs "$c" >&2; exit 1; fi
 done
 
-python3 - "$RO_TOK" "$RW_TOK" "$CANARY" "$TMPDIR_ROOT/data-rw" <<'PY'
+python3 - "$RO_TOK" "$RW_TOK" "$CANARY" "$TMPDIR_ROOT/data-rw" "$MOCK_PORT" "$RW_PORT" "$RO_PORT" <<'PY'
 import json, os, sys, time, urllib.error, urllib.request
 
 ro_tok, rw_tok, canary, data_rw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-RW_BASE = "http://127.0.0.1:18771"
-RO_BASE = "http://127.0.0.1:18772"
-MOCK_BASE = "http://127.0.0.1:19123"
+mock_port, rw_port, ro_port = int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+RW_BASE = f"http://127.0.0.1:{rw_port}"
+RO_BASE = f"http://127.0.0.1:{ro_port}"
+MOCK_BASE = f"http://127.0.0.1:{mock_port}"
 META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}
 
 def rpc(base, path, token, method, params, mcp_name=None):
@@ -556,15 +574,21 @@ assert "lock.front_door" not in json.dumps(env["data"]["refs"]), "Excluded entit
 # Unknown event name in events/poll must be rejected with -32602!
 st_unk_ev, unk_ev_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/poll", {"name": "ha.does_not_exist"}, mcp_name="ha.does_not_exist")
 assert "-32602" in unk_ev_raw, (st_unk_ev, unk_ev_raw)
-# Push a live unavailable transition from mock HA and check SEP-3415 events/list, events/poll, events/subscribe (-32026)
+# Push a live unavailable transition from mock HA and poll until propagated (no blind sleep).
 urllib.request.urlopen(urllib.request.Request(MOCK_BASE + "/__mock/push_state", data=json.dumps({"entity_id": "sensor.living_temp", "state": "unavailable"}).encode(), method="POST"))
-time.sleep(0.2)
 st, ev_list_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/list", {})
 assert st == 200 and "ha.entity_unavailable" in ev_list_raw and "ha.site_connectivity" in ev_list_raw, (st, ev_list_raw)
-st, poll_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/poll", {"name": "ha.entity_unavailable", "maxEvents": 50}, mcp_name="ha.entity_unavailable")
-assert st == 200 and "result" in json.loads(poll_raw), (st, poll_raw)
-poll_obj = json.loads(poll_raw)["result"]
-assert any(e["name"] == "ha.entity_unavailable" for e in poll_obj["events"]), poll_obj
+poll_obj = {}
+poll_raw = ""
+ev_deadline = time.monotonic() + 5.0
+while time.monotonic() < ev_deadline:
+    st, poll_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/poll", {"name": "ha.entity_unavailable", "maxEvents": 50}, mcp_name="ha.entity_unavailable")
+    if st == 200 and "result" in json.loads(poll_raw):
+        poll_obj = json.loads(poll_raw)["result"]
+        if any(e["name"] == "ha.entity_unavailable" for e in poll_obj["events"]):
+            break
+    time.sleep(0.05)
+assert any(e["name"] == "ha.entity_unavailable" for e in poll_obj.get("events", [])), (st, poll_obj)
 assert canary not in poll_raw
 # Stale boot_id cursor must report truncated=True!
 st, stale_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "events/poll", {"name": "ha.entity_unavailable", "cursor": "0000000000000000:5"}, mcp_name="ha.entity_unavailable")

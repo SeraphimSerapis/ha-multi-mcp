@@ -36,6 +36,7 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true
 echo "PASS: trap exited 101 and restart recovered pending intent to outcome_unknown"
 
 echo "=== 3. Start hardened container (read-only, cap-drop=ALL, 512M, nonroot) ==="
+HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 RO_TOK="ro-spike-token-0123456789abcdef"
 RW_TOK="rw-spike-token-fedcba9876543210"
 cat > "$TMPDATA/sites.json" <<'JSON'
@@ -53,7 +54,7 @@ docker run -d --name "$NAME" \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     --memory=512m \
-    -p 127.0.0.1:18765:8765 \
+    -p "127.0.0.1:${HOST_PORT}:8765" \
     -v "$TMPDATA:/data" \
     -v "$TMPDATA/sites.json:/config/sites.json:ro" \
     -e HA_MULTI_MODE=rw \
@@ -61,7 +62,7 @@ docker run -d --name "$NAME" \
     -e HA_MULTI_DATA_DIR=/data \
     -e HA_MULTI_RO_BEARER_TOKEN="$RO_TOK" \
     -e HA_MULTI_RW_BEARER_TOKEN="$RW_TOK" \
-    -e HA_MULTI_ALLOWED_HOSTS="127.0.0.1,127.0.0.1:18765,127.0.0.1:8765,localhost,localhost:18765,ha-multi-mcp,ha-multi-mcp:8765" \
+    -e HA_MULTI_ALLOWED_HOSTS="127.0.0.1,127.0.0.1:${HOST_PORT},127.0.0.1:8765,localhost,localhost:${HOST_PORT},ha-multi-mcp,ha-multi-mcp:8765" \
     "$IMAGE" >/dev/null
 
 # Wait for built-in healthcheck subcommand inside distroless container (no shell/curl).
@@ -81,11 +82,11 @@ fi
 echo "PASS: built-in healthcheck succeeded inside distroless/cc-debian13:nonroot"
 
 echo "=== 4. Verify dual-era MCP (2026-07-28 + 2025-11-25), auth isolation, and RSS ==="
-python3 - "$RO_TOK" "$RW_TOK" <<'PY'
+python3 - "$RO_TOK" "$RW_TOK" "$HOST_PORT" <<'PY'
 import json, sys, time, urllib.request, urllib.error
 
-ro_tok, rw_tok = sys.argv[1], sys.argv[2]
-base = "http://127.0.0.1:18765"
+ro_tok, rw_tok, host_port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+base = f"http://127.0.0.1:{host_port}"
 
 def req(path, method="POST", body=None, headers=None):
     data = json.dumps(body).encode() if body is not None else None

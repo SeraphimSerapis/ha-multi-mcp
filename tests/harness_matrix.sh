@@ -14,6 +14,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+HOST_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 RO_TOK="ro-matrix-token-0123456789abcdef"
 RW_TOK="rw-matrix-token-fedcba9876543210"
 
@@ -33,16 +34,16 @@ docker run -d --name "$NAME" \
     --cap-drop=ALL \
     --security-opt=no-new-privileges:true \
     --memory=512m \
-    -p 127.0.0.1:18766:8765 \
+    -p "127.0.0.1:${HOST_PORT}:8765" \
     -v "$TMPDATA:/data" \
     -v "$TMPDATA/sites.json:/config/sites.json:ro" \
     -e HA_MULTI_MODE=rw \
     -e HA_MULTI_PORT=8765 \
     -e HA_MULTI_DATA_DIR=/data \
-    -e HA_MULTI_SESSION_TTL_SECS=2 \
+    -e HA_MULTI_SESSION_TTL_SECS=1 \
     -e HA_MULTI_RO_BEARER_TOKEN="$RO_TOK" \
     -e HA_MULTI_RW_BEARER_TOKEN="$RW_TOK" \
-    -e HA_MULTI_ALLOWED_HOSTS="127.0.0.1,127.0.0.1:18766,127.0.0.1:8765,localhost,localhost:18766,ha-multi-mcp,ha-multi-mcp:8765" \
+    -e HA_MULTI_ALLOWED_HOSTS="127.0.0.1,127.0.0.1:${HOST_PORT},127.0.0.1:8765,localhost,localhost:${HOST_PORT},ha-multi-mcp,ha-multi-mcp:8765" \
     "$IMAGE" >/dev/null
 
 ready=0
@@ -59,11 +60,11 @@ if [ "$ready" -ne 1 ]; then
     exit 1
 fi
 
-python3 - "$RO_TOK" "$RW_TOK" <<'PY'
+python3 - "$RO_TOK" "$RW_TOK" "$HOST_PORT" <<'PY'
 import concurrent.futures, json, socket, statistics, sys, time, urllib.error, urllib.request
 
-ro_tok, rw_tok = sys.argv[1], sys.argv[2]
-HOST, PORT = "127.0.0.1", 18766
+ro_tok, rw_tok, PORT = sys.argv[1], sys.argv[2], int(sys.argv[3])
+HOST = "127.0.0.1"
 BASE = f"http://{HOST}:{PORT}"
 
 def http_req(path, method="POST", body=None, headers=None):
@@ -212,8 +213,8 @@ assert code == 200 and '"ha_sdk"' in raw and '"ha_read"' in raw and '"name":"ha_
 code, _ = raw_http(
     b"POST /mcp/ro HTTP/1.1\r\n"
     b"Host: evil.example\r\n"
-    b"X-Forwarded-Host: localhost:18766\r\n"
-    b"Authorization: Bearer " + ro_tok.encode() + b"\r\n"
+    + f"X-Forwarded-Host: localhost:{PORT}\r\n".encode()
+    + b"Authorization: Bearer " + ro_tok.encode() + b"\r\n"
     b"Content-Length: 2\r\n\r\n{}"
 )
 assert code == 403, f"expected 403 for disallowed Host, got {code}"
@@ -236,8 +237,8 @@ assert code == 400, f"expected 400 on duplicate Authorization, got {code}"
 code, _ = raw_http(
     b"POST /mcp/ro HTTP/1.1\r\n"
     b"Host: ha-multi-mcp:8765\r\n"
-    b"Host: localhost:18766\r\n"
-    b"Authorization: Bearer " + ro_tok.encode() + b"\r\n"
+    + f"Host: localhost:{PORT}\r\n".encode()
+    + b"Authorization: Bearer " + ro_tok.encode() + b"\r\n"
     b"Content-Length: 2\r\n\r\n{}"
 )
 assert code == 400, f"expected 400 on duplicate Host, got {code}"
@@ -275,7 +276,7 @@ st, _, _, _ = http_req(
     {"Authorization": f"Bearer {rw_tok}", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": "nonexistent-session-id", "MCP-Protocol-Version": "2025-11-25"},
 )
 assert st == 404, f"expected 404 for unknown session, got {st}"
-# Real TTL expiry (HA_MULTI_SESSION_TTL_SECS=2) -> wait 3.5s -> 404
+# Real idle TTL expiry (HA_MULTI_SESSION_TTL_SECS=1, ticker 1s) -> stay idle 2.5s (polling would refresh idle TTL!) -> 404
 st, _, hdrs, _ = http_req(
     "/mcp", "POST",
     {"jsonrpc": "2.0", "id": 42, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "ttl-test", "version": "1"}}},
@@ -283,7 +284,7 @@ st, _, hdrs, _ = http_req(
 )
 ttl_sid = hdrs.get("Mcp-Session-Id") or hdrs.get("mcp-session-id")
 assert st == 200 and ttl_sid
-time.sleep(3.5)
+time.sleep(2.5)
 st, _, _, _ = http_req(
     "/mcp", "POST",
     {"jsonrpc": "2.0", "id": 43, "method": "tools/list", "params": {}},

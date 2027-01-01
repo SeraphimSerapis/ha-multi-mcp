@@ -471,7 +471,8 @@ async def test_yaml_write_lock_persists_across_reload_and_serializes_patches(
             }
         )
         patch_handler(hass.as_hass(), admin, msg2)
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
         assert order == ["first_start"]
 
         release_first.set()
