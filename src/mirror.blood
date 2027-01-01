@@ -950,11 +950,7 @@ pub fn build_site_overview(mirror: SiteMirror) -> std.json.Value {
         }
     }
 
-    let visible_devices: u64 = 0u64
-    let dkeys_ov = mirror.registry.devices.keys()
-    for i in 0..dkeys_ov.len() {
-        if !is_device_excluded(mirror, dkeys_ov[i]) { visible_devices += 1u64 }
-    }
+    let visible_devices = count_visible_devices(mirror)
 
     let out = std.json.object()
     out.push("site", std.json.Value.Str { value: mirror.config.name.clone() })
@@ -1032,11 +1028,7 @@ pub fn site_info_summary(mirror: SiteMirror) -> SiteInfoSummary {
             visible_states += 1u64
         }
     }
-    let visible_devices: u64 = 0u64
-    let dkeys_sum = mirror.registry.devices.keys()
-    for i in 0..dkeys_sum.len() {
-        if !is_device_excluded(mirror, dkeys_sum[i]) { visible_devices += 1u64 }
-    }
+    let visible_devices = count_visible_devices(mirror)
     SiteInfoSummary {
         name: mirror.config.name.clone(),
         url: sanitize_url_for_display(mirror.config.url),
@@ -1100,6 +1092,52 @@ pub fn json_id_str_field(v: std.json.Value, key: str) -> Option<str> {
     if f.as_i64() is .Some(n) { return .Some("${n}") }
     if f.as_u64() is .Some(n) { return .Some("${n}") }
     .None
+}
+
+// Single-pass O(E) map of lowercased, trimmed excluded device IDs.
+// Returns .None when exclusions are configured and mirror is not "ready" (fail closed).
+pub fn excluded_device_ids_map(mirror: SiteMirror) -> Option<std.Map<str, bool>> {
+    if !site_has_exclusions(mirror.config.exclusions) {
+        return .Some(std.Map.new<str, bool>())
+    }
+    if mirror.registry.mirror_status != "ready" {
+        return .None
+    }
+    let out = std.Map.new<str, bool>()
+    let ekeys = mirror.registry.entities.keys()
+    for i in 0..ekeys.len() {
+        let eid = ekeys[i]
+        if !is_entity_excluded(mirror.config.exclusions, eid) { continue }
+        if mirror.registry.entities.get_view_str(eid) is .Some(ent) {
+            if ent.device_id is .Some(did) {
+                let norm = std.text.ascii_lower_str(did.trim())
+                if !norm.is_empty() {
+                    let _ = out.put(move norm, true)
+                }
+            }
+        }
+    }
+    .Some(move out)
+}
+
+// Count visible (non-excluded) devices in O(D + E) instead of O(D * E).
+pub fn count_visible_devices(mirror: SiteMirror) -> u64 {
+    if !site_has_exclusions(mirror.config.exclusions) {
+        return mirror.registry.devices.len()
+    }
+    match excluded_device_ids_map(mirror) {
+        .None => 0u64,
+        .Some(ex_map) => {
+            let visible: u64 = 0u64
+            let dkeys = mirror.registry.devices.keys()
+            for i in 0..dkeys.len() {
+                let norm = std.text.ascii_lower_str(dkeys[i].trim())
+                if !norm.is_empty() && ex_map.contains_str(norm) { continue }
+                visible += 1u64
+            }
+            visible
+        }
+    }
 }
 
 // True when a device owns any excluded entity (or when exclusions exist and mirror is not ready).
@@ -1505,4 +1543,50 @@ test "invariants I1: config_entries fault transitions ignore transient states an
     let err_ev = std.json.Value.parse(r#"[{"type":"updated","entry":{"entry_id":"ce-1","domain":"hue","title":"Hue","state":"setup_error"}}]"#)?
     let f2 = apply_config_entries_subscribe_event(mut reg, ex, err_ev, false)
     assert f2.len() == 1u64 && f2[0].state == "setup_error"
+}
+
+test "resources RES-02: O(D+E) excluded_device_ids_map and count_visible_devices match is_device_excluded parity" {
+    let m = SiteMirror {
+        config: SiteConfig {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            token: "",
+            policy: .FullEdit,
+            exclusions: parse_exclusion_rules("lock", "light.secret_lamp")?,
+        },
+    }
+    let _ = m.registry.devices.put("Dev-Visible", DeviceRecord { id: "Dev-Visible", name: "Visible" })
+    let _ = m.registry.devices.put(" Dev-Lock ", DeviceRecord { id: " Dev-Lock ", name: "Locked" })
+    let _ = m.registry.devices.put("dev-mixed", DeviceRecord { id: "dev-mixed", name: "Mixed" })
+    let _ = m.registry.entities.put("lock.front", EntityRegistryRecord { entity_id: "lock.front", device_id: .Some("dev-lock") })
+    let _ = m.registry.entities.put("light.secret_lamp", EntityRegistryRecord { entity_id: "light.secret_lamp", device_id: .Some(" DEV-MIXED ") })
+    let _ = m.registry.entities.put("light.ok", EntityRegistryRecord { entity_id: "light.ok", device_id: .Some("dev-visible") })
+
+    // Unready mirror with exclusions must fail closed (0 visible devices, map is .None).
+    assert excluded_device_ids_map(m).is_none()
+    assert count_visible_devices(m) == 0u64
+
+    // Ready mirror matches is_device_excluded on every device (case- and whitespace-insensitive).
+    m.registry.mirror_status = "ready"
+    let ex_map = excluded_device_ids_map(m) ?? fail std.NotFound {}
+    let dkeys = m.registry.devices.keys()
+    let expected_vis: u64 = 0u64
+    for i in 0..dkeys.len() {
+        let did = dkeys[i]
+        let slow = is_device_excluded(m, did)
+        let norm = std.text.ascii_lower_str(did.trim())
+        let fast = !norm.is_empty() && ex_map.contains_str(norm)
+        assert fast == slow
+        if !slow { expected_vis += 1u64 }
+    }
+    assert expected_vis == 1u64
+    assert count_visible_devices(m) == 1u64
+
+    // Site without exclusions takes O(1) fast path even while unready.
+    let open_m = SiteMirror {
+        config: SiteConfig { name: "open", url: "http://192.0.2.11:8123", token: "", policy: .FullEdit, exclusions: SiteExclusionRules {} },
+    }
+    let _ = open_m.registry.devices.put("d1", DeviceRecord { id: "d1", name: "D1" })
+    let _ = open_m.registry.devices.put("d2", DeviceRecord { id: "d2", name: "D2" })
+    assert count_visible_devices(open_m) == 2u64
 }

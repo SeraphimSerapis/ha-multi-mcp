@@ -25,6 +25,7 @@ pub struct EventBus {
     pub boot_id: str
     pub next_seq: u64 = 1u64
     pub evicted_before_seq: u64 = 0u64
+    pub head: u64 = 0u64
     pub events: Vec<StoredEvent> = []
 }
 
@@ -77,24 +78,7 @@ pub fn push_bus_event(mut bus: EventBus, ev: EventEmit) -> StoredEvent {
         cursor: "${bus.boot_id}:${seq}",
         data_json: safe_data.encode(),
     }
-    if bus.events.len() >= MAX_BUFFERED_EVENTS {
-        let trimmed: Vec<StoredEvent> = []
-        bus.evicted_before_seq = bus.events[0].seq
-        for i in 1..bus.events.len() {
-            trimmed.push(StoredEvent {
-                seq: bus.events[i].seq,
-                event_id: bus.events[i].event_id.clone(),
-                name: bus.events[i].name.clone(),
-                site: bus.events[i].site.clone(),
-                domain: bus.events[i].domain.clone(),
-                timestamp: bus.events[i].timestamp.clone(),
-                cursor: bus.events[i].cursor.clone(),
-                data_json: bus.events[i].data_json.clone(),
-            })
-        }
-        bus.events = move trimmed
-    }
-    bus.events.push(StoredEvent {
+    let stored = StoredEvent {
         seq: rec.seq,
         event_id: rec.event_id.clone(),
         name: rec.name.clone(),
@@ -103,7 +87,16 @@ pub fn push_bus_event(mut bus: EventBus, ev: EventEmit) -> StoredEvent {
         timestamp: rec.timestamp.clone(),
         cursor: rec.cursor.clone(),
         data_json: rec.data_json.clone(),
-    })
+    }
+    if bus.events.len() >= MAX_BUFFERED_EVENTS {
+        let cap = bus.events.len()
+        let slot = bus.head % cap
+        bus.evicted_before_seq = bus.events[slot].seq
+        bus.events[slot] = move stored
+        bus.head = (slot + 1u64) % cap
+    } else {
+        bus.events.push(move stored)
+    }
     move rec
 }
 
@@ -231,8 +224,9 @@ pub fn poll_bus_events(bus: EventBus, args: PollFilterArgs) -> mcp.events.PollRe
     let has_more = false
     let last_cursor = current_bus_cursor(bus)
 
-    for i in 0..bus.events.len() {
-        let ev = bus.events[i]
+    let n = bus.events.len()
+    for i in 0..n {
+        let ev = bus.events[(bus.head + i) % n]
         if ev.seq <= min_seq { continue }
         if !args.event_name.is_empty() && args.event_name != "*" && ev.name != args.event_name { continue }
         if !site_f.is_empty() && site_f != "all" && ev.site != site_f { continue }
@@ -341,4 +335,51 @@ test "SEP-3415 event bus handles catalog, boot_id:seq cursors, restart truncatio
     assert compute_stream_active_cursor(bus, .Some("deadbeef00000000:42"), true) == .Some("${bus.boot_id}:0")
     bus.evicted_before_seq = 10u64
     assert compute_stream_active_cursor(bus, .Some("${bus.boot_id}:5"), true) == .Some("${bus.boot_id}:10")
+}
+
+test "resources RES-01: O(1) circular ring buffer preserves wrap-around ordering and eviction boundaries" {
+    let bus = new_event_bus([0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8])
+    let total: u64 = 1_100u64
+    for i in 0..total {
+        let data = std.json.Value.parse("{\"idx\":${i}}")?
+        let _ = push_bus_event(mut bus, EventEmit {
+            name: "ha.entity_unavailable",
+            site: "home",
+            domain: "sensor",
+            timestamp: "2027-01-01T00:00:00Z",
+            data: move data,
+        })
+    }
+    assert bus.events.len() == MAX_BUFFERED_EVENTS
+    assert bus.evicted_before_seq == 76u64
+
+    // Boundary cursor equal to evicted_before_seq (76) is NOT truncated and resumes at seq 77.
+    let p_ok = poll_bus_events(bus, PollFilterArgs {
+        event_name: "ha.entity_unavailable",
+        cursor: .Some("${bus.boot_id}:76"),
+        max_events: 100u64,
+    })
+    assert !p_ok.truncated && p_ok.has_more && p_ok.events.len() == 100u64
+    assert p_ok.events[0].cursor == .Some("${bus.boot_id}:77")
+    assert p_ok.events[99].cursor == .Some("${bus.boot_id}:176")
+
+    // Cursor strictly below evicted_before_seq (75) MUST signal truncated=true and resume at seq 77.
+    let p_tr = poll_bus_events(bus, PollFilterArgs {
+        event_name: "ha.entity_unavailable",
+        cursor: .Some("${bus.boot_id}:75"),
+        max_events: 5u64,
+    })
+    assert p_tr.truncated && p_tr.events.len() == 5u64
+    assert p_tr.events[0].cursor == .Some("${bus.boot_id}:77")
+    assert p_tr.events[4].cursor == .Some("${bus.boot_id}:81")
+
+    // Tail cursor (1098) returns last 2 events (1099, 1100) in exact order across wrap boundary.
+    let p_tail = poll_bus_events(bus, PollFilterArgs {
+        event_name: "ha.entity_unavailable",
+        cursor: .Some("${bus.boot_id}:1098"),
+        max_events: 10u64,
+    })
+    assert !p_tail.truncated && !p_tail.has_more && p_tail.events.len() == 2u64
+    assert p_tail.events[0].cursor == .Some("${bus.boot_id}:1099")
+    assert p_tail.events[1].cursor == .Some("${bus.boot_id}:1100")
 }

@@ -508,20 +508,23 @@ priv fn dispatch_read_op(
                         }
                     }
                 } else if op == "devices" {
-                    let keys = m.registry.devices.keys()
-                    for i in 0..keys.len() {
-                        if chunk.len() >= rem { break }
-                        if m.registry.devices.get_view_str(keys[i]) is .Some(d) {
-                            if is_device_excluded(m, d.id) { continue }
-                            if !area_f.is_empty() && std.text.ascii_lower_str(d.area_id.clone() ?? "") != area_f { continue }
-                            let row = std.json.object()
-                            row.push("site", std.json.Value.Str { value: m.config.name.clone() })
-                            row.push("id", std.json.Value.Str { value: d.id.clone() })
-                            row.push("name", std.json.Value.Str { value: d.name.clone() })
-                            if d.area_id is .Some(aid) { row.push("area_id", std.json.Value.Str { value: aid.clone() }) }
-                            if d.manufacturer is .Some(mf) { row.push("manufacturer", std.json.Value.Str { value: mf.clone() }) }
-                            if d.model is .Some(md) { row.push("model", std.json.Value.Str { value: md.clone() }) }
-                            chunk.push(row.finish())
+                    if excluded_device_ids_map(m) is .Some(ex_map) {
+                        let keys = m.registry.devices.keys()
+                        for i in 0..keys.len() {
+                            if chunk.len() >= rem { break }
+                            if m.registry.devices.get_view_str(keys[i]) is .Some(d) {
+                                let d_norm = std.text.ascii_lower_str(d.id.trim())
+                                if !d_norm.is_empty() && ex_map.contains_str(d_norm) { continue }
+                                if !area_f.is_empty() && std.text.ascii_lower_str(d.area_id.clone() ?? "") != area_f { continue }
+                                let row = std.json.object()
+                                row.push("site", std.json.Value.Str { value: m.config.name.clone() })
+                                row.push("id", std.json.Value.Str { value: d.id.clone() })
+                                row.push("name", std.json.Value.Str { value: d.name.clone() })
+                                if d.area_id is .Some(aid) { row.push("area_id", std.json.Value.Str { value: aid.clone() }) }
+                                if d.manufacturer is .Some(mf) { row.push("manufacturer", std.json.Value.Str { value: mf.clone() }) }
+                                if d.model is .Some(md) { row.push("model", std.json.Value.Str { value: md.clone() }) }
+                                chunk.push(row.finish())
+                            }
                         }
                     }
                 } else {
