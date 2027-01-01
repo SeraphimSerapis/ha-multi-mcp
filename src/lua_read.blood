@@ -263,7 +263,11 @@ priv fn select_site_indices_pool(
             fail lua.Error.host("Unknown site '${os}'. Query ha_sdk 'sites' for configured sites.")
         }
     }
-    let target = requested ?? (default_site ?? "all")
+    let fallback = match outer_scope {
+        .Some(os) => if std.text.ascii_lower_str(os.trim()) == "all" { "all" } else { default_site ?? "all" },
+        .None => default_site ?? "all",
+    }
+    let target = requested ?? fallback
     let lower = std.text.ascii_lower_str(target.trim())
     if lower.is_empty() || lower == "all" {
         let out: Vec<u64> = []
@@ -1125,6 +1129,36 @@ test "ha_read Lua engine queries multi-site pool, enforces outer site ceiling, c
             },
         )
         assert !env_scope.ok && (env_scope.error ?? fail std.NotFound {}).code == "LUA_ERROR"
+
+        // Explicit outer_site="all" MUST fan out across all sites even when default_site is set!
+        let env_all = execute_ha_read_lua(
+            pool,
+            bus,
+            ReadExecRequest {
+                outer_site: .Some("all"),
+                default_site: .Some("home"),
+                code: "return ha.overview()",
+                sip_seed: [10u8; 16],
+            },
+        )
+        assert env_all.ok
+        let all_enc = env_all.data.encode()
+        assert all_enc.contains("\"home\"") && all_enc.contains("\"cabin\"")
+
+        // Omitted outer_site MUST still fall back to default_site ("home").
+        let env_def = execute_ha_read_lua(
+            pool,
+            bus,
+            ReadExecRequest {
+                outer_site: .None,
+                default_site: .Some("home"),
+                code: "return ha.overview()",
+                sip_seed: [11u8; 16],
+            },
+        )
+        assert env_def.ok
+        let def_enc = env_def.data.encode()
+        assert def_enc.contains("\"site\":\"home\"") && !def_enc.contains("\"cabin\"")
 
         // Host call budget MUST escape pcall and return LUA_LIMIT_EXCEEDED!
         let env_lim = execute_ha_read_lua(
