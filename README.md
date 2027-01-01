@@ -1,13 +1,13 @@
 # ha-multi-mcp
 
-A multi-site Home Assistant Code Mode MCP server written in [Blood](https://blood-lang.org/), paired with an optional Home Assistant `2026.12+` companion custom component (`ha_multi_bridge`).
+A multi-site Home Assistant Code Mode MCP server written in [Blood](https://blood-lang.org/) (`v0.0.30`), paired with an optional Home Assistant `2026.12+` companion custom component (`ha_multi_bridge`).
 
 ## Highlights
 
 * **Compact Code Mode catalog:** Exposes 4 tools (`ha_sdk`, `ha_read`, `ha_control`, `ha_edit`) with a ~1.6 KB read-only schema instead of dozens of flat tools.
 * **Multi-site live WebSocket mirrors:** Connects to 1 to 16 Home Assistant instances over `http://` or `https://` from a mounted read-only `/config/sites.json`, maintaining per-site in-memory entity, device, area, floor, label, config-entry, and live state mirrors. HTTPS connections use Blood's pure-Blood zero-FFI `tls.Unaudited` TLS 1.3 stack verifying against `/etc/ssl/certs/ca-certificates.crt` (bind-mount a custom CA bundle there for private homelab CAs). `tls.Unaudited` is pre-alpha and unaudited: treat it as zero-FFI defense-in-depth for private LAN, VPN, or Tailscale links, not for hostile public internet exposure.
 * **Dual-era MCP HTTP + SEP-3415 Events:** Supports both modern stateless `2026-07-28` and legacy sessionful `2025-11-25` MCP HTTP clients (Claude Code, Codex, Antigravity, Pi Agent, LiteLLM, Executor) plus `events/list`, `events/poll`, and `events/stream` with restart-safe `boot_id:seq` cursors.
-* **Defense-in-depth safety:** Fail-closed `HA_MULTI_MODE=ro|rw`, split `/mcp/ro` and `/mcp/rw` bearer routes with constant-time SHA-256 auth, per-site policies (`read_only`, `safe_control`, `full_edit`), entity/domain exclusions, service denylists, `fsync` mutation journaling, lossless JSON Pointer patching with `if_revision` + `expected` checks and atomic backups, unified secret redaction, and a zero-FFI `distroless/cc-debian13:nonroot` container image (~32.7 MB).
+* **Defense-in-depth safety:** Fail-closed `HA_MULTI_MODE=ro|rw`, split `/mcp/ro` and `/mcp/rw` bearer routes with constant-time SHA-256 auth, per-site policies (`read_only`, `safe_control`, `full_edit`), entity/domain exclusions, service denylists, `fsync` mutation journaling, lossless JSON Pointer patching with `if_revision` + `expected` checks and atomic backups, unified secret redaction, and a zero-FFI `distroless/cc-debian13:nonroot` container image (~32.6 MB). See [docs/state-machines.md](docs/state-machines.md) for the audited state-machine invariants and transition tables.
 
 ## Quick start
 

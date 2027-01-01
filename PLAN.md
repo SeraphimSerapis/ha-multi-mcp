@@ -1,4 +1,4 @@
-# Plan: `ha-multi-mcp` (Multi-site Home Assistant Code Mode MCP in Blood `v0.0.28`)
+# Plan: `ha-multi-mcp` (Multi-site Home Assistant Code Mode MCP in Blood `v0.0.30`)
 
 - [x] **0. Benchmark freeze and Blood `v0.0.28` container spike (kill-or-continue gate):**
       Freeze 10-task `ha-mcp` benchmark suite + LAN baseline; prove Blood `v0.0.28` builds cleanly on Debian 13 -> `distroless/cc-debian13:nonroot`, passes `Poll` + `WorkerPool`, 6 MB / 10k-entity WS frame decode, `ErrorKind.Limit` uncatchable by `pcall`, and trap exit-101 `fsync` journal recovery.
@@ -11,7 +11,7 @@
 - [x] **4. Scoped device control (`ha_control`, Task 7 gate):**
       Lua-proposes / host-executes, outer `site` + `operation_id`, expanded targets, durable `fsync` journal, pre-registered WS waiter, bounded idempotent batches.
 - [x] **5. Automations and scripts editor (`ha_edit`, Task 8 gate):**
-      Lossless host handles, 0-based JSON Pointer patches with prior-read `if_revision` + expected old values, `[REDACTED]` guard, pre-edit validator, per-object atomic backups, config + reload verification.
+      0-based JSON Pointer patches with prior-read `if_revision` + expected old values, `[REDACTED]` guard, pre-edit validator, per-object atomic backups, config + reload verification.
 - [x] **6. Editing expansion and allowlisted Core `supervisor/api` (Tasks 9 and 10 gate):**
       Dashboards, storage + allowlisted config-flow helpers, scenes, registries, calendars, to-dos, energy, and allowlisted `supervisor/api` add-on JSON ops.
 - [x] **7. Companion HA 2026.12 custom component (`ha_multi_bridge`):**
