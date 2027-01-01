@@ -376,6 +376,13 @@ Each live WebSocket call (`ha_ws_call`) opens a dedicated Home Assistant WebSock
 * **Sustained concurrency (`HA_MULTI_MAX_IN_FLIGHT=16`):** 16 workers executing 2,000 mixed `ha.find`/`ha.overview` requests sustained `3,983 req/s` (`0` errors, `ha_read` p50 `3.67 ms`, p99 `9.57 ms`, concurrent `/healthz` `n=136` p50 `0.63 ms`, p99 `5.81 ms`) with zero `VmHWM` growth. Overload `503` backpressure above 16 in-flight requests was not exercised against the live instance.
 * **Schema size vs end-to-end tokens:** `tools/list` (`json.dumps(tools)`) is `1,478 B` (~369 tokens) on `/mcp/ro` (2 tools) and `3,160 B` (~790 tokens) on `/mcp` (4 tools), plus on-demand `ha_sdk` docs (`552` to `4,248 B`). Token estimates use `chars / 4` (actual BPE counts on JSON and code can be 15 to 35% higher). End-to-end multi-turn LLM task accuracy and full-conversation token benchmarks ([benchmarks/suite.md](benchmarks/suite.md)) have not yet been run.
 
+### Why Blood, and what comes from the architecture
+
+Separating the language choice from the caching and tool design keeps the numbers honest:
+
+* **What Blood provides.** Blood (`v0.0.30`) compiles the dual-era MCP HTTP server, SEP-3415 event bus, WebSocket mirror client, and budgeted Lua VM into one `4.9 MB` native zero-FFI binary linked only to `libc.so.6` and `libm.so.6` inside a `32.6 MB` distroless container. Without a Python or Node runtime or GC pauses, baseline idle memory is `1.6 MiB` cgroup (`6.8 MiB` `VmRSS`), container boot takes `248 ms` median, and 16 concurrent workers sustain `3,983 req/s` with flat `60.9 MiB` `VmHWM`. Nearly all of the `55.1 MiB` live footprint goes to storing your Home Assistant mirrors rather than runtime overhead. The tradeoff is maturity: Blood is pre-alpha (`v0.0.30`) and its TLS 1.3 stack (`tls.Unaudited`) has not been independently audited.
+* **What the architecture provides.** Sub-millisecond reads (`0.5` to `1.8 ms`) come from querying an in-RAM WebSocket mirror instead of making live HA round trips, trading about `53.5 MiB` of RAM for zero network hops per read. That tradeoff pays off most over site-to-site VPN links, where a live WebSocket call takes `94` to `104 ms`. The compact upfront schema (`1.5` to `3.2 KB` vs `392 KB`) comes from Code Mode (2 to 4 tools plus on-demand `ha_sdk` docs) rather than the implementation language.
+
 ### Choosing between `ha-multi-mcp` and `homeassistant-ai/ha-mcp`
 
 Both `ha-multi-mcp` and [homeassistant-ai/ha-mcp](https://github.com/homeassistant-ai/ha-mcp) solve Home Assistant MCP integration well with different architectural tradeoffs:
@@ -387,6 +394,13 @@ Both `ha-multi-mcp` and [homeassistant-ai/ha-mcp](https://github.com/homeassista
 | **Multi-site and scale** | Native multi-site (`1` to `16` instances) with in-RAM mirrors; fast cross-site queries even over high-RTT VPN links (trades ~53 MiB RAM for ~7.8k entities) | Single-instance direct HA queries with no persistent entity mirror RAM overhead |
 | **Maturity and ecosystem** | Early v0.1 in pre-alpha Blood (`v0.0.30`), `linux/amd64` + `linux/arm64` containers, self-hosted HTTP behind your own TLS/proxy | Mature, widely adopted Python project with broad Home Assistant community support and add-on/OAuth/cloud-friendly options |
 | **When to choose it** | Multiple HA sites, large entity registries (5k+), clients without deferred tool loading, or strict RO/RW split and blast-radius controls | Single HA instance, quick plug-and-play setup, smaller models, per-tool approval prompts, or preferring a battle-tested Python ecosystem |
+
+### Related work: `ha-blood-mcp`
+
+This project was inspired by [msmps/ha-blood-mcp](https://github.com/msmps/ha-blood-mcp) ([ha.userzero.dev](https://ha.userzero.dev/)). The two projects target different setups:
+
+* **`ha-blood-mcp`** installs as a single-home Home Assistant OS Supervisor app with a built-in web approval panel and no custom component. Pick it if you want one-click HAOS installation with interactive human approvals on a single home.
+* **`ha-multi-mcp`** runs as a standalone Docker container connecting 1 to 16 Home Assistant instances behind one MCP endpoint, adding cross-site in-RAM mirrors, split `/mcp/ro` and `/mcp/rw` bearer routes, `fsync` mutation journaling, full-document post-write verification, SEP-3415 events, and an optional `ha_multi_bridge` companion for redacted YAML and Supervisor logs.
 
 ---
 
