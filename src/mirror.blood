@@ -1169,7 +1169,11 @@ pub fn expand_group_members(
         },
         .None => false,
     }
-    if is_group_dom && !has_member_list {
+    let is_platform_group = match mirror.registry.entities.get_view_str(lower) {
+        .Some(ent) => std.text.ascii_lower_str(ent.platform.trim()) == "group",
+        .None => false,
+    }
+    if (is_group_dom || is_platform_group) && !has_member_list {
         if site_has_exclusions(mirror.config.exclusions) || mirror.registry.mirror_status != "ready" {
             return .Err("Cannot verify members of group '${lower}' from current mirror snapshot.")
         }
@@ -1177,6 +1181,9 @@ pub fn expand_group_members(
         return .Ok(())
     }
     if !has_member_list {
+        if mirror.registry.mirror_status != "ready" && site_has_exclusions(mirror.config.exclusions) {
+            return .Err("Cannot verify group membership of '${lower}' while mirror is '${mirror.registry.mirror_status}'.")
+        }
         if !vec_contains_str(out.view_of(), lower) { out.push(move lower) }
         return .Ok(())
     }
@@ -1282,10 +1289,7 @@ pub fn is_helper_id_excluded(mirror: SiteMirror, htype: str, hid: str) -> bool {
     false
 }
 
-// Check whether an existing config object (`automation`, `script`, `scene`, `group`) is excluded by domain,
-// by raw/hyphen-normalized candidate id, by reverse-mapping mirrored `attributes.id` (string OR integer)
-// or entity registry `unique_id`, OR fail-closed when mirror is unready / unmapped under entity exclusions.
-pub fn is_config_object_excluded(mirror: SiteMirror, kind: str, raw_id: str) -> bool {
+priv fn check_config_object_exclusion(mirror: SiteMirror, kind: str, raw_id: str, fail_closed_unmapped: bool) -> bool {
     let k = std.text.ascii_lower_str(kind.trim())
     if is_domain_excluded(mirror.config.exclusions, k) {
         return true
@@ -1294,7 +1298,7 @@ pub fn is_config_object_excluded(mirror: SiteMirror, kind: str, raw_id: str) -> 
         return true
     }
     let trimmed = std.text.ascii_lower_str(raw_id.trim())
-    if trimmed.is_empty() { return false }
+    if trimmed.is_empty() { return !fail_closed_unmapped }
     let direct_eid = if trimmed.starts_with("${k}.") { trimmed.clone() } else { "${k}.${trimmed}" }
     let norm_id = std.text.replace(trimmed, "-", "_")
     let norm_eid = if norm_id.starts_with("${k}.") { norm_id.clone() } else { "${k}.${norm_id}" }
@@ -1354,10 +1358,23 @@ pub fn is_config_object_excluded(mirror: SiteMirror, kind: str, raw_id: str) -> 
     }
 
     // Fail closed if this kind has entity/prefix exclusions and the config ID could not be mapped!
-    if !resolved_known && kind_has_entity_exclusions(mirror.config.exclusions, k) {
+    if fail_closed_unmapped && !resolved_known && kind_has_entity_exclusions(mirror.config.exclusions, k) {
         return true
     }
     false
+}
+
+// Check whether a config object id is excluded directly or via any live/registry reverse mapping,
+// without failing closed on genuinely deleted/unmapped IDs (used when restore passes allow_missing=true).
+pub fn is_existing_config_object_excluded_if_mapped(mirror: SiteMirror, kind: str, raw_id: str) -> bool {
+    check_config_object_exclusion(mirror, kind, raw_id, false)
+}
+
+// Check whether an existing config object (`automation`, `script`, `scene`, `group`) is excluded by domain,
+// by raw/hyphen-normalized candidate id, by reverse-mapping mirrored `attributes.id` (string OR integer)
+// or entity registry `unique_id`, OR fail-closed when mirror is unready / unmapped under entity exclusions.
+pub fn is_config_object_excluded(mirror: SiteMirror, kind: str, raw_id: str) -> bool {
+    check_config_object_exclusion(mirror, kind, raw_id, true)
 }
 
 test "mirror is_config_object_excluded catches numeric attributes.id, renamed scripts via unique_id, and fail-closed states" {

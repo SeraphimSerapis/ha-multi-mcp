@@ -159,6 +159,21 @@ priv fn strip_target_keys_from_service_data(data_json_raw: str) -> str {
     }
 }
 
+priv fn sort_strings_asc(mut items: Vec<str>) {
+    let n = items.len()
+    for i in 0..n {
+        let best = i
+        for j in (i + 1u64)..n {
+            if items[j] < items[best] { best = j }
+        }
+        if best != i {
+            let tmp = items[i].clone()
+            items[i] = items[best].clone()
+            items[best] = move tmp
+        }
+    }
+}
+
 // Expand explicit entity_ids, areas, floors, labels, and devices against the site's mirror.
 // Returns .Err if domain is excluded, ANY referenced entity is invalid/excluded, selector matches 0, or cap exceeded.
 pub fn expand_control_targets(
@@ -253,6 +268,7 @@ pub fn expand_control_targets(
     if out.len() > MAX_EXPANDED_TARGETS {
         return .Err("Expanded target count exceeds safety cap of ${MAX_EXPANDED_TARGETS} entities.")
     }
+    sort_strings_asc(mut out)
     .Ok(move out)
 }
 
@@ -914,6 +930,7 @@ test "control plan expands area targets, blocks excluded/denied services, and ca
             exclusions: parse_exclusion_rules("lock", "light.secret_lamp")?,
         },
     }
+    m.registry.mirror_status = "ready"
     apply_areas_json(mut m.registry, std.json.Value.parse(r#"[{"area_id":"kitchen","name":"Kitchen"}]"#)?)
     apply_entities_json(mut m.registry, std.json.Value.parse(
         r#"[
@@ -945,4 +962,34 @@ test "control plan expands area targets, blocks excluded/denied services, and ca
         PlannedControlCall { domain: "hassio", service: "addon_restart", entity_ids: [] },
     ]
     assert validate_control_plan(denied) is .Err(_)
+}
+
+test "invariants I2: unready mirror fails closed on platform groups and selector targets stay sorted" {
+    let m = SiteMirror {
+        config: SiteConfig {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            token: "",
+            policy: .SafeControl,
+            exclusions: parse_exclusion_rules("lock", "light.secret_lamp")?,
+        },
+    }
+    // Unready mirror ("standby") MUST fail closed on platform group light.all_lights!
+    let unready_members: Vec<str> = []
+    assert expand_group_members(m, "light.all_lights", mut unready_members) is .Err(_)
+
+    m.registry.mirror_status = "ready"
+    apply_areas_json(mut m.registry, std.json.Value.parse(r#"[{"area_id":"kitchen","name":"Kitchen"}]"#)?)
+    apply_entities_json(mut m.registry, std.json.Value.parse(
+        r#"[
+            {"entity_id":"light.z_lamp","name":"Z Lamp","area_id":"kitchen","platform":"hue"},
+            {"entity_id":"light.a_lamp","name":"A Lamp","area_id":"kitchen","platform":"hue"},
+            {"entity_id":"light.m_lamp","name":"M Lamp","area_id":"kitchen","platform":"hue"}
+        ]"#
+    )?)
+    rebuild_search_index(mut m)
+    match expand_control_targets(m, "light", [], ["kitchen"], [], [], []) {
+        .Ok(v) => assert v == ["light.a_lamp", "light.m_lamp", "light.z_lamp"],
+        .Err(_) => assert false,
+    }
 }

@@ -467,11 +467,14 @@ priv fn restore_rest_config_object(
     if !allow_missing && if_rev.is_none() {
         return .Err("${kind}s.restore requires 'if_revision' of the current object (or explicit allow_missing=true for a deleted object).")
     }
-    if is_new_config_object_excluded(mirror, kind, raw_id) {
+    if is_existing_config_object_excluded_if_mapped(mirror, kind, raw_id) {
         return .Err("${kind} '${raw_id}' not found on site '${mirror.config.name}'.")
     }
     let id = resolve_config_id_from_mirror(mirror, kind, raw_id)
     if !is_safe_config_id(id) { return .Err("Invalid ${kind} id '${id}'") }
+    if is_existing_config_object_excluded_if_mapped(mirror, kind, id) {
+        return .Err("${kind} '${id}' not found on site '${mirror.config.name}'.")
+    }
     if !allow_missing && is_config_object_excluded(mirror, kind, id) {
         return .Err("${kind} '${id}' not found on site '${mirror.config.name}'.")
     }
@@ -484,6 +487,9 @@ priv fn restore_rest_config_object(
     let pre_backup_id: Option<str> = .None
     let exists_now = ha_rest_config_exists(ep, "${api_prefix}/${id}")?
     if exists_now {
+        if is_config_object_excluded(mirror, kind, id) {
+            return .Err("${kind} '${id}' not found on site '${mirror.config.name}'.")
+        }
         let want_rev = if_rev ?? return .Err("REVISION_CONFLICT: ${kind} '${id}' currently exists; pass its current 'if_revision' instead of allow_missing=true.")
         let live_txt = ha_rest_get(ep, "${api_prefix}/${id}", 2_097_152u64)?
         let live_doc = std.json.Value.parse(live_txt) ?? return .Err("Malformed live ${kind} config")
@@ -584,6 +590,64 @@ priv fn patch_dashboard_object(
     out.push("new_revision", std.json.Value.Str { value: move new_rev })
     out.push("backup_id", std.json.Value.Str { value: move backup_id })
     .Ok(out.finish())
+}
+
+priv fn slugify_ha_name(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let prev_us = true
+    for i in 0..lower.len() {
+        let b = std.text.byte(lower, i)
+        let is_alnum = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if is_alnum {
+            out.push_byte(b)
+            prev_us = false
+        } else if !prev_us {
+            out.push_byte(95u8)
+            prev_us = true
+        }
+    }
+    let res = out.into_str_lossy()
+    if res.ends_with("_") { res[0..(res.len() - 1u64)].clone() } else { move res }
+}
+
+// Enforce exclusion rules before starting a config-flow helper creation (checks htype,
+// unready mirror, menu_option target domain, and config.name slug).
+pub fn validate_config_flow_helper_exclusions(
+    mirror: SiteMirror,
+    htype: str,
+    menu_opt: Option<str>,
+    clean_data: std.json.Value,
+) -> Result<(), str> {
+    let norm_htype = std.text.ascii_lower_str(htype.trim())
+    if is_domain_excluded(mirror.config.exclusions, norm_htype) {
+        return .Err("Helper domain '${norm_htype}' is excluded on site '${mirror.config.name}'.")
+    }
+    if site_has_exclusions(mirror.config.exclusions) && mirror.registry.mirror_status != "ready" {
+        return .Err("Cannot verify helper exclusions while mirror is '${mirror.registry.mirror_status}'.")
+    }
+    let target_dom = norm_htype.clone()
+    if menu_opt is .Some(mo) {
+        let norm_mo = std.text.ascii_lower_str(mo.trim())
+        if !norm_mo.is_empty() {
+            if is_domain_excluded(mirror.config.exclusions, norm_mo) {
+                return .Err("Helper target domain '${norm_mo}' is excluded on site '${mirror.config.name}'.")
+            }
+            if norm_htype == "group" || norm_htype == "template" {
+                target_dom = move norm_mo
+            }
+        }
+    }
+    if json_str_field(clean_data, "name") is .Some(nm) {
+        let slug = slugify_ha_name(nm)
+        if !slug.is_empty() && is_new_config_object_excluded(mirror, target_dom, slug) {
+            return .Err("Helper '${target_dom}.${slug}' is excluded on site '${mirror.config.name}'.")
+        }
+        if is_new_config_object_excluded(mirror, target_dom, nm) {
+            return .Err("Helper '${target_dom}.${nm}' is excluded on site '${mirror.config.name}'.")
+        }
+    }
+    .Ok(())
 }
 
 // Dispatch one structured edit action requested by Lua inside `ha_edit`.
@@ -749,6 +813,7 @@ pub fn dispatch_edit_op(
             if (htype == "template" || htype == "group") && menu_opt.is_none() {
                 return .Err("Config-flow helper '${htype}' opens a menu step in HA; pass 'menu_option' (e.g. 'sensor', 'binary_sensor', 'light') alongside 'config'.")
             }
+            validate_config_flow_helper_exclusions(mirror, htype, menu_opt, clean_data)?
             let flow_init = ha_rest_post(ep, "/api/config/config_entries/flow", "{\"handler\":${std.json.encode(htype)}}", 131_072u64)?
             let flow_doc = std.json.Value.parse(flow_init) ?? return .Err("Malformed config flow response")
             let flow_id = json_str_field(flow_doc, "flow_id") ?? return .Err("Config flow did not return flow_id")
@@ -1215,4 +1280,39 @@ test "ha_edit enforces add-on slug and helper domain allowlists" {
     assert is_config_flow_helper_domain("template")
     assert is_config_flow_helper_domain("utility_meter")
     assert !is_config_flow_helper_domain("hassio")
+}
+
+test "invariants I2: restore allow_missing reverse-maps exclusions and config-flow helpers enforce menu_option and name exclusions" {
+    let m = SiteMirror {
+        config: SiteConfig {
+            name: "home",
+            url: "http://192.0.2.10:8123",
+            token: "",
+            policy: .FullEdit,
+            exclusions: parse_exclusion_rules("lock", "automation.secret_alarm,light.secret_group")?,
+        },
+    }
+    let cfg_ok = std.json.Value.parse(r#"{"name":"Kitchen Lights"}"#)?
+    // Unready mirror must fail closed before opening a config flow!
+    assert validate_config_flow_helper_exclusions(m, "group", .Some("light"), cfg_ok) is .Err(_)
+
+    m.registry.mirror_status = "ready"
+    // Excluded menu_option domain ("lock") must be blocked!
+    assert validate_config_flow_helper_exclusions(m, "group", .Some("lock"), cfg_ok) is .Err(_)
+    // Excluded generated name slug ("Secret Group" -> light.secret_group) must be blocked!
+    let cfg_ex = std.json.Value.parse(r#"{"name":"Secret Group"}"#)?
+    assert validate_config_flow_helper_exclusions(m, "group", .Some("light"), cfg_ex) is .Err(_)
+    // Allowed helper passes!
+    assert validate_config_flow_helper_exclusions(m, "group", .Some("light"), cfg_ok) is .Ok(())
+
+    // CAND-05: mapped numeric automation id must be blocked even under allow_missing=true!
+    let attrs_num = std.json.Value.parse(r#"{"id":1700001234567,"friendly_name":"Secret Alarm"}"#)?
+    let _ = m.live.states.put("automation.secret_alarm", StateRecord {
+        entity_id: "automation.secret_alarm",
+        state: "on",
+        attributes_redacted: move attrs_num,
+    })
+    assert is_existing_config_object_excluded_if_mapped(m, "automation", "1700001234567")
+    // Genuinely deleted/unmapped non-excluded id is allowed under allow_missing=true!
+    assert !is_existing_config_object_excluded_if_mapped(m, "automation", "deleted_visible_auto")
 }
