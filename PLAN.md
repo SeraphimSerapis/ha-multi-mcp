@@ -1,4 +1,4 @@
-# Plan: `ha-multi-mcp` (Multi-site Home Assistant Code Mode MCP in Blood `v0.0.30`)
+# Plan: HA Multi MCP with Blood (`v0.0.30`)
 
 - [x] **0. Benchmark freeze and Blood `v0.0.28` container spike (kill-or-continue gate):**
       Freeze 10-task `ha-mcp` benchmark suite + LAN baseline; prove Blood `v0.0.28` builds cleanly on Debian 13 -> `distroless/cc-debian13:nonroot`, passes `Poll` + `WorkerPool`, 6 MB / 10k-entity WS frame decode, `ErrorKind.Limit` uncatchable by `pcall`, and trap exit-101 `fsync` journal recovery.

@@ -1,4 +1,4 @@
-# State Machines: `ha-multi-mcp`
+# State machines: HA Multi MCP with Blood
 
 Symbol-backed inventory, invariants, and transition tables for the high-impact state machines across the Blood MCP server (`src/*.blood`) and the optional Home Assistant companion component (`custom_components/ha_multi_bridge/`).
 
@@ -43,12 +43,12 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 - **Enforced vs assumed:** Per-site mutex enforces atomic field updates within each `with_mutex` block. `try_transition_mirror_status` enforces terminal finality of `"auth_invalid"` across all writers; `is_site_auth_latched` gates loop/session continuation.
 
 **Invariants:**
-- **M1-I1 (`documented`, `enforced`):** Once `mirror_status` transitions to `"auth_invalid"`, it is strictly terminal for the process lifetime; `try_transition_mirror_status` rejects every non-`"auth_invalid"` write and `run_site_mirror_loop` / `run_one_mirror_session` exit immediately without reconnecting or re-authenticating.
+- **M1-I1 (`documented`, `enforced`):** Once `mirror_status` transitions to `"auth_invalid"`, it is strictly terminal for the process lifetime; `try_transition_mirror_status` rejects every non-`"auth_invalid"` write and `run_site_mirror_loop` / `run_one_mirror_session` (checking `is_site_auth_latched` on every loop tick and immediately after `conn.next_event`) exit without reconnecting or re-authenticating.
 - **M1-I2 (`documented`):** Subscriptions (`subscribe_entities`, registry update events, `config_entries/subscribe`) are sent before initial registry list fetches so no registry or state mutation is missed during initial sync.
 - **M1-I3 (`enforced`):** All mutations to `SiteMirror` acquire the site's `std.sync.Mutex<SiteMirror>` briefly and never hold it across network I/O.
 - **M1-I4 (`documented`):** `mirror_status == "ready"` holds only after initial `areas`, `devices`, `entities`, and `states` complete in the current session, with `search_index` rebuilt and stale pre-reconnect states cleared on initial `"a"`.
 - **M1-I5 (`documented`, `enforced`):** Excluded domains and entities fail closed when `site_has_exclusions` is true and `mirror_status != "ready"`; `should_publish_repair_event` drops repair notifications mentioning excluded domains or entities (including underscore-prefixed `issue_id` substrings).
-- **M1-I6 (`documented`, `enforced`):** Config-entry fault classification (`is_config_entry_fault_state`) is unified across `config_entries/subscribe` and `config_entries/get`, ignoring transient lifecycle states (`not_loaded`, `setup_in_progress`, `unload_in_progress`).
+- **M1-I6 (`documented`, `enforced`):** Config-entry fault classification (`is_config_entry_fault_state`) is unified across `config_entries/subscribe`, `config_entries/get`, `build_site_overview`, and `build_site_broken`, ignoring transient lifecycle states (`not_loaded`, `setup_in_progress`, `unload_in_progress`).
 - **M1-I7 (`documented`):** REST HTTP 401 on admin-only endpoints rejects the single request without latching `"auth_invalid"` onto the site mirror.
 
 **Transition Table:**
@@ -112,10 +112,10 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 **Invariants:**
 - **M3-I1 (`documented`, `enforced`):** Lua proposes plans only; zero HA network calls happen during `vm.eval_with_host`.
 - **M3-I2 (`documented`, `enforced`):** Durable `begin_intent` (`Pending`) completes before any `call_service` is sent to HA.
-- **M3-I3 (`documented`, `enforced`):** Non-idempotent services/domains are capped to 1 step and 1 expanded target; denied services, excluded entities/groups, and unready mirrors under active exclusions (`expand_group_members`) fail closed before dispatch.
-- **M3-I4 (`documented`, `enforced`):** `expand_control_targets` sorts expanded targets deterministically (`sort_strings_asc`) so `plan_hash` stays stable across entity additions/deletions.
-- **M3-I5 (`documented`):** When `wait == true && expected_state.is_some()`, `subscribe_entities` (`id: 1`) is sent on the same WS connection before `call_service` (`id: 2`).
-- **M3-I6 (`documented`, `enforced`):** Any `timed_out` or `outcome_unknown` step, OR any `failed`/budget-exhausted step after an earlier step mutated Home Assistant (`confirmed` or `accepted`), halts subsequent steps (`not_attempted`) and maps the journal record to `OutcomeUnknown` (`classify_control_batch_status`), matching `ha_edit` partial-write semantics.
+- **M3-I3 (`documented`, `enforced`):** Non-idempotent services/domains are capped to 1 step and 1 expanded target (skipping the `already_satisfied` fast path); denied services, unsupported `target` keys (`exclude`), excluded entities/groups/scenes, and unready mirrors under active exclusions (`expand_group_members`) fail closed before dispatch. `expand_group_members` keeps `scene.*` as its own target while still enforcing member exclusion checks.
+- **M3-I4 (`documented`, `enforced`):** `expand_control_targets` skips disabled, hidden, and `config`/`diagnostic` entities on indirect selectors (including inherited device and area labels), matches HA `2026.12` target semantics, and sorts expanded targets deterministically (`sort_strings_asc`) so `plan_hash` stays stable across entity additions/deletions.
+- **M3-I5 (`documented`):** When `wait == true && expected_state.is_some()`, `subscribe_entities` (`id: 1`) is sent on the same WS connection before `call_service` (`id: 2`). `ha.power` routes `group.*` through `homeassistant` and only defaults to `"on"`/`"off"` on binary power domains.
+- **M3-I6 (`documented`, `enforced`):** Any `timed_out` or `outcome_unknown` step (including multi-entity `call_service` `home_assistant_error`/`unknown_error` replies), OR any `failed`/budget-exhausted step after an earlier step mutated Home Assistant (`confirmed` or `accepted`), halts subsequent steps (`not_attempted`) and maps the journal record to `OutcomeUnknown` (`classify_control_batch_status`), matching `ha_edit` partial-write semantics.
 
 **Transition Table:**
 
@@ -148,9 +148,9 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 
 **Invariants:**
 - **M4-I1 (`enforced`, `documented`):** Concurrent `ha_edit` calls targeting the same site execute serially via `site_edit_locks[site_idx]`; `live_mirror_slot` is never held across network I/O.
-- **M4-I2 (`documented`, `enforced`):** Any failure after a write was attempted or with an ambiguous upstream outcome (including bridge `rollback_conflict`, `rollback_failed`, and `external_modification` via `yaml_patch_error_marks_write`) sets `wrote_flag = 1`, escalates to uncatchable `lua.Error { kind: .Limit }`, and finalizes the journal as `JournalStatus.OutcomeUnknown`.
-- **M4-I3 (`documented`):** Pre-edit `if_revision`, `expected`, `[REDACTED]` rejection, validation, and atomic pre-edit backup must succeed before any mutation is sent.
-- **M4-I4 (`documented`, `enforced`):** Excluded config objects and entities (including numeric `attributes.id`, renamed `unique_id`, and `restore` with `allow_missing=true` via `is_existing_config_object_excluded_if_mapped`) are never read, restored, modified, or deleted.
+- **M4-I2 (`documented`, `enforced`):** Any failure after a write was attempted or with an ambiguous upstream outcome (including bridge `rollback_conflict`, `rollback_failed`, and `external_modification` via `yaml_patch_error_marks_write`, and Supervisor `unknown_error` timeout responses with `timeout: 18`) sets `wrote_flag = 1`, escalates to uncatchable `lua.Error { kind: .Limit }`, and finalizes the journal as `JournalStatus.OutcomeUnknown`.
+- **M4-I3 (`documented`, `enforced`):** Pre-edit `if_revision`, `expected`, top-level `id` binding on automation/scene writes (`validate_rest_doc_id`), `[REDACTED]`/`[EXCLUDED]` rejection, validation, and atomic pre-edit backup must succeed before any mutation is sent.
+- **M4-I4 (`documented`, `enforced`):** Excluded config objects and entities (including numeric `attributes.id`, renamed `unique_id`, `restore` with `allow_missing=true` via `is_existing_config_object_excluded_if_mapped`, and storage/config-flow helper `slugify_ha_name` checks) are never read unmasked, restored, modified, or deleted.
 - **M4-I5 (`documented`, `enforced`):** `execute_ha_edit` re-checks `mirror_status == "auth_invalid"` after acquiring `site_edit_locks` and BEFORE calling `begin_intent`, preventing burned journal intents when queued behind a failing edit.
 
 **Transition Table:**
@@ -235,7 +235,7 @@ Invariants are tagged by source: `documented` (specification, doc, or test contr
 - Transaction phases: `PreLockCheck` -> `LockAcquired` -> `PrepInExecutor` -> `OnDiskPatched` -> `ConfigCheckRunning` -> `PostCheckVerify` | `RollingBack` -> `Committed` | `RolledBack` | `RollbackConflict` | `RollbackFailed` | `ExternalModification`.
 
 **Invariants:**
-- **M7-I1 (`documented`, `enforced`):** All YAML writes require `allow_file_edits == True` (re-checked after acquiring `yaml_write_lock`), admin user, valid `sha256:` `if_revision`, allowlisted non-UI-owned non-symlink `.yaml`/`.yml` path, valid YAML AST without new duplicate keys, unchanged dangerous keys/guarded HA tags, and no denied services.
+- **M7-I1 (`documented`, `enforced`):** All YAML writes require `allow_file_edits == True` (re-checked after acquiring `yaml_write_lock`), admin user, valid `sha256:` `if_revision`, allowlisted non-UI-owned non-symlink `.yaml`/`.yml` path, valid YAML AST without new duplicate keys, unchanged dangerous keys (`resources`, `resource_mode`, `extra_module_url`, etc.) and guarded HA tags, and no denied services (including `hassio.*` and Jinja `{{`/`{%` templated service calls).
 - **M7-I2 (`enforced`):** Atomic backup under `.ha_multi_bridge_backups` (mode `0600`, max 20 per file) is fsynced before `os.replace` mutates the target file.
 - **M7-I3 (`documented`, `enforced`):** On config-check failure or coroutine cancellation during prep/check, rollback runs uninterruptibly to completion before `yaml_write_lock` is released.
 - **M7-I4 (`documented`, `enforced`):** Rollback never clobbers external modifications made during config check (aborts with `rollback_conflict`, preserving backup).

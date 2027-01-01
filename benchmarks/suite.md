@@ -1,4 +1,4 @@
-# Frozen 10-task head-to-head benchmark suite: `ha-multi-mcp` vs `homeassistant-ai/ha-mcp`
+# Frozen 10-task head-to-head benchmark suite: HA Multi MCP with Blood vs `homeassistant-ai/ha-mcp`
 
 ## Protocol
 
