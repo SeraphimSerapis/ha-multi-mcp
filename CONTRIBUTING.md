@@ -11,7 +11,7 @@ Blood is pinned by exact version and SHA-256 checksum in `workspace.blood` and `
 
 ## Building and testing the Blood server
 
-Run the Blood type checker, linter (`0` warnings required), and unit tests (including the 432-combination authorization check in `src/policy_verify.blood`) with network access disabled:
+Run the Blood type checker, linter (`0` warnings required), and unit tests (including the 1,728-combination access matrix + 17,280-combination risk-tier/`sensitive_services`/cap + 27-triple step-risk aggregation proofs in `src/policy_verify.blood`) with network access disabled:
 
 ```sh
 docker buildx build -f Dockerfile.build --target tests .
@@ -20,10 +20,10 @@ docker buildx build -f Dockerfile.build --target tests .
 Build the local runtime image and run all 3 container end-to-end suites:
 
 ```sh
-docker buildx build -f Dockerfile.build --target runtime --load -t ha-multi-mcp:v0.1 .
-./tests/spike_smoke.sh ha-multi-mcp:v0.1
-./tests/harness_matrix.sh ha-multi-mcp:v0.1
-./tests/e2e_mock_ha.sh ha-multi-mcp:v0.1
+docker buildx build -f Dockerfile.build --target runtime --load -t ha-multi-mcp:v0.2 .
+./tests/spike_smoke.sh ha-multi-mcp:v0.2
+./tests/harness_matrix.sh ha-multi-mcp:v0.2
+./tests/e2e_mock_ha.sh ha-multi-mcp:v0.2
 ```
 
 Validate POSIX shell syntax on every shell script (loop individually because `sh -n` parses only its first operand):

@@ -1,6 +1,6 @@
 namespace hamulti
 
-// Four blast-radius-separated Code Mode tools (~650-800 tokens total across all 4)
+// Five blast-radius-separated Code Mode tools (~800-980 tokens total across all 5)
 // with dynamically generated site enum schemas from loaded sites.json configuration.
 
 priv fn encode_site_enum(site_names: [str], include_all: bool) -> str {
@@ -64,15 +64,33 @@ priv fn tool_ha_control(site_names: [str]) -> mcp.Tool fails { mcp.Error } {
     let schema = mcp.Schema.parse(schema_str)?
     let t = mcp.Tool.new(
         "ha_control",
-        "Single-site device control (site bound outside Lua; journaled by operation_id). Common calls: ha.power{id='light.kitchen',power='on',wait=true}, ha.call{service='light.turn_on',data={entity_id='light.kitchen',brightness_pct=60},wait=true}, ha.call{service='climate.set_temperature',data={entity_id='climate.office',temperature=21}}. Prefer explicit turn_on/turn_off over toggle.",
+        "Single-site routine device control (site bound outside Lua; journaled by operation_id). For lights, switches, climate, and routine covers (open/close/set_cover_position batchable). Rejects sensitive targets/services (locks, alarms, valves, sirens, garage/gate covers, raw-protocol services) -> use ha_control_sensitive. Calls: ha.power{id='light.kitchen',power='on',wait=true}, ha.call{service='cover.close_cover',target={entity_id='cover.all_blinds'}}.",
         move schema,
     )
     t.with_annotations(mcp.Tool.Annotations {
         title: .Some("Control Home Assistant Devices"),
         read_only_hint: .Some(false),
-        destructive_hint: .Some(true),
+        destructive_hint: .Some(false),
         idempotent_hint: .Some(false),
         open_world_hint: .Some(false),
+    })
+}
+
+priv fn tool_ha_control_sensitive(site_names: [str]) -> mcp.Tool fails { mcp.Error } {
+    let enum_json = encode_site_enum(site_names, false)
+    let schema_str = "{\"type\":\"object\",\"properties\":{\"site\":{\"type\":\"string\",\"enum\":${enum_json}},\"operation_id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"code\":{\"type\":\"string\",\"maxLength\":8192}},\"required\":[\"site\",\"operation_id\",\"code\"],\"additionalProperties\":false}"
+    let schema = mcp.Schema.parse(schema_str)?
+    let t = mcp.Tool.new(
+        "ha_control_sensitive",
+        "Single-site sensitive device control (approval-gated; strict 1-call, 1-entity cap, no batching; journaled by operation_id). For locks, alarms, valves, sirens, garage/gate covers, raw-protocol sensitive_services, and site-configured sensitive_entities. Same Lua API: ha.power{...} / ha.call{...}.",
+        move schema,
+    )
+    t.with_annotations(mcp.Tool.Annotations {
+        title: .Some("Control Sensitive Home Assistant Devices"),
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(true),
+        idempotent_hint: .Some(false),
+        open_world_hint: .Some(true),
     })
 }
 
@@ -97,13 +115,13 @@ priv fn tool_ha_edit(site_names: [str]) -> mcp.Tool fails { mcp.Error } {
 pub fn catalog_for_profile(profile: AuthProfile, site_names: [str]) -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = match profile {
         .Ro => [tool_ha_sdk()?, tool_ha_read(site_names)?],
-        .RwOnly => [tool_ha_control(site_names)?, tool_ha_edit(site_names)?],
-        .Full => [tool_ha_sdk()?, tool_ha_read(site_names)?, tool_ha_control(site_names)?, tool_ha_edit(site_names)?],
+        .RwOnly => [tool_ha_control(site_names)?, tool_ha_control_sensitive(site_names)?, tool_ha_edit(site_names)?],
+        .Full => [tool_ha_sdk()?, tool_ha_read(site_names)?, tool_ha_control(site_names)?, tool_ha_control_sensitive(site_names)?, tool_ha_edit(site_names)?],
     }
     mcp.Catalog.new(tools: move tools)?
 }
 
-test "tool catalogs build dynamically for N sites and stay compact" {
+test "tool catalogs build dynamically for N sites, separate routine/sensitive annotations, and stay compact" {
     let sites3: Vec<str> = ["home", "cabin", "staging"]
     let full = catalog_for_profile(.Full, sites3.view_of())?
     let ro = catalog_for_profile(.Ro, sites3.view_of())?
@@ -117,21 +135,68 @@ test "tool catalogs build dynamically for N sites and stay compact" {
     let frames_full = s_full.take_outbound()
     let f_full = frames_full.pop() ?? fail std.NotFound {}
     let body = f_full.bytes.into_str_lossy()
-    assert body.contains("\"name\":\"ha_sdk\"") && body.contains("\"name\":\"ha_read\"") && body.contains("\"name\":\"ha_control\"") && body.contains("\"name\":\"ha_edit\"")
+    assert body.contains("\"name\":\"ha_sdk\"")
+        && body.contains("\"name\":\"ha_read\"")
+        && body.contains("\"name\":\"ha_control\"")
+        && body.contains("\"name\":\"ha_control_sensitive\"")
+        && body.contains("\"name\":\"ha_edit\"")
     assert body.contains("\"staging\"")
     assert body.len() < 4096u64
+
+    // Verify tool annotations distinguish ha_control (non-destructive) from ha_control_sensitive (destructive + openWorld) and ha_edit (destructive).
+    let parsed_full = std.json.Value.parse(body) ?? fail std.NotFound {}
+    let res_val = parsed_full.get_view("result") ?? fail std.NotFound {}
+    let tools_val = res_val.get_view("tools") ?? fail std.NotFound {}
+    let saw_ctrl = false
+    let saw_sens = false
+    let saw_edit = false
+    if tools_val is .List { items } {
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let tname = json_str_field(item, "name") ?? ""
+            if tname == "ha_control" {
+                saw_ctrl = true
+                let ann = item.get_view("annotations") ?? fail std.NotFound {}
+                assert (ann.get_view("readOnlyHint") ?? fail std.NotFound {}).as_bool() == .Some(false)
+                assert (ann.get_view("destructiveHint") ?? fail std.NotFound {}).as_bool() == .Some(false)
+                assert (ann.get_view("idempotentHint") ?? fail std.NotFound {}).as_bool() == .Some(false)
+                assert (ann.get_view("openWorldHint") ?? fail std.NotFound {}).as_bool() == .Some(false)
+            }
+            if tname == "ha_control_sensitive" {
+                saw_sens = true
+                let ann = item.get_view("annotations") ?? fail std.NotFound {}
+                assert (ann.get_view("readOnlyHint") ?? fail std.NotFound {}).as_bool() == .Some(false)
+                assert (ann.get_view("destructiveHint") ?? fail std.NotFound {}).as_bool() == .Some(true)
+                assert (ann.get_view("idempotentHint") ?? fail std.NotFound {}).as_bool() == .Some(false)
+                assert (ann.get_view("openWorldHint") ?? fail std.NotFound {}).as_bool() == .Some(true)
+            }
+            if tname == "ha_edit" {
+                saw_edit = true
+                let ann = item.get_view("annotations") ?? fail std.NotFound {}
+                assert (ann.get_view("readOnlyHint") ?? fail std.NotFound {}).as_bool() == .Some(false)
+                assert (ann.get_view("destructiveHint") ?? fail std.NotFound {}).as_bool() == .Some(true)
+                assert (ann.get_view("idempotentHint") ?? fail std.NotFound {}).as_bool() == .Some(false)
+                assert (ann.get_view("openWorldHint") ?? fail std.NotFound {}).as_bool() == .Some(false)
+            }
+        }
+    }
+    assert saw_ctrl && saw_sens && saw_edit
 
     let _ = s_ro.feed(req_bytes.view_of())
     let frames_ro = s_ro.take_outbound()
     let f_ro = frames_ro.pop() ?? fail std.NotFound {}
     let ro_body = f_ro.bytes.into_str_lossy()
     assert ro_body.contains("\"name\":\"ha_sdk\"") && ro_body.contains("\"name\":\"ha_read\"")
-    assert !ro_body.contains("\"name\":\"ha_control\"") && !ro_body.contains("\"name\":\"ha_edit\"")
+    assert !ro_body.contains("\"name\":\"ha_control\"")
+        && !ro_body.contains("\"name\":\"ha_control_sensitive\"")
+        && !ro_body.contains("\"name\":\"ha_edit\"")
 
     let _ = s_rw.feed(req_bytes.view_of())
     let frames_rw = s_rw.take_outbound()
     let f_rw = frames_rw.pop() ?? fail std.NotFound {}
     let rw_body = f_rw.bytes.into_str_lossy()
-    assert rw_body.contains("\"name\":\"ha_control\"") && rw_body.contains("\"name\":\"ha_edit\"")
+    assert rw_body.contains("\"name\":\"ha_control\"")
+        && rw_body.contains("\"name\":\"ha_control_sensitive\"")
+        && rw_body.contains("\"name\":\"ha_edit\"")
     assert !rw_body.contains("\"name\":\"ha_sdk\"") && !rw_body.contains("\"name\":\"ha_read\"")
 }

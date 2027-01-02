@@ -136,6 +136,7 @@ pub struct SiteConfig {
     pub token: str
     pub policy: SitePolicy
     pub exclusions: SiteExclusionRules
+    pub sensitivity: SiteSensitivityRules = default_sensitivity_rules()
 }
 
 pub struct SiteMirror {
@@ -1228,12 +1229,14 @@ priv fn is_controllable_group_domain(dom: str) -> bool {
 // Recursively expand a group or platform-group entity via mirrored `attributes.entity_id`.
 // Preserves non-group containers like `scene.*` (which expose `attributes.entity_id` lists) as
 // their own target while still verifying referenced members against site exclusions.
-// Fails closed (.Err) if membership cannot be verified while exclusions are active or depth > 8.
+// Fails closed (.Err) if membership cannot be verified while exclusions or sensitivity checks
+// require a ready mirror, or if group nesting depth > 8.
 pub fn expand_group_members(
     mirror: SiteMirror,
     entity_id: str,
     mut out: Vec<str>,
     depth: u64 = 0u64,
+    require_ready_for_sensitivity: bool = false,
 ) -> Result<(), str> {
     if depth > 8u64 {
         return .Err("Group nesting depth exceeds safety limit (8) for '${entity_id}'.")
@@ -1255,6 +1258,20 @@ pub fn expand_group_members(
     }
     let expands_as_group = is_group_dom || is_platform_group || (has_member_list && is_controllable_group_domain(dom))
 
+    // Fail closed for control dispatch when mirror is not ready and the entity could be a group,
+    // scene container, or device_class-mapped domain whose membership/sensitivity cannot be verified.
+    if require_ready_for_sensitivity && mirror.registry.mirror_status != "ready" {
+        let needs_mirror_check = is_group_dom
+            || is_platform_group
+            || is_controllable_group_domain(dom)
+            || dom == "scene"
+            || domain_has_sensitive_device_classes(mirror.config.sensitivity, dom)
+            || site_has_exclusions(mirror.config.exclusions)
+        if needs_mirror_check {
+            return .Err("Cannot verify group membership or device_class of '${lower}' while mirror is '${mirror.registry.mirror_status}'; retry once mirror is ready.")
+        }
+    }
+
     // Non-group containers with `attributes.entity_id` (e.g. HA-native `scene.*`, min_max `sensor.*`):
     // keep `lower` as the dispatched target, while still enforcing member exclusion checks.
     if !expands_as_group {
@@ -1273,7 +1290,7 @@ pub fn expand_group_members(
                                     return .Err("Entity '${lower}' references an excluded entity on site '${mirror.config.name}'.")
                                 }
                                 let chk: Vec<str> = []
-                                expand_group_members(mirror, m_lower, mut chk, depth + 1u64)?
+                                expand_group_members(mirror, m_lower, mut chk, depth + 1u64, require_ready_for_sensitivity)?
                                 for k in 0..chk.len() {
                                     if is_entity_excluded(mirror.config.exclusions, chk[k]) {
                                         return .Err("Entity '${lower}' references an excluded entity on site '${mirror.config.name}'.")
@@ -1290,14 +1307,14 @@ pub fn expand_group_members(
     }
 
     if (is_group_dom || is_platform_group) && !has_member_list {
-        if site_has_exclusions(mirror.config.exclusions) || mirror.registry.mirror_status != "ready" {
+        if site_has_exclusions(mirror.config.exclusions) || require_ready_for_sensitivity || mirror.registry.mirror_status != "ready" {
             return .Err("Cannot verify members of group '${lower}' from current mirror snapshot.")
         }
         if !vec_contains_str(out.view_of(), lower) { out.push(move lower) }
         return .Ok(())
     }
     if !has_member_list {
-        if mirror.registry.mirror_status != "ready" && site_has_exclusions(mirror.config.exclusions) {
+        if mirror.registry.mirror_status != "ready" && (site_has_exclusions(mirror.config.exclusions) || require_ready_for_sensitivity) {
             return .Err("Cannot verify group membership of '${lower}' while mirror is '${mirror.registry.mirror_status}'.")
         }
         if !vec_contains_str(out.view_of(), lower) { out.push(move lower) }
@@ -1309,12 +1326,137 @@ pub fn expand_group_members(
                 if items.get(i).as_str() is .Some(mid) {
                     let m_lower = std.text.ascii_lower_str(mid.trim())
                     if m_lower.is_empty() || m_lower == lower { continue }
-                    expand_group_members(mirror, m_lower, mut out, depth + 1u64)?
+                    expand_group_members(mirror, m_lower, mut out, depth + 1u64, require_ready_for_sensitivity)?
                 }
             }
         }
     }
     .Ok(())
+}
+
+// Classify an entity's RiskTier against the site's mirror snapshot and sensitivity rules.
+// Recursively walks container/group `attributes.entity_id` (e.g. `scene.*`, `group.*`, platform groups)
+// regardless of exclusions, and fails closed when mirror is unready or nesting depth > 8.
+pub fn classify_entity_risk_in_mirror(
+    mirror: SiteMirror,
+    entity_id: str,
+    depth: u64 = 0u64,
+) -> RiskTier {
+    if depth > 8u64 {
+        return .Unverified
+    }
+    let lower = std.text.ascii_lower_str(entity_id.trim())
+    let dom = entity_domain(lower)
+    if dom.is_empty() {
+        return .Unverified
+    }
+    let sens = mirror.config.sensitivity
+    let mirror_ready = mirror.registry.mirror_status == "ready"
+    let st_opt = mirror.live.states.get_view_str(lower)
+    let state_known = st_opt.is_some()
+    let dc_opt: Option<str> = match st_opt {
+        .Some(st) => st.device_class.clone(),
+        .None => .None,
+    }
+    let is_platform_group = match mirror.registry.entities.get_view_str(lower) {
+        .Some(ent) => std.text.ascii_lower_str(ent.platform.trim()) == "group",
+        .None => false,
+    }
+    let has_member_list = match st_opt {
+        .Some(st) => match st.attributes_redacted.get_view("entity_id") {
+            .Some(.List { .. }) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+
+    let explicit_sens = matches_sensitive_entity(sens, lower)
+    if explicit_sens {
+        return .Sensitive
+    }
+
+    // Group or scene containers: always inspect members; routine_entities on a group/scene
+    // does NOT override sensitive members inside it.
+    let is_container = dom == "group" || dom == "scene" || is_platform_group || (has_member_list && is_controllable_group_domain(dom))
+    if is_container {
+        if !mirror_ready {
+            return .Unverified
+        }
+        if has_member_list {
+            let worst: RiskTier = .Routine
+            if st_opt is .Some(st) {
+                if st.attributes_redacted.get_view("entity_id") is .Some(.List { items }) {
+                    for i in 0..items.len() {
+                        if items.get(i).as_str() is .Some(mid) {
+                            let m_lower = std.text.ascii_lower_str(mid.trim())
+                            if m_lower.is_empty() || m_lower == lower { continue }
+                            let mr = classify_entity_risk_in_mirror(mirror, m_lower, depth + 1u64)
+                            worst = combine_risk_tiers(worst, mr)
+                            if worst == .Unverified { return .Unverified }
+                        }
+                    }
+                }
+            }
+            if worst != .Routine {
+                return worst
+            }
+        } else if dom == "group" || is_platform_group {
+            return .Unverified
+        } else if dom == "scene" && !state_known && site_has_sensitivity_rules(sens) && !matches_routine_entity(sens, lower) {
+            return .Sensitive
+        }
+    }
+
+    classify_risk_tier(EntityRiskInput {
+        explicit_sensitive: false,
+        explicit_routine: matches_routine_entity(sens, lower),
+        domain_sensitive: is_sensitive_domain(sens, dom),
+        domain_has_sensitive_dc: domain_has_sensitive_device_classes(sens, dom),
+        mirror_ready,
+        state_known,
+        dc_sensitive: is_device_class_sensitive(sens, dom, dc_opt),
+    })
+}
+
+// Count distinct sensitive leaf members referenced by a container entity (e.g. `scene.*`)
+// so `ha_control_sensitive`'s 1-entity cap cannot be bypassed by a single scene unlocking multiple locks.
+pub fn count_sensitive_container_members(
+    mirror: SiteMirror,
+    entity_id: str,
+    mut seen_sens: Vec<str>,
+    depth: u64 = 0u64,
+) -> u64 {
+    if depth > 8u64 { return 2u64 }
+    let lower = std.text.ascii_lower_str(entity_id.trim())
+    let dom = entity_domain(lower)
+    if dom != "scene" { return 0u64 }
+    let st = mirror.live.states.get_view_str(lower) ?? return 0u64
+    if st.attributes_redacted.get_view("entity_id") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(mid) {
+                let m_lower = std.text.ascii_lower_str(mid.trim())
+                if m_lower.is_empty() || m_lower == lower { continue }
+                let m_members: Vec<str> = []
+                let _ = expand_group_members(mirror, m_lower, mut m_members, depth + 1u64, true)
+                if m_members.is_empty() {
+                    if classify_entity_risk_in_mirror(mirror, m_lower, depth + 1u64) != .Routine {
+                        if !vec_contains_str(seen_sens.view_of(), m_lower) {
+                            seen_sens.push(m_lower)
+                        }
+                    }
+                } else {
+                    for k in 0..m_members.len() {
+                        if classify_entity_risk_in_mirror(mirror, m_members[k], depth + 1u64) != .Routine {
+                            if !vec_contains_str(seen_sens.view_of(), m_members[k]) {
+                                seen_sens.push(m_members[k].clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    seen_sens.len()
 }
 
 // Resolve either an entity_id (e.g. `automation.night_lights`) or raw config id to the

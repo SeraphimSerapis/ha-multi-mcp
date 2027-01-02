@@ -8,7 +8,7 @@
 
 # HA Multi MCP with Blood
 
-Connect an AI coding or automation client to **1 to 16 Home Assistant instances** through a single hardened container and a compact **4-tool Code Mode** interface (`ha_sdk`, `ha_read`, `ha_control`, `ha_edit`).
+Connect an AI coding or automation client to **1 to 16 Home Assistant instances** through a single hardened container and a compact **5-tool Code Mode** interface (`ha_sdk`, `ha_read`, `ha_control`, `ha_control_sensitive`, `ha_edit`).
 
 Instead of loading dozens of per-action tool schemas into every prompt, HA Multi MCP keeps a live in-memory WebSocket mirror of each Home Assistant site and lets the model run short, sandboxed Lua 5.1 queries across one site or all sites at once.
 
@@ -71,7 +71,7 @@ The server scans both in-memory mirrors in roughly 2 ms with zero Home Assistant
 
 ```text
 MCP Client (2026-07-28 or 2025-11-25 HTTP + Bearer)
-  -> /mcp/ro (ha_sdk, ha_read) | /mcp/rw (ha_control, ha_edit) | /mcp (all 4)
+  -> /mcp/ro (ha_sdk, ha_read) | /mcp/rw (ha_control, ha_control_sensitive, ha_edit) | /mcp (all 5)
   -> Sandboxed Lua 5.1 VM (step, memory, depth, table, wall-clock, host-call caps)
   -> In-RAM per-site WebSocket mirrors (entities, devices, areas, floors, labels, states)
   -> Live HA WS/REST calls for traces, logs, history, control, and revision-checked edits
@@ -128,7 +128,7 @@ docker run -d --name ha-multi-mcp \
   -e HA_TOKEN="your-home-assistant-long-lived-token" \
   -e HA_SITE_NAME="home" \
   -e HA_POLICY="read_only" \
-  ghcr.io/seraphimserapis/ha-multi-mcp:v0.1.0
+  ghcr.io/seraphimserapis/ha-multi-mcp:v0.2.0
 ```
 
 Optional single-site env filters: `HA_EXCLUDE_DOMAINS` (comma-separated, e.g. `camera,alarm_control_panel`) and `HA_EXCLUDE_ENTITIES` (comma-separated exact IDs or trailing `*` prefix globs). For write mode (`HA_MULTI_MODE=rw`), mount a persistent `/data` volume instead of `--tmpfs` so the mutation journal and pre-edit backups survive restarts.
@@ -287,7 +287,7 @@ mcp_servers:
 
 ## Routes, authentication, and site policy matrix
 
-Every authorization layer (process mode, HTTP route, bearer token, per-site policy, entity/domain exclusions, and service denylist) can only narrow access, never widen it. All 432 combinations of mode, auth profile, site policy, action kind, entity exclusion, and service denylist are exhaustively checked in `src/policy_verify.blood`.
+Every authorization layer (process mode, HTTP route, bearer token, per-site policy, entity/domain exclusions, service denylist, and risk tier) can only narrow access, never widen it. All 1,728 access-matrix combinations, 17,280 risk-tier, `sensitive_services`, cover/idempotent-domain batching, and cap combinations, and 27 step-risk aggregation triples are exhaustively checked in `src/policy_verify.blood`.
 
 ### HTTP routes
 
@@ -295,8 +295,8 @@ Every authorization layer (process mode, HTTP route, bearer token, per-site poli
 |---|---|---|---|---|
 | `GET /healthz` | None | `200 OK` JSON readiness | `200 OK` JSON readiness | No |
 | `POST /mcp/ro` | RO or RW bearer | `ha_sdk`, `ha_read` | `ha_sdk`, `ha_read` | Yes (`list`, `poll`, `stream`) |
-| `POST /mcp/rw` | RW bearer only | Rejected (`403`) | `ha_control`, `ha_edit` | No |
-| `POST /mcp` | RO or RW bearer | `ha_sdk`, `ha_read` (even with RW token) | RO bearer: `ha_sdk`, `ha_read`; RW bearer: all 4 tools | Yes (`list`, `poll`, `stream`) |
+| `POST /mcp/rw` | RW bearer only | Rejected (`403`) | `ha_control`, `ha_control_sensitive`, `ha_edit` | No |
+| `POST /mcp` | RO or RW bearer | `ha_sdk`, `ha_read` (even with RW token) | RO bearer: `ha_sdk`, `ha_read`; RW bearer: all 5 tools | Yes (`list`, `poll`, `stream`) |
 
 Missing or invalid bearer tokens return HTTP `401 Unauthorized` with `WWW-Authenticate: Bearer`. Valid RO tokens hitting `/mcp/rw`, requests containing an `Origin` header, or requests with a `Host` outside `HA_MULTI_ALLOWED_HOSTS` return HTTP `403 Forbidden`.
 
@@ -305,8 +305,29 @@ Missing or invalid bearer tokens return HTTP `401 Unauthorized` with `WWW-Authen
 | Site policy | Allowed tools | Scope and safeguards |
 |---|---|---|
 | `read_only` | `ha_sdk`, `ha_read` | Mirror queries, traces, logs, history, repairs, references, config reads. Zero mutations. |
-| `control` | `ha_sdk`, `ha_read`, `ha_control` | Adds single-site journaled service calls (`ha.power`, `ha.call`). Blocks denied domains/services (`hassio`, `shell_command`, `python_script`, `rest_command`, `command_line`, `camera.snapshot`, `camera.record`, etc.). Physical domains including non-idempotent domains (`lock`, `cover`, `alarm_control_panel`, `siren`, `valve`, `script`, `scene`, `button`, `automation`, `notify`, `remote`, `vacuum`, and any `toggle`) are allowed unless excluded, capped to 1 step and 1 target entity per call. |
-| `full_edit` | All 4 tools | Adds `ha_edit`: configuration authoring, dashboards, helpers, registries, calendars, to-dos, energy preferences, allowlisted Supervisor add-on ops (`start`, `stop`, `restart`, `update`, `options`), and opt-in `ha_multi_bridge` YAML patches. |
+| `control` | `ha_sdk`, `ha_read`, `ha_control`, `ha_control_sensitive` | Adds single-site journaled service calls (`ha.power`, `ha.call`) split by risk tier. `ha_control` (`destructiveHint: false`) serves routine targets and batches idempotent services (including `cover.open_cover`, `cover.close_cover`, and `cover.set_cover_position` on verified-routine covers and all-routine cover groups). `ha_control_sensitive` (`destructiveHint: true`, `openWorldHint: true`, strict 1-call / 1-entity cap) serves sensitive targets and services (locks, alarms, valves, sirens, garage/gate covers, default raw-protocol `sensitive_services`, and configured `sensitive_entities`). Blocks denied domains/services (`hassio`, `shell_command`, `python_script`, `rest_command`, `command_line`, `camera.snapshot`, `camera.record`, etc.); `*.toggle` and non-idempotent domains stay capped to 1 step and 1 target entity per call. |
+| `full_edit` | All 5 tools | Adds `ha_edit`: configuration authoring, dashboards, helpers, registries, calendars, to-dos, energy preferences, allowlisted Supervisor add-on ops (`start`, `stop`, `restart`, `update`, `options`), and opt-in `ha_multi_bridge` YAML patches. Keep `ha_edit` approval-gated alongside `ha_control_sensitive` (it can author scripts/automations or change entity `device_class`/IDs). |
+
+### Configurable risk tiers (`config/sites.json`)
+
+> **v0.2.0 Upgrade / Security Posture Note:** Starting in `v0.2.0`, `ha_control` emits `destructiveHint: false` while `ha_control_sensitive` (`destructiveHint: true`, `openWorldHint: true`) and `ha_edit` (`destructiveHint: true`) keep `destructiveHint: true`. MCP gateways and clients that derive tool approval defaults from MCP annotations will therefore auto-approve routine `ha_control` calls on upgrade. Review your site risk-tier rules (`sensitive_domains`, `sensitive_services`, `sensitive_device_classes`, `sensitive_entities`) before upgrading if your gateway relies on annotation-driven approval.
+
+All five risk-tier fields are optional at both the root level (global defaults) and per-site level (`sites[]`):
+
+* **Global level (`sites.json` root):** When specified, replaces the built-in default globally (so an operator can replace or clear a category globally with `[]` or `{}`). Omitted root fields inherit built-in defaults (100% backward-compatible for existing `sites.json` files).
+* **Per-site level (`sites[]`):** **Unions additively** with the resolved global rules (`global ∪ site`) for `sensitive_domains`, `sensitive_services`, `sensitive_entities`, `sensitive_device_classes` (unioning domain keys and class lists per domain, deduplicated), and `routine_entities`. Adding a site-specific `sensitive_entities` or `sensitive_services` entry never drops global safety pins.
+
+Supported risk-tier fields:
+
+* `sensitive_domains` (default: `["alarm_control_panel", "lock", "valve", "siren"]`)
+* `sensitive_services` (default: `["zwave_js.*", "zha.*", "deconz.configure", "esphome.*", "remote.send_command", "knx.send", "modbus.write_register", "modbus.write_coil", "rfxtrx.send"]`): exact `domain.service` entries or `domain.*` wildcards (case-insensitive, trimmed). Any matching service call is forced to `ha_control_sensitive` (1-call / 1-HA-entity cap) even when targeting a routine entity (such as `sensor.front_lock_battery`), a `routine_entities` entry, or zero targets. This built-in list is a best-effort denylist for common raw-protocol integrations, not exhaustive across every custom Home Assistant integration (for example `homematic.*`, `rflink.send_command`, or `lcn.*`); add any site-specific raw-protocol services in `sites.json`.
+* `sensitive_device_classes` (default: `{"cover": ["garage", "gate"]}`): map of domain to list of sensitive `device_class` values. Covers present in a ready mirror with non-sensitive or missing `device_class` (`shutter`, `blind`, etc.) classify as routine; covers absent from live states or queried while the mirror is unready fail closed.
+* `sensitive_entities` (default: `[]`): exact `domain.object_id` entries or trailing `*` prefix globs (e.g. `"switch.garage_*"`, `"script.unlock_all"`) promoted to sensitive. Use this for relay switches, `switch_as_x` wrappers, or template/MQTT covers without a `device_class`.
+* `routine_entities` (default: `[]`): exact `domain.object_id` entries (no wildcards) demoted from domain/device_class sensitivity.
+
+**Precedence:** `exclude_entities` / `exclude_domains` / `denied_services` always win first, then `sensitive_services` / `sensitive_entities`, then `routine_entities` (never demotes `sensitive_services`, never lifts exclusions, service denials, or non-idempotent caps, and setting `routine_entities` on a group never demotes sensitive members), then `sensitive_domains` / `sensitive_device_classes`, then routine. Calling `ha_control` on any sensitive target or sensitive service (direct, group/scene member, area/floor/label/device selector, `service_data`, `script.<name>`, targetless sensitive domain, or `sensitive_services` match) returns `SENSITIVE_TARGET_REQUIRES_APPROVAL` directing the caller to `ha_control_sensitive`.
+
+**Remaining boundaries:** While default `sensitive_services` provides a best-effort denylist for common raw-protocol and custom-firmware services out of the box, it is not exhaustive across all custom Home Assistant integrations, and risk-tier classification cannot infer physical effects behind indirect scripts, automations, buttons, `switch_as_x` relays, or Hue-style scenes without `attributes.entity_id`. In addition, the 1-entity cap on `ha_control_sensitive` counts Home Assistant entities, not raw bus or protocol fan-out inside a single targetless service call (such as `zwave_js.multicast_set_value` with `broadcast: true`, `zha.issue_zigbee_group_command`, `knx.send` address lists, or `modbus.write_register` value lists). Pin sensitive scripts, relays, custom covers, and additional raw-protocol services in `sensitive_entities` / `sensitive_services`, keep `ha_edit` approval-gated alongside `ha_control_sensitive`, or exclude unused sensitive domains. While a site mirror is not yet `"ready"`, `ha_control` fails closed on group, scene, controllable-group, and `device_class`-mapped targets and indirect selectors until initial sync completes.
 
 ### `ha_edit` safety guarantees by operation type
 
@@ -335,7 +356,7 @@ Missing or invalid bearer tokens return HTTP `401 Unauthorized` with `WWW-Authen
 | `HA_MULTI_ALLOWED_HOSTS` | `ha-multi-mcp,ha-multi-mcp:8765,localhost,localhost:8765,127.0.0.1,127.0.0.1:8765` | Comma-separated exact `Host` allowlist |
 | `HA_MULTI_SESSION_TTL_SECS` | `900` | Session TTL in seconds for `2025-11-25` MCP HTTP sessions (`1` to `86400`) |
 | `HA_MULTI_MAX_IN_FLIGHT` | `16` | Maximum queued/active HTTP requests before returning `503` (`1` to `64`) |
-| `HA_URL` / `HA_TOKEN` / `HA_SITE_NAME` / `HA_POLICY` / `HA_EXCLUDE_DOMAINS` / `HA_EXCLUDE_ENTITIES` | `http://homeassistant.local:8123` / empty / `home` / `read_only` | Single-site fallback when no `sites.json` or `HA_SITES_JSON` is provided |
+| `HA_URL` / `HA_TOKEN` / `HA_SITE_NAME` / `HA_POLICY` / `HA_EXCLUDE_DOMAINS` / `HA_EXCLUDE_ENTITIES` / `HA_SENSITIVE_DOMAINS` / `HA_SENSITIVE_SERVICES` / `HA_SENSITIVE_ENTITIES` / `HA_ROUTINE_ENTITIES` | `http://homeassistant.local:8123` / empty / `home` / `read_only` / built-in defaults | Single-site fallback when no `sites.json` or `HA_SITES_JSON` is provided. Note: empty `HA_SENSITIVE_DOMAINS=""` and `HA_SENSITIVE_SERVICES=""` fall back to built-in defaults (fail safe); use `sites.json` root `[]` to clear globally. |
 
 ---
 
@@ -374,14 +395,14 @@ Each live WebSocket call (`ha_ws_call`) opens a dedicated Home Assistant WebSock
 
 * **Memory and cold start:** `1.6 MiB` cgroup baseline idle (`6.8 MiB` `VmRSS`), rising to `55.1 MiB` cgroup (`59.9 MiB` `VmRSS`, `60.4 MiB` cgroup peak) with both full mirrors active (about `53.5 MiB` for 7,768 entities and 4,127 live states). Cold container boot (`docker start` to `/healthz` 200 with stub sites, 1 ms poll) is `248 ms` median (`181` to `274 ms`); initial Home Assistant mirror hydration runs asynchronously after boot and scales with entity count and link RTT.
 * **Sustained concurrency (`HA_MULTI_MAX_IN_FLIGHT=16`):** 16 workers executing 2,000 mixed `ha.find`/`ha.overview` requests sustained `3,983 req/s` (`0` errors, `ha_read` p50 `3.67 ms`, p99 `9.57 ms`, concurrent `/healthz` `n=136` p50 `0.63 ms`, p99 `5.81 ms`) with zero `VmHWM` growth. Overload `503` backpressure above 16 in-flight requests was not exercised against the live instance.
-* **Schema size vs end-to-end tokens:** `tools/list` (`json.dumps(tools)`) is `1,478 B` (~369 tokens) on `/mcp/ro` (2 tools) and `3,160 B` (~790 tokens) on `/mcp` (4 tools), plus on-demand `ha_sdk` docs (`552` to `4,248 B`). Token estimates use `chars / 4` (actual BPE counts on JSON and code can be 15 to 35% higher). End-to-end multi-turn LLM task accuracy and full-conversation token benchmarks ([benchmarks/suite.md](benchmarks/suite.md)) have not yet been run.
+* **Schema size vs end-to-end tokens:** `tools/list` (compact `tools` JSON) is `1,394 B` (~348 tokens; `1,584 B` RPC) on `/mcp/ro` (2 tools), `2,373 B` (~593 tokens; `2,563 B` RPC) on `/mcp/rw` (3 tools), and `3,766 B` (~941 tokens; `3,956 B` RPC) on `/mcp` (5 tools), plus on-demand `ha_sdk` docs (`552` to `4,733 B`). Token estimates use `chars / 4` (actual BPE counts on JSON and code can be 15 to 35% higher). End-to-end multi-turn LLM task accuracy and full-conversation token benchmarks ([benchmarks/suite.md](benchmarks/suite.md)) have not yet been run.
 
 ### Why Blood, and what comes from the architecture
 
 Separating the language choice from the caching and tool design keeps the numbers honest:
 
 * **What Blood provides.** Blood (`v0.0.30`) compiles the dual-era MCP HTTP server, SEP-3415 event bus, WebSocket mirror client, and budgeted Lua VM into one `4.9 MB` native zero-FFI binary linked only to `libc.so.6` and `libm.so.6` inside a `32.6 MB` distroless container. Without a Python or Node runtime or GC pauses, baseline idle memory is `1.6 MiB` cgroup (`6.8 MiB` `VmRSS`), container boot takes `248 ms` median, and 16 concurrent workers sustain `3,983 req/s` with flat `60.9 MiB` `VmHWM`. Nearly all of the `55.1 MiB` live footprint goes to storing your Home Assistant mirrors rather than runtime overhead. The tradeoff is maturity: Blood is pre-alpha (`v0.0.30`) and its TLS 1.3 stack (`tls.Unaudited`) has not been independently audited.
-* **What the architecture provides.** Sub-millisecond reads (`0.5` to `1.8 ms`) come from querying an in-RAM WebSocket mirror instead of making live HA round trips, trading about `53.5 MiB` of RAM for zero network hops per read. That tradeoff pays off most over site-to-site VPN links, where a live WebSocket call takes `94` to `104 ms`. The compact upfront schema (`1.5` to `3.2 KB` vs `392 KB`) comes from Code Mode (2 to 4 tools plus on-demand `ha_sdk` docs) rather than the implementation language.
+* **What the architecture provides.** Sub-millisecond reads (`0.5` to `1.8 ms`) come from querying an in-RAM WebSocket mirror instead of making live HA round trips, trading about `53.5 MiB` of RAM for zero network hops per read. That tradeoff pays off most over site-to-site VPN links, where a live WebSocket call takes `94` to `104 ms`. The compact upfront schema (`1.4` to `3.8 KB` vs `392 KB`) comes from Code Mode (2 to 5 tools plus on-demand `ha_sdk` docs) rather than the implementation language.
 
 ### Choosing between `ha-multi-mcp` and `homeassistant-ai/ha-mcp`
 
@@ -389,10 +410,10 @@ Both `ha-multi-mcp` and [homeassistant-ai/ha-mcp](https://github.com/homeassista
 
 | Dimension | `ha-multi-mcp` (Code Mode + Live Mirror) | [`homeassistant-ai/ha-mcp`](https://github.com/homeassistant-ai/ha-mcp) (Per-Action Catalog) |
 |---|---|---|
-| **Upfront schema vs discovery** | 2 tools (`/mcp/ro`, `1.5 KB`) or 4 tools (`/mcp`, `3.2 KB`); extra `ha_sdk` lookup turn (`0.6` to `4.2 KB`) when exploring unfamiliar APIs | Flat per-action catalog (`78` tools / `392 KB` measured on v10.0.1); clients with deferred tool search reduce upfront prompt cost |
+| **Upfront schema vs discovery** | 2 tools (`/mcp/ro`, `1.4 KB`) or 5 tools (`/mcp`, `3.8 KB`); extra `ha_sdk` lookup turn (`0.6` to `4.7 KB`) when exploring unfamiliar APIs | Flat per-action catalog (`78` tools / `392 KB` measured on v10.0.1); clients with deferred tool search reduce upfront prompt cost |
 | **Model ergonomics** | Strong coding models that compose short Lua queries and batch multiple reads in one call (small risk of Lua syntax retries on weaker models) | Simpler for smaller or non-coding models and clients expecting typed per-action JSON schemas and granular per-tool approval UIs |
 | **Multi-site and scale** | Native multi-site (`1` to `16` instances) with in-RAM mirrors; fast cross-site queries even over high-RTT VPN links (trades ~53 MiB RAM for ~7.8k entities) | Single-instance direct HA queries with no persistent entity mirror RAM overhead |
-| **Maturity and ecosystem** | Early v0.1 in pre-alpha Blood (`v0.0.30`), `linux/amd64` + `linux/arm64` containers, self-hosted HTTP behind your own TLS/proxy | Mature, widely adopted Python project with broad Home Assistant community support and add-on/OAuth/cloud-friendly options |
+| **Maturity and ecosystem** | Early v0.2 in pre-alpha Blood (`v0.0.30`), `linux/amd64` + `linux/arm64` containers, self-hosted HTTP behind your own TLS/proxy | Mature, widely adopted Python project with broad Home Assistant community support and add-on/OAuth/cloud-friendly options |
 | **When to choose it** | Multiple HA sites, large entity registries (5k+), clients without deferred tool loading, or strict RO/RW split and blast-radius controls | Single HA instance, quick plug-and-play setup, smaller models, per-tool approval prompts, or preferring a battle-tested Python ecosystem |
 
 ### Related work: `ha-blood-mcp`
@@ -449,9 +470,9 @@ Even with `allow_file_edits` enabled, `ha_multi_bridge` always blocks UI-owned f
   Add the exact `Host` header your reverse proxy forwards (for example `ha-mcp.example.internal` or `ha-mcp.example.internal:8765`) to `HA_MULTI_ALLOWED_HOSTS` in `.env`. The server ignores `X-Forwarded-Host` and rejects requests that send a browser `Origin` header.
 * **How do I connect to Home Assistant with HTTPS and a private CA?**
   Use `https://...` in `config/sites.json` and bind-mount your CA bundle read-only to `/etc/ssl/certs/ca-certificates.crt:ro`. Remember that HTTPS uses Blood's pre-alpha `tls.Unaudited` TLS 1.3 stack; keep HA links on a private LAN, WireGuard, or Tailscale network.
-* **What are the known v0.1 limitations?**
+* **What are the known v0.2 limitations?**
   * `events/stream` is a bounded snapshot-and-close SSE stream that emits available events since the requested cursor and closes. Use `events/poll` with `boot_id:seq` cursors for continuous polling.
-  * `ha_control` follows Home Assistant `2026.12` indirect selector rules (skipping disabled, hidden, and `config`/`diagnostic` entities) and rejects `target.exclude` rather than silently ignoring it; pass explicit `entity_id` lists instead.
+  * `ha_control` and `ha_control_sensitive` follow Home Assistant `2026.12` indirect selector rules (skipping disabled, hidden, and `config`/`diagnostic` entities) and reject `target.exclude` rather than silently ignoring it; pass explicit `entity_id` lists instead.
   * Empty JSON arrays (`[]`) appear as empty tables (`{}`) inside Lua `ha_read` and `ha_edit` scripts. Use `ha.array()` when asserting or writing an empty JSON array in `ha_edit`.
   * Out-of-band Home Assistant UI edits or external filesystem edits retain an inherent TOCTOU window because upstream Home Assistant REST config endpoints lack atomic compare-and-swap.
 

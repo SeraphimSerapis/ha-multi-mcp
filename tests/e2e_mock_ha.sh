@@ -6,7 +6,7 @@
 # events/subscribe(-32026), ha_control pre-registered waiter + fsync journal replay,
 # ha_edit lossless JSON Pointer patching + atomic backup, and HA_MULTI_MODE=ro fail-closed.
 set -eu
-IMAGE=${1:-ha-multi-mcp:v0.1}
+IMAGE=${1:-ha-multi-mcp:v0.2}
 TMPDIR_ROOT=$(mktemp -d)
 chmod 0777 "$TMPDIR_ROOT"
 mkdir -p "$TMPDIR_ROOT/data-rw" "$TMPDIR_ROOT/data-ro"
@@ -38,9 +38,15 @@ STATE = {
     "light.kitchen_main": {"s": "off", "a": {"friendly_name": "Kitchen Main", "brightness": 0, "api_token": CANARY}},
     "light.kitchen_strip": {"s": "off", "a": {"friendly_name": "Kitchen Strip"}},
     "sensor.living_temp": {"s": "21.5", "a": {"friendly_name": "Living Temp", "unit_of_measurement": "C"}},
+    "sensor.front_lock_battery": {"s": "85", "a": {"friendly_name": "Front Lock Battery", "unit_of_measurement": "%"}},
     "sensor.broken_zigbee": {"s": "unavailable", "a": {"friendly_name": "Broken Zigbee"}},
     "lock.front_door": {"s": "locked", "a": {"friendly_name": "Front Door Lock"}},
     "automation.night_lights": {"s": "on", "a": {"friendly_name": "Night Lights", "id": "night_lights"}},
+    "cover.living_shutter": {"s": "open", "a": {"friendly_name": "Living Shutter", "device_class": "shutter"}},
+    "cover.office_blind": {"s": "open", "a": {"friendly_name": "Office Blind", "device_class": "blind"}},
+    "cover.garage_door": {"s": "closed", "a": {"friendly_name": "Garage Door", "device_class": "garage"}},
+    "cover.all_blinds": {"s": "open", "a": {"friendly_name": "All Blinds", "entity_id": ["cover.living_shutter", "cover.office_blind"]}},
+    "cover.all_covers": {"s": "open", "a": {"friendly_name": "All Covers", "entity_id": ["cover.living_shutter", "cover.garage_door"]}},
 }
 AUTOMATIONS = {
     "night_lights": {
@@ -181,9 +187,15 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
                     {"id": "11111111111111111111111111111111", "entity_id": "light.kitchen_main", "name": "Kitchen Main", "platform": "hue", "area_id": "kitchen", "device_id": "dev-hue-1", "labels": ["critical"]},
                     {"id": "22222222222222222222222222222222", "entity_id": "light.kitchen_strip", "name": "Kitchen Strip", "platform": "hue", "area_id": None, "device_id": "dev-hue-1", "labels": []},
                     {"id": "33333333333333333333333333333333", "entity_id": "sensor.living_temp", "name": "Living Temp", "platform": "esphome"},
+                    {"id": "33333333333333333333333333333334", "entity_id": "sensor.front_lock_battery", "name": "Front Lock Battery", "platform": "zwave_js"},
                     {"id": "44444444444444444444444444444444", "entity_id": "sensor.broken_zigbee", "name": "Broken Zigbee", "platform": "zha"},
                     {"id": "55555555555555555555555555555555", "entity_id": "lock.front_door", "name": "Front Door Lock", "platform": "zwave_js", "device_id": "dev-lock-1"},
                     {"id": "66666666666666666666666666666666", "entity_id": "automation.night_lights", "name": "Night Lights", "platform": "automation", "unique_id": "night_lights"},
+                    {"id": "77777777777777777777777777777771", "entity_id": "cover.living_shutter", "name": "Living Shutter", "platform": "shelly"},
+                    {"id": "77777777777777777777777777777772", "entity_id": "cover.office_blind", "name": "Office Blind", "platform": "shelly"},
+                    {"id": "77777777777777777777777777777773", "entity_id": "cover.garage_door", "name": "Garage Door", "platform": "ratgdo"},
+                    {"id": "77777777777777777777777777777774", "entity_id": "cover.all_blinds", "name": "All Blinds", "platform": "group"},
+                    {"id": "77777777777777777777777777777775", "entity_id": "cover.all_covers", "name": "All Covers", "platform": "group"},
                 ]
             elif mtype == "config_entries/subscribe":
                 writer.write(ws_frame_text(json.dumps({"id": mid, "type": "result", "success": True, "result": None})))
@@ -216,7 +228,13 @@ async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, 
                 eids = tgt.get("entity_id", [])
                 if isinstance(eids, str):
                     eids = [eids]
-                new_s = "on" if svc == "turn_on" else ("off" if svc == "turn_off" else None)
+                new_s = (
+                    "on" if svc == "turn_on"
+                    else ("off" if svc == "turn_off"
+                    else ("open" if svc == "open_cover"
+                    else ("closed" if svc == "close_cover"
+                    else ("unlocked" if svc == "unlock" else None))))
+                )
                 writer.write(ws_frame_text(json.dumps({"id": mid, "type": "result", "success": True, "result": {"context": {"id": "ctx-1"}}})))
                 await writer.drain()
                 if new_s:
@@ -544,7 +562,7 @@ for _ in range(30):
     time.sleep(0.15)
 assert by_name["home"]["mirror_status"] == "ready" and by_name["home"]["ha_version"] == "2026.12.4" and by_name["home"]["bridge_available"], by_name
 assert by_name["cabin"]["mirror_status"] == "ready" and by_name["badauth"]["mirror_status"] == "auth_invalid", by_name
-assert by_name["home"]["entity_count"] == 5, f"Excluded lock.* must not be counted in entity_count: {by_name['home']}"
+assert by_name["home"]["entity_count"] == 11, f"Excluded lock.* must not be counted in entity_count: {by_name['home']}"
 # Confirm badauth NEVER retries after auth_invalid (1 attempt from RW container + 1 from RO container = 2 total, 0 retries)!
 time.sleep(2.2)
 auth_stats = json.loads(urllib.request.urlopen(MOCK_BASE + "/__mock/stats").read().decode())
@@ -688,7 +706,86 @@ for op_id, code in [
 ]:
     env_den, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {"site": "home", "operation_id": op_id, "code": code})
     assert not env_den["ok"], (op_id, env_den)
-print("PASS 4: Slice 4 ha_control device-inherited area expansion, waiter confirm, journal replay, security/cap guards")
+
+# 4b. Risk-tier separation, cover batching vs toggle cap, and ha_control_sensitive E2E!
+# Routine cover group close_cover + set_cover_position batch succeeds on ha_control.
+cov_ok, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {
+    "site": "home",
+    "operation_id": "ctrl-cover-batch-1",
+    "code": 'ha.call{service = "cover.close_cover", target = {entity_id = "cover.all_blinds"}, expect_state = "closed", wait = true, timeout_ms = 3000}; return ha.call{service = "cover.set_cover_position", data = {position = 40}, target = {entity_id = "cover.living_shutter"}, wait = false}',
+})
+assert cov_ok["ok"] and cov_ok["data"]["status"] in ("confirmed", "accepted"), cov_ok
+assert set(cov_ok["data"]["steps"][0]["targets"]) == {"cover.living_shutter", "cover.office_blind"}, cov_ok
+# cover.toggle on routine cover group (>1 member) MUST be rejected!
+cov_tog, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {
+    "site": "home",
+    "operation_id": "ctrl-cover-tog-1",
+    "code": 'return ha.call{service = "cover.toggle", target = {entity_id = "cover.all_blinds"}}',
+})
+assert not cov_tog["ok"], cov_tog
+# Sensitive targets & sensitive_services (garage cover, mixed cover group, lock on open site, zwave_js.set_value on routine sensor, esphome.*, targetless zha) MUST be rejected on ha_control with guidance to ha_control_sensitive!
+for op_id, site_n, code in [
+    ("ctrl-sens-gar", "home", 'return ha.call{service = "cover.open_cover", target = {entity_id = "cover.garage_door"}}'),
+    ("ctrl-sens-mix", "home", 'return ha.call{service = "cover.close_cover", target = {entity_id = "cover.all_covers"}}'),
+    ("ctrl-sens-lck", "open", 'return ha.call{service = "lock.unlock", target = {entity_id = "lock.front_door"}}'),
+    ("ctrl-sens-zwave", "home", 'return ha.call{service = "zwave_js.set_value", target = {entity_id = "sensor.front_lock_battery"}, data = {command_class = 98, property = "targetMode", value = 0}}'),
+    ("ctrl-sens-esphome", "home", 'return ha.call{service = "esphome.open_garage"}'),
+    ("ctrl-sens-zha", "home", 'return ha.call{service = "zha.issue_zigbee_cluster_command", data = {ieee = "00:11:22:33:44:55:66:77", endpoint_id = 1, cluster_id = 257, command = 1}}'),
+]:
+    env_s, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control", {"site": site_n, "operation_id": op_id, "code": code})
+    assert not env_s["ok"] and env_s["error"]["code"] == "SENSITIVE_TARGET_REQUIRES_APPROVAL" and "ha_control_sensitive" in env_s["error"]["message"], (op_id, env_s)
+# ha_control_sensitive succeeds for single garage door, single lock (open site), and sensitive_services (zwave_js.set_value on routine sensor, esphome.*), and rejects multi-entity mixed group & batching!
+sens_zwave, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control_sensitive", {
+    "site": "home",
+    "operation_id": "sens-zwave-ok-1",
+    "code": 'return ha.call{service = "zwave_js.set_value", target = {entity_id = "sensor.front_lock_battery"}, data = {command_class = 98, property = "targetMode", value = 0}, wait = false}',
+})
+assert sens_zwave["ok"] and sens_zwave["data"]["status"] == "accepted", sens_zwave
+sens_esp, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control_sensitive", {
+    "site": "home",
+    "operation_id": "sens-esp-ok-1",
+    "code": 'return ha.call{service = "esphome.open_garage", wait = false}',
+})
+assert sens_esp["ok"] and sens_esp["data"]["status"] == "accepted", sens_esp
+sens_gar, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control_sensitive", {
+    "site": "home",
+    "operation_id": "sens-gar-ok-1",
+    "code": 'return ha.call{service = "cover.open_cover", target = {entity_id = "cover.garage_door"}, expect_state = "open", wait = true, timeout_ms = 3000}',
+})
+assert sens_gar["ok"] and sens_gar["data"]["status"] == "confirmed", sens_gar
+sens_lck, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control_sensitive", {
+    "site": "open",
+    "operation_id": "sens-lck-ok-1",
+    "code": 'return ha.call{service = "lock.unlock", target = {entity_id = "lock.front_door"}, expect_state = "unlocked", wait = true, timeout_ms = 3000}',
+})
+assert sens_lck["ok"] and sens_lck["data"]["status"] == "confirmed", sens_lck
+sens_mix_den, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control_sensitive", {
+    "site": "home",
+    "operation_id": "sens-mix-den-1",
+    "code": 'return ha.call{service = "cover.close_cover", target = {entity_id = "cover.all_covers"}}',
+})
+assert not sens_mix_den["ok"], sens_mix_den
+# ha_control_sensitive MUST reject 2-call batching!
+sens_batch_den, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control_sensitive", {
+    "site": "home",
+    "operation_id": "sens-batch-den-1",
+    "code": 'ha.call{service = "cover.open_cover", target = {entity_id = "cover.garage_door"}}; return ha.call{service = "cover.close_cover", target = {entity_id = "cover.garage_door"}}',
+})
+assert not sens_batch_den["ok"] and sens_batch_den["error"]["code"] == "LUA_LIMIT_EXCEEDED", sens_batch_den
+# /mcp/ro MUST reject direct tools/call to ha_control_sensitive (catalog -32602 unknown tool or FORBIDDEN_TOOL)!
+st_ro_sens, ro_sens_raw = rpc(RW_BASE, "/mcp/ro", ro_tok, "tools/call", {
+    "name": "ha_control_sensitive",
+    "arguments": {"site": "home", "operation_id": "ro-sens-1", "code": 'return ha.call{service = "cover.open_cover", target = {entity_id = "cover.garage_door"}}'},
+}, mcp_name="ha_control_sensitive")
+assert st_ro_sens == 200 and ('"code":-32602' in ro_sens_raw or "FORBIDDEN_TOOL" in ro_sens_raw), (st_ro_sens, ro_sens_raw)
+# ReadOnly site ("cabin") MUST refuse ha_control_sensitive with POLICY_DENIED!
+sens_ro_site, _ = call_tool(RW_BASE, "/mcp/rw", rw_tok, "ha_control_sensitive", {
+    "site": "cabin",
+    "operation_id": "sens-ro-site-1",
+    "code": 'return ha.call{service = "cover.open_cover", target = {entity_id = "cover.garage_door"}}',
+})
+assert not sens_ro_site["ok"] and sens_ro_site["error"]["code"] == "POLICY_DENIED", sens_ro_site
+print("PASS 4: Slice 4 ha_control + ha_control_sensitive risk tiers, cover batching, waiter confirm, journal replay, security/cap guards")
 
 # 5. Slice 5 ha_edit + Round 2 security regression suite!
 # REST path traversal in ha_read MUST fail!
@@ -870,9 +967,9 @@ assert st_ro_on_rw == 403, f"Valid RO token on /mcp/rw must return 403, got {st_
 st_rw, _ = rpc(RO_BASE, "/mcp/rw", rw_tok, "tools/list", {})
 assert st_rw == 403, f"RO server must reject /mcp/rw with 403, got {st_rw}"
 st_full, full_raw = rpc(RO_BASE, "/mcp", rw_tok, "tools/list", {})
-assert st_full == 200 and '"ha_sdk"' in full_raw and '"ha_edit"' not in full_raw and '"ha_control"' not in full_raw, (st_full, full_raw)
+assert st_full == 200 and '"ha_sdk"' in full_raw and '"ha_edit"' not in full_raw and '"ha_control"' not in full_raw and '"ha_control_sensitive"' not in full_raw, (st_full, full_raw)
 st_ro, ro_raw = rpc(RO_BASE, "/mcp/ro", ro_tok, "tools/list", {})
-assert st_ro == 200 and '"ha_sdk"' in ro_raw and '"ha_read"' in ro_raw, (st_ro, ro_raw)
+assert st_ro == 200 and '"ha_sdk"' in ro_raw and '"ha_read"' in ro_raw and '"ha_control_sensitive"' not in ro_raw, (st_ro, ro_raw)
 print("PASS 6: HTTP 401 on invalid tokens, 403 on RO-on-RW, and HA_MULTI_MODE=ro strips write tools from /mcp")
 
 # 7. Mid-flight DELETE /mcp on a legacy 2025-11-25 session while Phase 2 is unlocked returns HTTP 404 JSON instead of empty 200 SSE.

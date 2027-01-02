@@ -14,7 +14,15 @@ pub enum SitePolicy {
 pub enum ActionKind {
     Read
     Control
+    ControlSensitive
     Edit
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum RiskTier {
+    Routine
+    Sensitive
+    Unverified
 }
 
 @derive(Copy, std.Eq, std.Hash, std.Show)
@@ -27,6 +35,90 @@ pub struct SiteExclusionRules {
     pub excluded_domains: Vec<str> = []
     pub excluded_entities: Vec<str> = []
     pub excluded_prefixes: Vec<str> = []
+}
+
+pub struct SensitiveDeviceClassRule {
+    pub domain: str
+    pub device_classes: Vec<str> = []
+}
+
+pub struct SiteSensitivityRules {
+    pub sensitive_domains: Vec<str> = []
+    pub sensitive_services: Vec<str> = []
+    pub sensitive_service_domains: Vec<str> = []
+    pub sensitive_device_classes: Vec<SensitiveDeviceClassRule> = []
+    pub sensitive_entities: Vec<str> = []
+    pub sensitive_prefixes: Vec<str> = []
+    pub routine_entities: Vec<str> = []
+    pub routine_prefixes: Vec<str> = []
+}
+
+priv fn push_unique_policy(mut vec: Vec<str>, val: str) {
+    for i in 0..vec.len() {
+        if vec[i] == val { return }
+    }
+    vec.push(val.clone())
+}
+
+pub fn default_sensitive_domains() -> Vec<str> {
+    ["alarm_control_panel", "lock", "valve", "siren"]
+}
+
+pub fn default_sensitive_services() -> Vec<str> {
+    [
+        "zwave_js.*",
+        "zha.*",
+        "deconz.configure",
+        "esphome.*",
+        "remote.send_command",
+        "knx.send",
+        "modbus.write_register",
+        "modbus.write_coil",
+        "rfxtrx.send",
+    ]
+}
+
+pub fn default_sensitive_device_classes() -> Vec<SensitiveDeviceClassRule> {
+    [
+        SensitiveDeviceClassRule {
+            domain: "cover",
+            device_classes: ["garage", "gate"],
+        },
+    ]
+}
+
+pub fn default_sensitivity_rules() -> SiteSensitivityRules {
+    let empty: Vec<str> = []
+    match validate_sensitivity_rules(
+        default_sensitive_domains().view_of(),
+        default_sensitive_services().view_of(),
+        default_sensitive_device_classes(),
+        empty.view_of(),
+        empty.view_of(),
+    ) {
+        .Ok(r) => move r,
+        .Err(_) => SiteSensitivityRules {},
+    }
+}
+
+pub fn clone_sensitivity_rules(r: SiteSensitivityRules) -> SiteSensitivityRules {
+    let dcs: Vec<SensitiveDeviceClassRule> = []
+    for i in 0..r.sensitive_device_classes.len() {
+        dcs.push(SensitiveDeviceClassRule {
+            domain: r.sensitive_device_classes[i].domain.clone(),
+            device_classes: r.sensitive_device_classes[i].device_classes.clone(),
+        })
+    }
+    SiteSensitivityRules {
+        sensitive_domains: r.sensitive_domains.clone(),
+        sensitive_services: r.sensitive_services.clone(),
+        sensitive_service_domains: r.sensitive_service_domains.clone(),
+        sensitive_device_classes: move dcs,
+        sensitive_entities: r.sensitive_entities.clone(),
+        sensitive_prefixes: r.sensitive_prefixes.clone(),
+        routine_entities: r.routine_entities.clone(),
+        routine_prefixes: r.routine_prefixes.clone(),
+    }
 }
 
 pub fn parse_site_policy(raw: str) -> Option<SitePolicy> {
@@ -155,6 +247,404 @@ pub fn is_entity_excluded(rules: SiteExclusionRules, entity_id: str) -> bool {
     false
 }
 
+pub fn is_valid_domain_name(domain: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
+    if d.is_empty() || d.len() > 64u64 { return false }
+    for i in 0..d.len() {
+        let b = std.text.byte(d, i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_device_class_name(dc: str) -> bool {
+    let s = std.text.ascii_lower_str(dc.trim())
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_service_name(service: str) -> bool {
+    let s = std.text.ascii_lower_str(service.trim())
+    if s.is_empty() || s.len() > 128u64 { return false }
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn validate_domain_list(field_name: str, domains: [str]) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    for i in 0..domains.len() {
+        let t = std.text.ascii_lower_str(domains[i].trim())
+        if t.is_empty() { continue }
+        if !is_valid_domain_name(t) {
+            return .Err("${field_name} entry '${domains[i]}' must be a plain domain name ([a-z0-9_], no '.' or '*')")
+        }
+        push_unique_policy(mut out, t)
+    }
+    .Ok(move out)
+}
+
+pub fn validate_service_pattern_list(
+    field_name: str,
+    services: [str],
+) -> Result<(Vec<str>, Vec<str>), str> {
+    let exact: Vec<str> = []
+    let wildcard_domains: Vec<str> = []
+    for i in 0..services.len() {
+        let t = std.text.ascii_lower_str(services[i].trim())
+        if t.is_empty() { continue }
+        let dot = t.find(".") ?? return .Err("${field_name} entry '${services[i]}' must be 'domain.service' or 'domain.*'")
+        let dom = t[0..dot].clone()
+        let svc = t[(dot + 1u64)..t.len()]
+        if !is_valid_domain_name(dom) {
+            return .Err("${field_name} entry '${services[i]}' has invalid domain '${dom}' (must be [a-z0-9_])")
+        }
+        if svc == "*" {
+            push_unique_policy(mut wildcard_domains, dom)
+        } else {
+            if !is_valid_service_name(svc) {
+                return .Err("${field_name} entry '${services[i]}' must be 'domain.service' ([a-z0-9_]) or 'domain.*'")
+            }
+            push_unique_policy(mut exact, t)
+        }
+    }
+    .Ok((move exact, move wildcard_domains))
+}
+
+pub fn validate_entity_pattern_list(
+    field_name: str,
+    entities: [str],
+    allow_globs: bool,
+) -> Result<(Vec<str>, Vec<str>), str> {
+    let exact: Vec<str> = []
+    let prefixes: Vec<str> = []
+    for i in 0..entities.len() {
+        let t = std.text.ascii_lower_str(entities[i].trim())
+        if t.is_empty() { continue }
+        if t.contains("*") {
+            if !allow_globs {
+                return .Err("${field_name} entry '${entities[i]}' does not allow wildcards ('*'); specify exact 'domain.object_id'")
+            }
+            if !t.ends_with("*") || t[0..(t.len() - 1u64)].contains("*") {
+                return .Err("${field_name} glob '${entities[i]}' only supports a single trailing '*'")
+            }
+            let pref = t[0..(t.len() - 1u64)].clone()
+            if pref.is_empty() || !pref.contains(".") {
+                return .Err("${field_name} glob '${entities[i]}' must include a domain prefix (e.g. 'switch.garage_*')")
+            }
+            for k in 0..pref.len() {
+                let b = std.text.byte(pref, k)
+                let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8
+                if !ok {
+                    return .Err("${field_name} glob '${entities[i]}' contains invalid characters")
+                }
+            }
+            push_unique_policy(mut prefixes, pref)
+        } else {
+            if entity_domain(t).is_empty() {
+                return .Err("${field_name} entry '${entities[i]}' must be 'domain.object_id'")
+            }
+            push_unique_policy(mut exact, t)
+        }
+    }
+    .Ok((move exact, move prefixes))
+}
+
+pub fn merge_sensitive_device_classes(
+    base: [SensitiveDeviceClassRule],
+    extra: [SensitiveDeviceClassRule],
+) -> Vec<SensitiveDeviceClassRule> {
+    let out: Vec<SensitiveDeviceClassRule> = []
+    for pass in 0..2u8 {
+        let src = if pass == 0u8 { base } else { extra }
+        for i in 0..src.len() {
+            let dom = std.text.ascii_lower_str(src[i].domain.trim())
+            if dom.is_empty() || src[i].device_classes.is_empty() { continue }
+            let existing_idx: Option<u64> = for k in 0..out.len() {
+                if out[k].domain == dom { break .Some(k) }
+            } else {
+                .None
+            }
+            match existing_idx {
+                .Some(idx) => {
+                    for j in 0..src[i].device_classes.len() {
+                        let dc = std.text.ascii_lower_str(src[i].device_classes[j].trim())
+                        if !dc.is_empty() {
+                            push_unique_policy(mut out[idx].device_classes, dc)
+                        }
+                    }
+                }
+                .None => {
+                    let classes: Vec<str> = []
+                    for j in 0..src[i].device_classes.len() {
+                        let dc = std.text.ascii_lower_str(src[i].device_classes[j].trim())
+                        if !dc.is_empty() {
+                            push_unique_policy(mut classes, dc)
+                        }
+                    }
+                    if !classes.is_empty() {
+                        out.push(SensitiveDeviceClassRule { domain: move dom, device_classes: move classes })
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn validate_sensitive_device_classes(raw: std.json.Value) -> Result<Vec<SensitiveDeviceClassRule>, str> {
+    match raw {
+        .Object { keys, values } => {
+            let out: Vec<SensitiveDeviceClassRule> = []
+            for i in 0..keys.len() {
+                let dom = std.text.ascii_lower_str(keys.get(i).trim())
+                if !is_valid_domain_name(dom) {
+                    return .Err("sensitive_device_classes key '${keys.get(i)}' must be a plain domain name ([a-z0-9_])")
+                }
+                let val = values.get(i)
+                let classes: Vec<str> = []
+                if val is .List { items } {
+                    for j in 0..items.len() {
+                        let s = items.get(j).as_str() ?? return .Err("sensitive_device_classes['${dom}'] entries must be strings")
+                        let norm = std.text.ascii_lower_str(s.trim())
+                        if !is_valid_device_class_name(norm) {
+                            return .Err("sensitive_device_classes['${dom}'] entry '${s}' must be a plain device_class name")
+                        }
+                        push_unique_policy(mut classes, norm)
+                    }
+                } else {
+                    return .Err("sensitive_device_classes['${dom}'] must be a JSON array of device_class strings")
+                }
+                if !classes.is_empty() {
+                    let existing_idx: Option<u64> = for k in 0..out.len() {
+                        if out[k].domain == dom { break .Some(k) }
+                    } else {
+                        .None
+                    }
+                    match existing_idx {
+                        .Some(idx) => {
+                            for j in 0..classes.len() {
+                                push_unique_policy(mut out[idx].device_classes, classes[j])
+                            }
+                        }
+                        .None => out.push(SensitiveDeviceClassRule { domain: move dom, device_classes: move classes }),
+                    }
+                }
+            }
+            .Ok(move out)
+        }
+        _ => .Err("sensitive_device_classes must be a JSON object mapping domain -> [device_class, ...]"),
+    }
+}
+
+pub fn validate_sensitivity_rules(
+    domains: [str],
+    services: [str],
+    device_classes: Vec<SensitiveDeviceClassRule>,
+    sensitive_entities_raw: [str],
+    routine_entities_raw: [str],
+) -> Result<SiteSensitivityRules, str> {
+    let sensitive_domains = validate_domain_list("sensitive_domains", domains)?
+    let (sensitive_services, sensitive_service_domains) = validate_service_pattern_list("sensitive_services", services)?
+    let (sensitive_entities, sensitive_prefixes) = validate_entity_pattern_list("sensitive_entities", sensitive_entities_raw, true)?
+    let (routine_entities, routine_prefixes) = validate_entity_pattern_list("routine_entities", routine_entities_raw, false)?
+    let empty_dcs: Vec<SensitiveDeviceClassRule> = []
+    let dcs = merge_sensitive_device_classes(device_classes.view_of(), empty_dcs.view_of())
+    .Ok(SiteSensitivityRules {
+        sensitive_domains: move sensitive_domains,
+        sensitive_services: move sensitive_services,
+        sensitive_service_domains: move sensitive_service_domains,
+        sensitive_device_classes: move dcs,
+        sensitive_entities: move sensitive_entities,
+        sensitive_prefixes: move sensitive_prefixes,
+        routine_entities: move routine_entities,
+        routine_prefixes: move routine_prefixes,
+    })
+}
+
+pub fn is_sensitive_service(rules: SiteSensitivityRules, domain: str, service: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
+    let s = std.text.ascii_lower_str(service.trim())
+    if d.is_empty() || s.is_empty() { return false }
+    for i in 0..rules.sensitive_service_domains.len() {
+        if rules.sensitive_service_domains[i] == d { return true }
+    }
+    let full = "${d}.${s}"
+    for i in 0..rules.sensitive_services.len() {
+        if rules.sensitive_services[i] == full { return true }
+    }
+    false
+}
+
+pub fn site_has_sensitivity_rules(rules: SiteSensitivityRules) -> bool {
+    !rules.sensitive_domains.is_empty()
+        || !rules.sensitive_device_classes.is_empty()
+        || !rules.sensitive_entities.is_empty()
+        || !rules.sensitive_prefixes.is_empty()
+}
+
+pub fn is_sensitive_domain(rules: SiteSensitivityRules, domain: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
+    if d.is_empty() { return false }
+    for i in 0..rules.sensitive_domains.len() {
+        if rules.sensitive_domains[i] == d { return true }
+    }
+    false
+}
+
+pub fn domain_has_sensitive_device_classes(rules: SiteSensitivityRules, domain: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
+    if d.is_empty() { return false }
+    for i in 0..rules.sensitive_device_classes.len() {
+        if rules.sensitive_device_classes[i].domain == d && !rules.sensitive_device_classes[i].device_classes.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_device_class_sensitive(rules: SiteSensitivityRules, domain: str, device_class: Option<str>) -> bool {
+    let dc_raw = device_class ?? return false
+    let d = std.text.ascii_lower_str(domain.trim())
+    let dc = std.text.ascii_lower_str(dc_raw.trim())
+    if d.is_empty() || dc.is_empty() { return false }
+    for i in 0..rules.sensitive_device_classes.len() {
+        if rules.sensitive_device_classes[i].domain == d {
+            for j in 0..rules.sensitive_device_classes[i].device_classes.len() {
+                if rules.sensitive_device_classes[i].device_classes[j] == dc {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn matches_sensitive_entity(rules: SiteSensitivityRules, entity_id: str) -> bool {
+    let lower = std.text.ascii_lower_str(entity_id.trim())
+    if !is_valid_entity_id(lower) { return false }
+    for i in 0..rules.sensitive_entities.len() {
+        if rules.sensitive_entities[i] == lower { return true }
+    }
+    for i in 0..rules.sensitive_prefixes.len() {
+        if lower.starts_with(rules.sensitive_prefixes[i]) { return true }
+    }
+    false
+}
+
+pub fn matches_routine_entity(rules: SiteSensitivityRules, entity_id: str) -> bool {
+    let lower = std.text.ascii_lower_str(entity_id.trim())
+    if !is_valid_entity_id(lower) { return false }
+    for i in 0..rules.routine_entities.len() {
+        if rules.routine_entities[i] == lower { return true }
+    }
+    for i in 0..rules.routine_prefixes.len() {
+        if lower.starts_with(rules.routine_prefixes[i]) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct EntityRiskInput {
+    pub explicit_sensitive: bool = false
+    pub explicit_routine: bool = false
+    pub domain_sensitive: bool = false
+    pub domain_has_sensitive_dc: bool = false
+    pub mirror_ready: bool = true
+    pub state_known: bool = true
+    pub dc_sensitive: bool = false
+}
+
+// Pure risk-tier classifier (exhaustively verified in policy_verify.blood).
+// Precedence (exclusions/denied_services are always checked BEFORE this):
+// 1. explicit_sensitive (`sensitive_entities`) -> .Sensitive (wins over routine_entities, domain, device_class)
+// 2. explicit_routine (`routine_entities`) -> .Routine (overrides domain/device_class, never exclusions/denylist)
+// 3. domain_sensitive (`sensitive_domains`) -> .Sensitive
+// 4. domain_has_sensitive_dc (`sensitive_device_classes[domain]`):
+//    - !mirror_ready -> .Unverified (fail closed)
+//    - !state_known -> .Sensitive (fail closed on unknown entity state: rejects ha_control)
+//    - dc_sensitive -> .Sensitive
+//    - else -> .Routine (covers present entities with non-sensitive or missing device_class)
+// 5. otherwise -> .Routine
+// Monotone risk-tier join (Unverified > Sensitive > Routine), formally proved in policy_verify.blood.
+pub fn combine_risk_tiers(a: RiskTier, b: RiskTier) -> RiskTier {
+    if a == .Unverified || b == .Unverified { return .Unverified }
+    if a == .Sensitive || b == .Sensitive { return .Sensitive }
+    .Routine
+}
+
+// Aggregate member risk tiers across a control step (any Unverified -> Unverified; else any Sensitive -> Sensitive).
+pub fn aggregate_step_risk(risks: [RiskTier]) -> RiskTier {
+    let acc: RiskTier = .Routine
+    for i in 0..risks.len() {
+        acc = combine_risk_tiers(acc, risks[i])
+    }
+    acc
+}
+
+// Step-level risk combination: a sensitive service is always at least Sensitive (even if all
+// target entities are Routine or listed in routine_entities), while Unverified still absorbs all.
+pub fn classify_step_risk(service_sensitive: bool, entity_risk: RiskTier) -> RiskTier {
+    let svc_risk: RiskTier = if service_sensitive { .Sensitive } else { .Routine }
+    combine_risk_tiers(svc_risk, entity_risk)
+}
+
+pub fn classify_risk_tier(inp: EntityRiskInput) -> RiskTier {
+    if inp.explicit_sensitive { return .Sensitive }
+    if inp.explicit_routine { return .Routine }
+    if inp.domain_sensitive { return .Sensitive }
+    if inp.domain_has_sensitive_dc {
+        if !inp.mirror_ready { return .Unverified }
+        if !inp.state_known { return .Sensitive }
+        if inp.dc_sensitive { return .Sensitive }
+    }
+    .Routine
+}
+
+// Pure service/batch/cap gate (exhaustively verified in policy_verify.blood).
+@derive(Copy)
+pub struct ControlCapQuery {
+    pub allow_sensitive: bool
+    pub target_risk: RiskTier
+    pub is_toggle: bool
+    pub is_idempotent_cover_svc: bool
+    pub target_is_non_idempotent_domain: bool
+    pub target_is_cover_only: bool
+    pub call_count: u64
+    pub target_count: u64
+}
+
+pub fn check_control_caps(q: ControlCapQuery) -> AccessDecision {
+    if q.target_risk == .Unverified { return .Deny }
+    if !q.allow_sensitive && q.target_risk != .Routine { return .Deny }
+    // Sensitive tool ALWAYS enforces 1-call / 1-entity cap (no batching).
+    if q.allow_sensitive {
+        if q.call_count > 1u64 || q.target_count > 1u64 { return .Deny }
+        return .Allow
+    }
+    // Routine tool: toggle is always capped to 1 call / 1 entity.
+    if q.is_toggle {
+        if q.call_count > 1u64 || q.target_count > 1u64 { return .Deny }
+        return .Allow
+    }
+    // Routine cover open/close/set_cover_position on verified-routine covers are idempotent & batchable.
+    let cover_batch_ok = q.is_idempotent_cover_svc && q.target_is_cover_only && q.target_risk == .Routine
+    let non_idemp = !cover_batch_ok && q.target_is_non_idempotent_domain
+    if non_idemp && (q.call_count > 1u64 || q.target_count > 1u64) {
+        return .Deny
+    }
+    .Allow
+}
+
 @derive(Copy)
 pub struct AccessQuery {
     pub mode: ServerMode
@@ -163,10 +653,11 @@ pub struct AccessQuery {
     pub action: ActionKind
     pub entity_excluded: bool = false
     pub svc_denied: bool = false
+    pub target_risk: RiskTier = .Routine
 }
 
 // Canonical policy intersection: every layer (ServerMode, AuthProfile, SitePolicy,
-// entity exclusions, service denylist) can only narrow access, never widen it.
+// entity exclusions, service denylist, risk tier) can only narrow access, never widen it.
 pub fn decide_access(q: AccessQuery) -> AccessDecision {
     if q.entity_excluded {
         return .Deny
@@ -181,6 +672,15 @@ pub fn decide_access(q: AccessQuery) -> AccessDecision {
             if q.profile == .Ro { return .Deny }
             if q.site_policy == .ReadOnly { return .Deny }
             if q.svc_denied { return .Deny }
+            if q.target_risk != .Routine { return .Deny }
+            .Allow
+        }
+        .ControlSensitive => {
+            if q.mode == .ReadOnly { return .Deny }
+            if q.profile == .Ro { return .Deny }
+            if q.site_policy == .ReadOnly { return .Deny }
+            if q.svc_denied { return .Deny }
+            if q.target_risk == .Unverified { return .Deny }
             .Allow
         }
         .Edit => {
@@ -244,6 +744,12 @@ pub fn is_control_service_denied(domain: str, service: str) -> bool {
     false
 }
 
+pub fn is_idempotent_cover_service(domain: str, service: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
+    let s = std.text.ascii_lower_str(service.trim())
+    d == "cover" && (s == "open_cover" || s == "close_cover" || s == "set_cover_position")
+}
+
 pub fn is_non_idempotent_domain(domain: str) -> bool {
     let d = std.text.ascii_lower_str(domain.trim())
     match d {
@@ -255,13 +761,17 @@ pub fn is_non_idempotent_domain(domain: str) -> bool {
 }
 
 // Non-idempotent services capped to 1 operation and 1 target entity per ha_control call.
+// Note: cover.open_cover / close_cover / set_cover_position are idempotent on routine covers
+// (sensitive covers like garage/gate and mixed groups remain capped via sensitivity enforcement).
 pub fn is_non_idempotent_service(domain: str, service: str) -> bool {
+    let d = std.text.ascii_lower_str(domain.trim())
     let s = std.text.ascii_lower_str(service.trim())
     if s == "toggle" { return true }
-    is_non_idempotent_domain(domain)
+    if is_idempotent_cover_service(d, s) { return false }
+    is_non_idempotent_domain(d)
 }
 
-test "policy rules enforce exclusions, malformed entity ids, expanded denylist, and idempotency" {
+test "policy rules enforce exclusions, malformed entity ids, expanded denylist, idempotency, and risk tiers" {
     let rules = parse_exclusion_rules("camera,alarm_control_panel", "sensor.secret_code,device_tracker.alice_*")?
     assert (try parse_exclusion_rules("camera.*", "")).is_err()
     assert (try parse_exclusion_rules("", "sensor.*_pin")).is_err()
@@ -303,8 +813,82 @@ test "policy rules enforce exclusions, malformed entity ids, expanded denylist, 
     assert site_policy_label(.Control) == "control"
 
     assert is_non_idempotent_service("light", "toggle")
+    assert is_non_idempotent_service("cover", "toggle")
+    assert is_non_idempotent_service("cover", "stop_cover")
+    assert is_non_idempotent_service("cover", "open_cover_tilt")
+    assert !is_non_idempotent_service("cover", "open_cover")
+    assert !is_non_idempotent_service("cover", "close_cover")
+    assert !is_non_idempotent_service("cover", "set_cover_position")
+    assert is_non_idempotent_domain("cover")
     assert is_non_idempotent_service("lock", "unlock")
     assert is_non_idempotent_service("automation", "trigger")
     assert is_non_idempotent_service("valve", "open_valve")
     assert !is_non_idempotent_service("light", "turn_on")
+
+    // Default sensitivity rules & precedence
+    let def_sens = default_sensitivity_rules()
+    assert is_sensitive_domain(def_sens, "alarm_control_panel")
+    assert is_sensitive_domain(def_sens, "lock")
+    assert is_sensitive_domain(def_sens, "valve")
+    assert is_sensitive_domain(def_sens, "siren")
+    assert !is_sensitive_domain(def_sens, "cover")
+    assert !is_sensitive_domain(def_sens, "light")
+    assert is_sensitive_service(def_sens, "zwave_js", "set_value")
+    assert is_sensitive_service(def_sens, "ZWAVE_JS", "INVOKE_CC_API")
+    assert is_sensitive_service(def_sens, "zwave_js", "multicast_set_value")
+    assert is_sensitive_service(def_sens, "zwave_js", "set_config_parameter")
+    assert is_sensitive_service(def_sens, "zwave_js", "bulk_set_partial_config_parameters")
+    assert is_sensitive_service(def_sens, "zha", "issue_zigbee_cluster_command")
+    assert is_sensitive_service(def_sens, "zha", "set_zigbee_cluster_attribute")
+    assert is_sensitive_service(def_sens, "zha", "issue_zigbee_group_command")
+    assert is_sensitive_service(def_sens, "zha", "permit")
+    assert is_sensitive_service(def_sens, "deconz", "configure")
+    assert !is_sensitive_service(def_sens, "deconz", "device_refresh")
+    assert is_sensitive_service(def_sens, "esphome", "open_garage")
+    assert is_sensitive_service(def_sens, "remote", "send_command")
+    assert is_sensitive_service(def_sens, "knx", "send")
+    assert is_sensitive_service(def_sens, "modbus", "write_register")
+    assert is_sensitive_service(def_sens, "modbus", "write_coil")
+    assert is_sensitive_service(def_sens, "rfxtrx", "send")
+    assert !is_sensitive_service(def_sens, "light", "turn_on")
+    assert domain_has_sensitive_device_classes(def_sens, "cover")
+    assert is_device_class_sensitive(def_sens, "cover", .Some("garage"))
+    assert is_device_class_sensitive(def_sens, "cover", .Some("GATE"))
+    assert !is_device_class_sensitive(def_sens, "cover", .Some("shutter"))
+    assert !is_device_class_sensitive(def_sens, "cover", .Some("blind"))
+    assert !is_device_class_sensitive(def_sens, "cover", .None)
+
+    // sensitive_services validation rejects malformed entries.
+    let bad_svc1: Vec<str> = ["esphome"]
+    assert validate_service_pattern_list("sensitive_services", bad_svc1.view_of()) is .Err(_)
+    let bad_svc2: Vec<str> = ["*.send"]
+    assert validate_service_pattern_list("sensitive_services", bad_svc2.view_of()) is .Err(_)
+    let bad_svc3: Vec<str> = ["*.*"]
+    assert validate_service_pattern_list("sensitive_services", bad_svc3.view_of()) is .Err(_)
+    let bad_svc4: Vec<str> = ["esphome.open_*"]
+    assert validate_service_pattern_list("sensitive_services", bad_svc4.view_of()) is .Err(_)
+    let bad_svc5: Vec<str> = ["a.b.c"]
+    assert validate_service_pattern_list("sensitive_services", bad_svc5.view_of()) is .Err(_)
+
+    // routine_entities rejects globs (prevents accidental cover.* demotion of garages).
+    let empty_d: Vec<str> = []
+    let bad_routine: Vec<str> = ["cover.*"]
+    assert validate_sensitivity_rules(empty_d.view_of(), empty_d.view_of(), [], empty_d.view_of(), bad_routine.view_of()) is .Err(_)
+    let ok_sens_glob: Vec<str> = ["switch.garage_*"]
+    assert validate_sensitivity_rules(empty_d.view_of(), empty_d.view_of(), [], ok_sens_glob.view_of(), empty_d.view_of()) is .Ok(_)
+
+    // sensitive_entities beats routine_entities.
+    assert classify_risk_tier(EntityRiskInput { explicit_sensitive: true, explicit_routine: true }) == .Sensitive
+    // routine_entities overrides domain/device_class.
+    assert classify_risk_tier(EntityRiskInput { explicit_routine: true, domain_sensitive: true }) == .Routine
+    assert classify_risk_tier(EntityRiskInput { explicit_routine: true, domain_has_sensitive_dc: true, dc_sensitive: true }) == .Routine
+    // sensitive_services cannot be demoted by routine_entities; Unverified still absorbs Sensitive.
+    assert classify_step_risk(true, .Routine) == .Sensitive
+    assert classify_step_risk(true, .Sensitive) == .Sensitive
+    assert classify_step_risk(true, .Unverified) == .Unverified
+    assert classify_step_risk(false, .Routine) == .Routine
+    // Unready mirror fails closed on device_class-mapped domains.
+    assert classify_risk_tier(EntityRiskInput { domain_has_sensitive_dc: true, mirror_ready: false }) == .Unverified
+    // Unknown live state on ready mirror fails closed to Sensitive.
+    assert classify_risk_tier(EntityRiskInput { domain_has_sensitive_dc: true, mirror_ready: true, state_known: false }) == .Sensitive
 }

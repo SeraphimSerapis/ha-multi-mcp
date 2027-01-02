@@ -168,6 +168,22 @@ priv fn random_sip_seed() -> Result<[u8; 16], str> needs { std.sys.Random } {
     .Ok(seed)
 }
 
+@derive(Copy, std.Eq)
+priv enum MutateToolKind {
+    Control
+    ControlSensitive
+    Edit
+}
+
+priv fn parse_mutate_tool_kind(name: str) -> Option<MutateToolKind> {
+    match name {
+        "ha_control" => .Some(.Control),
+        "ha_control_sensitive" => .Some(.ControlSensitive),
+        "ha_edit" => .Some(.Edit),
+        _ => .None,
+    }
+}
+
 priv fn handle_tool_call(
     app: SharedApp,
     profile: AuthProfile,
@@ -237,7 +253,7 @@ priv fn handle_tool_call(
         )
         return envelope_to_tool_result(move res_env)
     }
-    if call.name == "ha_control" || call.name == "ha_edit" {
+    if parse_mutate_tool_kind(call.name) is .Some(mutate_kind) {
         let args = try { call.decode<MutateArgs>()? } catch {
             std.json.Bad { .. } => {
                 return envelope_to_tool_result(err_envelope(.None, ToolError {
@@ -247,7 +263,10 @@ priv fn handle_tool_call(
                 }))
             }
         }
-        let max_code_len: u64 = if call.name == "ha_edit" { 16_384u64 } else { 8_192u64 }
+        let max_code_len: u64 = match mutate_kind {
+            .Edit => 16_384u64,
+            .Control | .ControlSensitive => 8_192u64,
+        }
         if args.site.len() > 64u64 || args.operation_id.trim().is_empty() || args.operation_id.len() > 128u64 || args.code.trim().is_empty() || args.code.len() > max_code_len {
             return envelope_to_tool_result(err_envelope(.Some(slice_utf8_prefix(args.site, 64u64)), ToolError {
                 code: "INVALID_ARGUMENTS",
@@ -269,7 +288,11 @@ priv fn handle_tool_call(
                 retry_safe: .Some(false),
             }))
         }
-        let action: ActionKind = if call.name == "ha_control" { .Control } else { .Edit }
+        let action: ActionKind = match mutate_kind {
+            .Control => .Control,
+            .ControlSensitive => .ControlSensitive,
+            .Edit => .Edit,
+        }
         if decide_access(AccessQuery {
             mode: app.auth.mode,
             profile,
@@ -277,6 +300,7 @@ priv fn handle_tool_call(
             action,
             entity_excluded: false,
             svc_denied: false,
+            target_risk: .Routine,
         }) == .Deny {
             return envelope_to_tool_result(err_envelope(.Some(args.site.clone()), ToolError {
                 code: "POLICY_DENIED",
@@ -322,17 +346,19 @@ priv fn handle_tool_call(
             code: args.code.clone(),
             data_dir: app.data_dir.clone(),
             sip_seed: seed,
+            allow_sensitive: mutate_kind == .ControlSensitive,
         }
-        let env = if call.name == "ha_control" {
-            execute_ha_control(exec_req, move snap, app.journal)
-        } else {
-            // Serialize concurrent ha_edit mutations per site so revision checks, backups, writes, and read-backs cannot interleave.
-            let edit_lock = app.site_edit_locks[site_idx].share()
-            defer std.sync.Shared.release_mutex(move edit_lock)
-            let site_slot = app.mirror_slots[site_idx].share()
-            defer std.sync.Shared.release_mutex(move site_slot)
-            std.sync.Shared.with_mutex<u64, ToolEnvelope>(edit_lock) { _ =>
-                execute_ha_edit(exec_req, site_slot, app.journal, app.event_bus)
+        let env = match mutate_kind {
+            .Control | .ControlSensitive => execute_ha_control(exec_req, move snap, app.journal),
+            .Edit => {
+                // Serialize concurrent ha_edit mutations per site so revision checks, backups, writes, and read-backs cannot interleave.
+                let edit_lock = app.site_edit_locks[site_idx].share()
+                defer std.sync.Shared.release_mutex(move edit_lock)
+                let site_slot = app.mirror_slots[site_idx].share()
+                defer std.sync.Shared.release_mutex(move site_slot)
+                std.sync.Shared.with_mutex<u64, ToolEnvelope>(edit_lock) { _ =>
+                    execute_ha_edit(exec_req, site_slot, app.journal, app.event_bus)
+                }
             }
         }
         // Latch auth_invalid onto the live site mirror on explicit HA_AUTH_INVALID sentinel errors

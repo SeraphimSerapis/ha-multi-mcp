@@ -26,6 +26,9 @@ pub struct PlannedControlCall {
     pub expected_state: Option<str> = .None
     pub timeout_ms: u64 = DEFAULT_WAIT_TIMEOUT_MS
     pub non_idempotent: bool = false
+    pub sensitive: bool = false
+    pub unverified: bool = false
+    pub data_entity_count: u64 = 0u64
 }
 
 pub fn sha256_hex(text: str) -> str {
@@ -191,8 +194,25 @@ priv fn sort_strings_asc(mut items: Vec<str>) {
     }
 }
 
+priv fn format_target_list(items: [str]) -> str {
+    let out = ""
+    let max_show = if items.len() < 5u64 { items.len() } else { 5u64 }
+    for i in 0..max_show {
+        if i > 0u64 { out.push(", ") }
+        out.push("'")
+        out.push(items[i])
+        out.push("'")
+    }
+    if items.len() > max_show {
+        let rem = items.len() - max_show
+        out.push(" (+${rem} more)")
+    }
+    move out
+}
+
 // Expand explicit entity_ids, areas, floors, labels, and devices against the site's mirror.
-// Returns .Err if domain is excluded, ANY referenced entity is invalid/excluded, selector matches 0, or cap exceeded.
+// Returns .Err if domain is excluded, ANY referenced entity is invalid/excluded, selector matches 0,
+// mirror is unready for group/sensitivity verification, or cap exceeded.
 pub fn expand_control_targets(
     mirror: SiteMirror,
     domain: str,
@@ -214,9 +234,9 @@ pub fn expand_control_targets(
         if is_entity_excluded(mirror.config.exclusions, eid) {
             return .Err("Entity '${eid}' was not found on site '${mirror.config.name}'.")
         }
-        // Recursively expand group / platform-group targets before exclusion and cap checks.
+        // Recursively expand group / platform-group targets before exclusion, sensitivity, and cap checks.
         let members: Vec<str> = []
-        expand_group_members(mirror, eid, mut members)?
+        expand_group_members(mirror, eid, mut members, 0u64, true)?
         for mi in 0..members.len() {
             if is_entity_excluded(mirror.config.exclusions, members[mi]) {
                 return .Err("Group '${eid}' covers an excluded entity on site '${mirror.config.name}'.")
@@ -230,6 +250,9 @@ pub fn expand_control_targets(
 
     let has_selector = !area_ids.is_empty() || !floor_ids.is_empty() || !label_ids.is_empty() || !device_ids.is_empty()
     if has_selector {
+        if mirror.registry.mirror_status != "ready" {
+            return .Err("Cannot expand target selectors while mirror is '${mirror.registry.mirror_status}'; retry once mirror is ready.")
+        }
         for i in 0..mirror.registry.search_index.len() {
             let rec = mirror.registry.search_index[i]
             // Match HA 2026.12 helpers/target.py: indirect selectors always skip disabled & hidden entities.
@@ -281,7 +304,7 @@ pub fn expand_control_targets(
             if matched_direct_lbl || (matched_indirect && !rec.has_entity_category) {
                 if is_entity_excluded(mirror.config.exclusions, rec.entity_id) { continue }
                 let members: Vec<str> = []
-                expand_group_members(mirror, rec.entity_id, mut members)?
+                expand_group_members(mirror, rec.entity_id, mut members, 0u64, true)?
                 for mi in 0..members.len() {
                     if is_entity_excluded(mirror.config.exclusions, members[mi]) {
                         return .Err("Selector matched group '${rec.entity_id}' covering an excluded entity on site '${mirror.config.name}'.")
@@ -304,9 +327,18 @@ pub fn expand_control_targets(
     .Ok(move out)
 }
 
+priv struct ExpandedStepAnalysis {
+    targets: Vec<str>
+    data_entity_count: u64
+    non_idempotent: bool
+    sensitive: bool
+    unverified: bool
+}
+
 priv layer ControlPlanHost(
     plan: std.sync.Shared<std.sync.Mutex<Vec<PlannedControlCall>>>,
     mirror_snap: std.sync.Shared<std.sync.Mutex<SiteMirror>>,
+    allow_sensitive: bool,
 ): lua.Host {
     let proposals: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
 
@@ -316,8 +348,13 @@ priv layer ControlPlanHost(
         if name != "__ha_propose" {
             fail lua.Error.host("Unknown host function '${name}'")
         }
+        let tool_name = if allow_sensitive { "ha_control_sensitive" } else { "ha_control" }
         let prev = proposals.fetch_add(1u64, std.sync.Ordering.AcqRel)
-        if prev >= MAX_CONTROL_BATCH {
+        let max_batch: u64 = if allow_sensitive { 1u64 } else { MAX_CONTROL_BATCH }
+        if prev >= max_batch {
+            if allow_sensitive {
+                fail lua.Error { kind: .Limit, message: "ha_control_sensitive is capped to 1 service call per request (no batching)." }
+            }
             fail lua.Error { kind: .Limit, message: "ha_control batch cap (${MAX_CONTROL_BATCH}) exceeded" }
         }
         if args.len() < 2u64 {
@@ -326,8 +363,8 @@ priv layer ControlPlanHost(
         let op = args[0].to_str() ?? fail lua.Error.host("Control op must be a string")
         let tbl = args[1].clone()
         let tbl_json = lua_to_json_str(tbl)?
-        let tbl_val = std.json.Value.parse(tbl_json) ?? fail lua.Error.host("Malformed JSON in ha_control arguments")
-        match reject_echoed_redaction_markers(tbl_val, "ha_control arguments") {
+        let tbl_val = std.json.Value.parse(tbl_json) ?? fail lua.Error.host("Malformed JSON in ${tool_name} arguments")
+        match reject_echoed_redaction_markers(tbl_val, "${tool_name} arguments") {
             .Ok(()) => (),
             .Err(msg) => fail lua.Error.host(msg),
         }
@@ -438,11 +475,11 @@ priv layer ControlPlanHost(
                 else if service == "turn_off" { expected_state = .Some("off") }
             }
         } else {
-            fail lua.Error.host("Unknown ha_control op '${op}'")
+            fail lua.Error.host("Unknown ${tool_name} op '${op}'")
         }
 
         if is_control_service_denied(domain, service) {
-            fail lua.Error.host("Service '${domain}.${service}' is denied by ha_control safety policy.")
+            fail lua.Error.host("Service '${domain}.${service}' is denied by ${tool_name} safety policy.")
         }
 
         // Direct script invocation (e.g. script.secret_action) MUST check entity exclusions on script.<service>.
@@ -458,7 +495,7 @@ priv layer ControlPlanHost(
         if script_check_err is .Some(msg) { fail lua.Error.host(msg) }
 
         // Inspect service_data for embedded entity maps/lists (e.g. `scene.apply` `data.entities`)
-        // and enforce site exclusions + non-idempotent target caps without penalizing benign dotted text.
+        // and enforce site exclusions + risk tiers + non-idempotent target caps without penalizing benign dotted text.
         let explicit_data_entities: Vec<str> = []
         let scanned_data_tokens: Vec<str> = []
         if data_json != "{}" && !data_json.is_empty() {
@@ -469,7 +506,8 @@ priv layer ControlPlanHost(
             }
         }
 
-        let expanded = std.sync.Shared.with_mutex<SiteMirror, Result<(Vec<str>, bool), str>>(mirror_snap) { m =>
+        let is_direct_script_svc = domain == "script" && service != "turn_on" && service != "turn_off" && service != "toggle" && service != "reload"
+        let expanded = std.sync.Shared.with_mutex<SiteMirror, Result<ExpandedStepAnalysis, str>>(mirror_snap) { m =>
             let targets = match expand_control_targets(
                 m,
                 domain,
@@ -482,6 +520,83 @@ priv layer ControlPlanHost(
                 .Ok(v) => move v,
                 .Err(msg) => return .Err(move msg),
             }
+            let sensitive_targets: Vec<str> = []
+            let unverified_targets: Vec<str> = []
+            let member_risks: Vec<RiskTier> = []
+
+            // Check pre-expansion explicit entities pinned in sensitive_entities (prevents bypassing group-level pins).
+            for j in 0..raw_entities.len() {
+                let reid = std.text.ascii_lower_str(raw_entities[j].trim())
+                if !reid.is_empty() && matches_sensitive_entity(m.config.sensitivity, reid) {
+                    push_unique_str(mut sensitive_targets, reid)
+                    member_risks.push(.Sensitive)
+                }
+            }
+            // Also catch selector-matched groups pinned in sensitive_entities (F4: area/floor/label/device -> pinned group).
+            let has_sel = !area_ids.is_empty() || !floor_ids.is_empty() || !label_ids.is_empty() || !device_ids.is_empty()
+            if has_sel {
+                let dom_l = std.text.ascii_lower_str(domain.trim())
+                for si in 0..m.registry.search_index.len() {
+                    let rec = m.registry.search_index[si]
+                    if rec.disabled || rec.hidden { continue }
+                    if !dom_l.is_empty() && dom_l != "homeassistant" && rec.domain != dom_l { continue }
+                    if !matches_sensitive_entity(m.config.sensitivity, rec.entity_id) { continue }
+                    if is_entity_excluded(m.config.exclusions, rec.entity_id) { continue }
+                    let m_area = for j in 0..area_ids.len() {
+                        let a = std.text.ascii_lower_str(area_ids[j].trim())
+                        if rec.area_id_lower == a || rec.area_lower == a { break true }
+                    } else { false }
+                    let m_floor = for j in 0..floor_ids.len() {
+                        if rec.floor_id_lower == std.text.ascii_lower_str(floor_ids[j].trim()) { break true }
+                    } else { false }
+                    let m_dev = for j in 0..device_ids.len() {
+                        if rec.device_id_lower == std.text.ascii_lower_str(device_ids[j].trim()) { break true }
+                    } else { false }
+                    let m_dlbl = for j in 0..label_ids.len() {
+                        let want = std.text.ascii_lower_str(label_ids[j].trim())
+                        if for k in 0..rec.labels_lower.len() { if rec.labels_lower[k] == want { break true } } else { false } { break true }
+                    } else { false }
+                    let m_ilbl = for j in 0..label_ids.len() {
+                        let want = std.text.ascii_lower_str(label_ids[j].trim())
+                        if for k in 0..rec.inherited_labels_lower.len() { if rec.inherited_labels_lower[k] == want { break true } } else { false } { break true }
+                    } else { false }
+                    if m_dlbl || ((m_area || m_floor || m_dev || m_ilbl) && !rec.has_entity_category) {
+                        push_unique_str(mut sensitive_targets, rec.entity_id)
+                        member_risks.push(.Sensitive)
+                    }
+                }
+            }
+            // Check direct script.<name> invocation sensitivity (after exclusion check above).
+            if is_direct_script_svc {
+                let sc_eid = "script.${service}"
+                let sc_risk = classify_entity_risk_in_mirror(m, sc_eid)
+                member_risks.push(sc_risk)
+                match sc_risk {
+                    .Unverified => push_unique_str(mut unverified_targets, sc_eid),
+                    .Sensitive => push_unique_str(mut sensitive_targets, sc_eid),
+                    .Routine => (),
+                }
+            }
+            // Classify every expanded target (including scene.* container members and cover device_class).
+            let extra_scene_sens_count: u64 = 0u64
+            for k in 0..targets.len() {
+                let tr = classify_entity_risk_in_mirror(m, targets[k])
+                member_risks.push(tr)
+                match tr {
+                    .Unverified => push_unique_str(mut unverified_targets, targets[k]),
+                    .Sensitive => push_unique_str(mut sensitive_targets, targets[k]),
+                    .Routine => (),
+                }
+                // F3: count distinct sensitive members inside scene.* toward the sensitive 1-entity cap.
+                if entity_domain(targets[k]) == "scene" {
+                    let seen_s: Vec<str> = []
+                    let sc_cnt = count_sensitive_container_members(m, targets[k], mut seen_s)
+                    if sc_cnt > 1u64 {
+                        extra_scene_sens_count += sc_cnt - 1u64
+                    }
+                }
+            }
+
             let any_data_non_idemp = false
             let expanded_data_entities: Vec<str> = []
             for j in 0..explicit_data_entities.len() {
@@ -490,14 +605,24 @@ priv layer ControlPlanHost(
                 if is_entity_excluded(m.config.exclusions, deid) {
                     return .Err("Entity '${deid}' in service_data was not found on site '${m.config.name}'.")
                 }
+                if matches_sensitive_entity(m.config.sensitivity, deid) {
+                    push_unique_str(mut sensitive_targets, deid)
+                }
                 let dmembers: Vec<str> = []
-                expand_group_members(m, deid, mut dmembers)?
+                expand_group_members(m, deid, mut dmembers, 0u64, true)?
                 for mi in 0..dmembers.len() {
                     if is_entity_excluded(m.config.exclusions, dmembers[mi]) {
                         return .Err("Group '${deid}' in service_data covers an excluded entity on site '${m.config.name}'.")
                     }
                     push_unique_str(mut expanded_data_entities, dmembers[mi])
-                    if is_non_idempotent_domain(entity_domain(dmembers[mi])) {
+                    let drisk = classify_entity_risk_in_mirror(m, dmembers[mi])
+                    member_risks.push(drisk)
+                    if drisk == .Unverified {
+                        push_unique_str(mut unverified_targets, dmembers[mi])
+                    } else if drisk == .Sensitive {
+                        push_unique_str(mut sensitive_targets, dmembers[mi])
+                    }
+                    if is_non_idempotent_domain(entity_domain(dmembers[mi])) || drisk != .Routine {
                         any_data_non_idemp = true
                     }
                 }
@@ -508,19 +633,34 @@ priv layer ControlPlanHost(
                 if is_entity_excluded(m.config.exclusions, deid) {
                     return .Err("Entity '${deid}' in service_data was not found on site '${m.config.name}'.")
                 }
+                let tok_dom = entity_domain(deid)
+                let tok_in_sens_scope = matches_sensitive_entity(m.config.sensitivity, deid)
+                    || is_sensitive_domain(m.config.sensitivity, tok_dom)
+                    || domain_has_sensitive_device_classes(m.config.sensitivity, tok_dom)
                 let is_known_entity = m.live.states.contains_str(deid)
                     || m.registry.entities.contains_str(deid)
                     || deid.starts_with("group.")
+                    || deid.starts_with("scene.")
                     || (site_has_exclusions(m.config.exclusions) && m.registry.mirror_status != "ready")
-                if !is_known_entity { continue }
+                if !is_known_entity && !tok_in_sens_scope { continue }
+                if matches_sensitive_entity(m.config.sensitivity, deid) {
+                    push_unique_str(mut sensitive_targets, deid)
+                }
                 let dmembers: Vec<str> = []
-                expand_group_members(m, deid, mut dmembers)?
+                expand_group_members(m, deid, mut dmembers, 0u64, true)?
                 for mi in 0..dmembers.len() {
                     if is_entity_excluded(m.config.exclusions, dmembers[mi]) {
                         return .Err("Group '${deid}' in service_data covers an excluded entity on site '${m.config.name}'.")
                     }
                     push_unique_str(mut expanded_data_entities, dmembers[mi])
-                    if is_non_idempotent_domain(entity_domain(dmembers[mi])) {
+                    let drisk = classify_entity_risk_in_mirror(m, dmembers[mi])
+                    member_risks.push(drisk)
+                    if drisk == .Unverified {
+                        push_unique_str(mut unverified_targets, dmembers[mi])
+                    } else if drisk == .Sensitive {
+                        push_unique_str(mut sensitive_targets, dmembers[mi])
+                    }
+                    if is_non_idempotent_domain(entity_domain(dmembers[mi])) || drisk != .Routine {
                         any_data_non_idemp = true
                     }
                 }
@@ -528,16 +668,79 @@ priv layer ControlPlanHost(
             if expanded_data_entities.len() > MAX_EXPANDED_TARGETS {
                 return .Err("Entity count in service_data exceeds safety cap of ${MAX_EXPANDED_TARGETS} entities.")
             }
-            let combined_count = targets.len() + expanded_data_entities.len()
-            if (is_non_idempotent_service(domain, service) || any_data_non_idemp) && combined_count > 1u64 {
+
+            // Sensitive services (raw-protocol / custom firmware / bus-write calls) ALWAYS classify as
+            // sensitive after exclusions and service denylist checks, and routine_entities MUST NOT demote them.
+            let svc_sensitive = is_sensitive_service(m.config.sensitivity, domain, service)
+            if svc_sensitive {
+                push_unique_str(mut sensitive_targets, "${domain}.${service}")
+            }
+
+            // Targetless calls on sensitive domains or device_class-mapped domains belong to the sensitive tier.
+            if targets.is_empty() && expanded_data_entities.is_empty() && !is_direct_script_svc {
+                if is_sensitive_domain(m.config.sensitivity, domain) || domain_has_sensitive_device_classes(m.config.sensitivity, domain) {
+                    push_unique_str(mut sensitive_targets, "${domain}.${service}")
+                    member_risks.push(.Sensitive)
+                }
+            }
+
+            let step_risk_agg = classify_step_risk(svc_sensitive, aggregate_step_risk(member_risks.view_of()))
+            if step_risk_agg == .Unverified || !unverified_targets.is_empty() {
+                sort_strings_asc(mut unverified_targets)
+                return .Err("Cannot verify risk tier or group membership for ${format_target_list(unverified_targets.view_of())} while mirror is '${m.registry.mirror_status}'; retry once mirror is ready.")
+            }
+
+            let step_sensitive = step_risk_agg == .Sensitive || !sensitive_targets.is_empty()
+            if !allow_sensitive && step_sensitive {
+                sort_strings_asc(mut sensitive_targets)
+                return .Err("SENSITIVE_TARGET_REQUIRED: Sensitive target(s) ${format_target_list(sensitive_targets.view_of())} cannot be controlled via ha_control on site '${m.config.name}'. Call ha_control_sensitive instead (approval-gated, 1 call and 1 target entity per request).")
+            }
+
+            let combined_count = targets.len() + expanded_data_entities.len() + extra_scene_sens_count
+            let all_targets_cover_only = !targets.is_empty() && expanded_data_entities.is_empty() && for k in 0..targets.len() {
+                if entity_domain(targets[k]) != "cover" { break false }
+            } else {
+                true
+            }
+            let any_target_non_idemp_dom = any_data_non_idemp || is_non_idempotent_domain(domain) || for k in 0..targets.len() {
+                if is_non_idempotent_domain(entity_domain(targets[k])) { break true }
+            } else {
+                false
+            }
+            let step_risk: RiskTier = if step_sensitive { .Sensitive } else { .Routine }
+            let cap_dec = check_control_caps(ControlCapQuery {
+                allow_sensitive,
+                target_risk: step_risk,
+                is_toggle: std.text.ascii_lower_str(service.trim()) == "toggle",
+                is_idempotent_cover_svc: is_idempotent_cover_service(domain, service),
+                target_is_non_idempotent_domain: any_target_non_idemp_dom,
+                target_is_cover_only: all_targets_cover_only,
+                call_count: 1u64,
+                target_count: combined_count,
+            })
+            if cap_dec == .Deny {
+                if allow_sensitive {
+                    return .Err("ha_control_sensitive is capped to 1 target entity per call (matched ${combined_count}). Target one entity directly.")
+                }
                 return .Err("Non-idempotent service '${domain}.${service}' is capped to 1 target entity per call (matched ${combined_count}).")
             }
-            .Ok((move targets, any_data_non_idemp))
+
+            let cover_svc_idemp = !allow_sensitive && !step_sensitive && is_idempotent_cover_service(domain, service) && all_targets_cover_only
+            let step_non_idemp = allow_sensitive || step_sensitive || std.text.ascii_lower_str(service.trim()) == "toggle" || (!cover_svc_idemp && any_target_non_idemp_dom)
+
+            .Ok(ExpandedStepAnalysis {
+                targets: move targets,
+                data_entity_count: expanded_data_entities.len() + extra_scene_sens_count,
+                non_idempotent: step_non_idemp,
+                sensitive: step_sensitive,
+                unverified: false,
+            })
         }
-        let (target_eids, data_non_idemp) = match move expanded {
-            .Ok(pair) => move pair,
+        let analysis = match move expanded {
+            .Ok(a) => move a,
             .Err(msg) => fail lua.Error.host(msg),
         }
+        let target_eids = move analysis.targets
         if expected_state.is_none() {
             if auto_power_expected is .Some(pw) {
                 let all_binary = !target_eids.is_empty() && for k in 0..target_eids.len() {
@@ -550,14 +753,6 @@ priv layer ControlPlanHost(
                 }
             }
         }
-        // Check non-idempotency on BOTH service domain AND every expanded target/data entity's domain
-        // (prevents homeassistant.turn_on and scene.apply from bypassing non-idempotent 1-target/1-call caps).
-        let target_non_idemp = data_non_idemp || for k in 0..target_eids.len() {
-            if is_non_idempotent_domain(entity_domain(target_eids[k])) { break true }
-        } else {
-            false
-        }
-        let non_idemp = is_non_idempotent_service(domain, service) || target_non_idemp
 
         let step_num = std.sync.Shared.with_mutex<Vec<PlannedControlCall>, u64>(plan) { mut p =>
             p.push(PlannedControlCall {
@@ -568,7 +763,10 @@ priv layer ControlPlanHost(
                 wait,
                 expected_state: move expected_state,
                 timeout_ms,
-                non_idempotent: non_idemp,
+                non_idempotent: analysis.non_idempotent,
+                sensitive: analysis.sensitive,
+                unverified: analysis.unverified,
+                data_entity_count: analysis.data_entity_count,
             })
             p.len()
         }
@@ -581,29 +779,62 @@ priv layer ControlPlanHost(
 }
 
 // Validate a complete proposed plan before journaling or dispatching anything.
-pub fn validate_control_plan(plan: [PlannedControlCall]) -> Result<(), str> {
+pub fn validate_control_plan(plan: [PlannedControlCall], allow_sensitive: bool = false) -> Result<(), str> {
+    let tool_name = if allow_sensitive { "ha_control_sensitive" } else { "ha_control" }
     if plan.is_empty() {
-        return .Err("ha_control script proposed zero service calls. Call ha.power{...} or ha.call{...}.")
+        return .Err("${tool_name} script proposed zero service calls. Call ha.power{...} or ha.call{...}.")
+    }
+    if allow_sensitive && plan.len() > 1u64 {
+        return .Err("ha_control_sensitive is capped to 1 service call per request (no batching).")
     }
     if plan.len() > MAX_CONTROL_BATCH {
-        return .Err("ha_control batch exceeds max ${MAX_CONTROL_BATCH} calls.")
+        return .Err("${tool_name} batch exceeds max ${MAX_CONTROL_BATCH} calls.")
     }
     let has_non_idempotent = false
     for i in 0..plan.len() {
         let step = plan[i]
-        reject_echoed_redaction_markers(to_json_value(step.clone()), "ha_control plan")?
+        reject_echoed_redaction_markers(to_json_value(step.clone()), "${tool_name} plan")?
         if is_control_service_denied(step.domain, step.service) {
             return .Err("Service '${step.domain}.${step.service}' is denied by policy.")
         }
+        if step.unverified {
+            return .Err("Cannot execute ${tool_name} plan with unverified target risk tier or group membership.")
+        }
+        if !allow_sensitive && step.sensitive {
+            return .Err("SENSITIVE_TARGET_REQUIRED: Sensitive target in '${step.domain}.${step.service}' cannot be controlled via ha_control. Use ha_control_sensitive (1 call, 1 entity per request) instead.")
+        }
+        let total_targets = step.entity_ids.len() + step.data_entity_count
+        let step_risk: RiskTier = if step.unverified { .Unverified } else if step.sensitive { .Sensitive } else { .Routine }
+        let all_cover_only = !step.entity_ids.is_empty() && step.data_entity_count == 0u64 && for k in 0..step.entity_ids.len() {
+            if entity_domain(step.entity_ids[k]) != "cover" { break false }
+        } else {
+            true
+        }
+        let step_cap = check_control_caps(ControlCapQuery {
+            allow_sensitive,
+            target_risk: step_risk,
+            is_toggle: std.text.ascii_lower_str(step.service.trim()) == "toggle",
+            is_idempotent_cover_svc: is_idempotent_cover_service(step.domain, step.service),
+            target_is_non_idempotent_domain: step.non_idempotent,
+            target_is_cover_only: all_cover_only,
+            call_count: plan.len(),
+            target_count: total_targets,
+        })
+        if step_cap == .Deny {
+            if allow_sensitive {
+                return .Err("ha_control_sensitive is capped to 1 call and 1 target entity per request (matched ${total_targets}).")
+            }
+            if step.non_idempotent && plan.len() > 1u64 {
+                return .Err("Non-idempotent calls (toggle/lock/sensitive cover/script/scene/button) cannot be batched; run 1 per ${tool_name} call.")
+            }
+            return .Err("Non-idempotent service '${step.domain}.${step.service}' is capped to 1 target entity per call.")
+        }
         if step.non_idempotent {
             has_non_idempotent = true
-            if step.entity_ids.len() > 1u64 {
-                return .Err("Non-idempotent service '${step.domain}.${step.service}' is capped to 1 target entity per call.")
-            }
         }
     }
     if has_non_idempotent && plan.len() > 1u64 {
-        return .Err("Non-idempotent calls (toggle/lock/cover/script/scene/button) cannot be batched; run 1 per ha_control call.")
+        return .Err("Non-idempotent calls (toggle/lock/sensitive cover/script/scene/button) cannot be batched; run 1 per ${tool_name} call.")
     }
     .Ok(())
 }
@@ -837,6 +1068,7 @@ pub struct ControlExecRequest {
     pub code: str
     pub data_dir: str
     pub sip_seed: [u8; 16]
+    pub allow_sensitive: bool = false
 }
 
 @derive(Copy)
@@ -862,13 +1094,30 @@ pub fn classify_control_batch_status(f: ControlBatchFlags) -> JournalStatus {
     }
 }
 
+priv fn sensitive_required_err(site: str, raw_msg: str) -> ToolEnvelope {
+    let prefix = "SENSITIVE_TARGET_REQUIRED: "
+    let clean = if raw_msg.starts_with(prefix) {
+        raw_msg[prefix.len()..raw_msg.len()].clone()
+    } else {
+        raw_msg.clone()
+    }
+    err_envelope(.Some(site.clone()), ToolError {
+        code: "SENSITIVE_TARGET_REQUIRES_APPROVAL",
+        message: move clean,
+        retry_safe: .Some(false),
+        hint: .Some("Use ha_control_sensitive with a single entity target and unique operation_id."),
+    })
+}
+
 // End-to-end Lua-proposes -> validate -> fsync journal -> host-executes -> finish_intent coordinator.
 pub fn execute_ha_control(
     req: ControlExecRequest,
     move mirror_snapshot: SiteMirror,
     journal_shared: std.sync.Shared<std.sync.Mutex<JournalStore>>,
 ) -> ToolEnvelope needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
-    match reject_echoed_redaction_markers(std.json.Value.Str { value: req.code.clone() }, "ha_control script") {
+    let tool_name = if req.allow_sensitive { "ha_control_sensitive" } else { "ha_control" }
+    let tier_tag = if req.allow_sensitive { "sensitive" } else { "routine" }
+    match reject_echoed_redaction_markers(std.json.Value.Str { value: req.code.clone() }, "${tool_name} script") {
         .Ok(()) => (),
         .Err(msg) => return err_envelope(.Some(req.site.clone()), ToolError {
             code: "REDACTED_ECHO_BLOCKED",
@@ -876,7 +1125,7 @@ pub fn execute_ha_control(
             retry_safe: .Some(false),
         }),
     }
-    match reject_echoed_redaction_markers(std.json.Value.Str { value: req.operation_id.clone() }, "ha_control operation_id") {
+    match reject_echoed_redaction_markers(std.json.Value.Str { value: req.operation_id.clone() }, "${tool_name} operation_id") {
         .Ok(()) => (),
         .Err(msg) => return err_envelope(.Some(req.site.clone()), ToolError {
             code: "REDACTED_ECHO_BLOCKED",
@@ -909,7 +1158,7 @@ pub fn execute_ha_control(
     defer std.sync.Shared.release_mutex(move snap_for_host)
 
     let full_src = "${CONTROL_LUA_PRELUDE}\n${req.code}"
-    provide { ControlPlanHost(plan_shared, snap_for_host) } {
+    provide { ControlPlanHost(plan_shared, snap_for_host, req.allow_sensitive) } {
         try {
             let _ = vm.eval_with_host(std.bytes.of_str(full_src).view_of())?
         } catch {
@@ -917,6 +1166,10 @@ pub fn execute_ha_control(
                 return err_envelope(.Some(req.site.clone()), ToolError { code: "LUA_LIMIT_EXCEEDED", message, retry_safe: .Some(false) })
             }
             lua.Error { message, .. } => {
+                if message.contains("SENSITIVE_TARGET_REQUIRED:") {
+                    let idx = message.find("SENSITIVE_TARGET_REQUIRED:") ?? 0u64
+                    return sensitive_required_err(req.site, message[idx..message.len()])
+                }
                 return err_envelope(.Some(req.site.clone()), ToolError { code: "CONTROL_PLAN_ERROR", message, retry_safe: .Some(false) })
             }
         }
@@ -927,12 +1180,18 @@ pub fn execute_ha_control(
         for i in 0..p.len() { out.push(p[i].clone()) }
         move out
     }
-    match validate_control_plan(steps.view_of()) {
-        .Err(msg) => return err_envelope(.Some(req.site.clone()), ToolError { code: "CONTROL_POLICY_ERROR", message: move msg, retry_safe: .Some(false) }),
+    match validate_control_plan(steps.view_of(), req.allow_sensitive) {
+        .Err(msg) => {
+            if msg.starts_with("SENSITIVE_TARGET_REQUIRED:") {
+                return sensitive_required_err(req.site, msg)
+            }
+            return err_envelope(.Some(req.site.clone()), ToolError { code: "CONTROL_POLICY_ERROR", message: move msg, retry_safe: .Some(false) })
+        }
         .Ok(()) => (),
     }
 
-    let plan_hash = sha256_hex("${req.site}|${std.json.encode(steps)}")
+    // Bind tool name + risk tier into plan_hash so routine/sensitive operation_ids cannot cross-replay.
+    let plan_hash = sha256_hex("${tool_name}|${tier_tag}|${req.site}|${std.json.encode(steps)}")
     let ikey = IntentKey {
         principal: req.principal.clone(),
         site: req.site.clone(),
@@ -966,7 +1225,7 @@ pub fn execute_ha_control(
             obj.push("replayed", std.json.Value.Bool { value: true })
             obj.push("operation_id", std.json.Value.Str { value: req.operation_id.clone() })
             let was_failed = false
-            let sum_msg = "Previous ha_control attempt failed"
+            let sum_msg = "Previous ${tool_name} attempt failed"
             if rec_opt is .Some(r) {
                 obj.push("status", std.json.Value.Str { value: journal_status_label(r.status) })
                 obj.push("summary", std.json.Value.Str { value: r.summary.clone() })
@@ -1036,7 +1295,7 @@ pub fn execute_ha_control(
         accepted_only,
     })
     let final_status = journal_status_label(final_jstatus)
-    let summary_text = "${steps.len()} step(s) -> ${final_status}"
+    let summary_text = "[${tool_name}] ${steps.len()} step(s) -> ${final_status}"
     let journal_ok = std.sync.Shared.with_mutex<JournalStore, bool>(journal_shared) { mut j =>
         try {
             finish_intent(req.data_dir, mut j, ikey, IntentOutcome {
@@ -1281,5 +1540,548 @@ test "control indirect selectors skip hidden and config/diagnostic entities and 
     match expand_control_targets(m, "switch", [], [], [], ["direct_cfg"], []) {
         .Ok(v) => assert v == ["switch.plug_led"],
         .Err(_) => assert false,
+    }
+}
+
+test "control risk tiers: sensitive domains, cover device_class, cover groups, overrides, batching, and unready fail-closed" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.create_dir_mode("/data", 448u32)?
+            let j_shared = std.sync.Shared.new_mutex<JournalStore>(JournalStore {})
+            defer std.sync.Shared.release_mutex(move j_shared)
+
+            let sens_ents: Vec<str> = ["switch.water_main", "script.unlock_house", "cover.pinned_shutter", "cover.pinned_group", "lock.conflict_lock"]
+            let rout_ents: Vec<str> = ["lock.playroom", "cover.toy_gate", "lock.conflict_lock", "lock.excluded_lock", "sensor.front_lock_battery"]
+            let sens = match validate_sensitivity_rules(
+                default_sensitive_domains().view_of(),
+                default_sensitive_services().view_of(),
+                default_sensitive_device_classes(),
+                sens_ents.view_of(),
+                rout_ents.view_of(),
+            ) {
+                .Ok(r) => move r,
+                .Err(_) => fail std.NotFound {},
+            }
+
+            let m = SiteMirror {
+                config: SiteConfig {
+                    name: "home",
+                    url: "http://192.0.2.10:8123",
+                    token: "",
+                    policy: .Control,
+                    exclusions: parse_exclusion_rules("camera", "lock.excluded_lock")?,
+                    sensitivity: move sens,
+                },
+            }
+            // Start with ready mirror and populated covers, locks, alarms, valves, sirens, groups, and scenes.
+            m.registry.mirror_status = "ready"
+            apply_areas_json(mut m.registry, std.json.Value.parse(r#"[{"area_id":"garage","name":"Garage"},{"area_id":"living","name":"Living"},{"area_id":"pinned_area","name":"Pinned Area"}]"#)?)
+            apply_entities_json(mut m.registry, std.json.Value.parse(
+                r#"[
+                    {"entity_id":"cover.living_shutter","name":"Living Shutter","area_id":"living","platform":"shelly"},
+                    {"entity_id":"cover.bedroom_blind","name":"Bedroom Blind","area_id":"living","platform":"shelly"},
+                    {"entity_id":"cover.office_plain","name":"Office Plain","area_id":"living","platform":"mqtt"},
+                    {"entity_id":"cover.pinned_shutter","name":"Pinned Shutter","area_id":"living","platform":"shelly"},
+                    {"entity_id":"cover.pinned_group","name":"Pinned Group","area_id":"pinned_area","platform":"group"},
+                    {"entity_id":"cover.garage_door","name":"Garage Door","area_id":"garage","platform":"ratgdo"},
+                    {"entity_id":"cover.front_gate","name":"Front Gate","area_id":"garage","platform":"ratgdo"},
+                    {"entity_id":"cover.toy_gate","name":"Toy Gate","area_id":"living","platform":"mqtt"},
+                    {"entity_id":"cover.all_blinds","name":"All Blinds","area_id":"living","platform":"group"},
+                    {"entity_id":"cover.all_covers","name":"All Covers","area_id":"garage","platform":"group"},
+                    {"entity_id":"light.garage_lamp","name":"Garage Lamp","area_id":"garage","platform":"hue"},
+                    {"entity_id":"lock.front_door","name":"Front Lock","area_id":"living","platform":"zwave"},
+                    {"entity_id":"lock.playroom","name":"Playroom Lock","area_id":"living","platform":"zwave"},
+                    {"entity_id":"lock.conflict_lock","name":"Conflict Lock","area_id":"living","platform":"zwave"},
+                    {"entity_id":"lock.excluded_lock","name":"Excluded Lock","area_id":"living","platform":"zwave"},
+                    {"entity_id":"valve.main_water","name":"Main Water","area_id":"garage","platform":"zwave"},
+                    {"entity_id":"siren.hallway","name":"Hallway Siren","area_id":"living","platform":"zwave"},
+                    {"entity_id":"alarm_control_panel.home","name":"Home Alarm","area_id":"living","platform":"alarmo"},
+                    {"entity_id":"switch.water_main","name":"Water Main Switch","area_id":"garage","platform":"shelly"},
+                    {"entity_id":"sensor.front_lock_battery","name":"Front Lock Battery","area_id":"living","platform":"zwave_js"},
+                    {"entity_id":"sensor.back_lock_battery","name":"Back Lock Battery","area_id":"living","platform":"zwave_js"}
+                ]"#
+            )?)
+            let _ = m.live.states.put("cover.living_shutter", StateRecord { entity_id: "cover.living_shutter", state: "open", device_class: .Some("shutter") })
+            let _ = m.live.states.put("cover.bedroom_blind", StateRecord { entity_id: "cover.bedroom_blind", state: "open", device_class: .Some("blind") })
+            let _ = m.live.states.put("cover.office_plain", StateRecord { entity_id: "cover.office_plain", state: "open", device_class: .None })
+            let _ = m.live.states.put("cover.pinned_shutter", StateRecord { entity_id: "cover.pinned_shutter", state: "open", device_class: .Some("shutter") })
+            let _ = m.live.states.put("cover.garage_door", StateRecord { entity_id: "cover.garage_door", state: "closed", device_class: .Some("garage") })
+            let _ = m.live.states.put("cover.front_gate", StateRecord { entity_id: "cover.front_gate", state: "closed", device_class: .Some("gate") })
+            let _ = m.live.states.put("cover.toy_gate", StateRecord { entity_id: "cover.toy_gate", state: "closed", device_class: .Some("gate") })
+            let _ = m.live.states.put("cover.all_blinds", StateRecord {
+                entity_id: "cover.all_blinds",
+                state: "open",
+                attributes_redacted: std.json.Value.parse(r#"{"entity_id":["cover.living_shutter","cover.bedroom_blind","cover.office_plain"]}"#)?,
+            })
+            let _ = m.live.states.put("cover.all_covers", StateRecord {
+                entity_id: "cover.all_covers",
+                state: "open",
+                attributes_redacted: std.json.Value.parse(r#"{"entity_id":["cover.living_shutter","cover.garage_door"]}"#)?,
+            })
+            let _ = m.live.states.put("scene.routine_evening", StateRecord {
+                entity_id: "scene.routine_evening",
+                state: "2026-12-31T20:00:00Z",
+                attributes_redacted: std.json.Value.parse(r#"{"entity_id":["light.garage_lamp","cover.living_shutter"]}"#)?,
+            })
+            let _ = m.live.states.put("cover.pinned_group", StateRecord {
+                entity_id: "cover.pinned_group",
+                state: "open",
+                attributes_redacted: std.json.Value.parse(r#"{"entity_id":["cover.living_shutter","cover.bedroom_blind"]}"#)?,
+            })
+            let _ = m.live.states.put("scene.open_garage", StateRecord {
+                entity_id: "scene.open_garage",
+                state: "2026-12-31T20:00:00Z",
+                attributes_redacted: std.json.Value.parse(r#"{"entity_id":["light.garage_lamp","cover.garage_door"]}"#)?,
+            })
+            let _ = m.live.states.put("scene.unlock_two", StateRecord {
+                entity_id: "scene.unlock_two",
+                state: "2026-12-31T20:00:00Z",
+                attributes_redacted: std.json.Value.parse(r#"{"entity_id":["lock.front_door","cover.garage_door"]}"#)?,
+            })
+            let _ = m.live.states.put("light.garage_lamp", StateRecord { entity_id: "light.garage_lamp", state: "off" })
+            let _ = m.live.states.put("sensor.front_lock_battery", StateRecord { entity_id: "sensor.front_lock_battery", state: "85" })
+            let _ = m.live.states.put("sensor.back_lock_battery", StateRecord { entity_id: "sensor.back_lock_battery", state: "90" })
+            rebuild_search_index(mut m)
+
+            // 1. Direct entity risk classifications:
+            assert classify_entity_risk_in_mirror(m, "alarm_control_panel.home") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "lock.front_door") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "valve.main_water") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "siren.hallway") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "cover.garage_door") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "cover.front_gate") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "cover.unloaded_unknown") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "cover.living_shutter") == .Routine
+            assert classify_entity_risk_in_mirror(m, "cover.bedroom_blind") == .Routine
+            assert classify_entity_risk_in_mirror(m, "cover.office_plain") == .Routine
+            assert classify_entity_risk_in_mirror(m, "cover.all_blinds") == .Routine
+            assert classify_entity_risk_in_mirror(m, "cover.all_covers") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "scene.routine_evening") == .Routine
+            assert classify_entity_risk_in_mirror(m, "scene.open_garage") == .Sensitive
+            // Overrides: sensitive_entities promotes; routine_entities demotes; sensitive_entities beats routine_entities.
+            assert classify_entity_risk_in_mirror(m, "switch.water_main") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "cover.pinned_shutter") == .Sensitive
+            assert classify_entity_risk_in_mirror(m, "lock.playroom") == .Routine
+            assert classify_entity_risk_in_mirror(m, "cover.toy_gate") == .Routine
+            assert classify_entity_risk_in_mirror(m, "lock.conflict_lock") == .Sensitive
+
+            // 2. ha_control MUST reject all sensitive targets (domains, garage/gate covers, mixed cover groups,
+            //    scenes with sensitive members, area expansion hitting garage, service_data sensitive refs,
+            //    script.<name> sensitive_entities, targetless sensitive domains, homeassistant.turn_on on lock)
+            //    with SENSITIVE_TARGET_REQUIRES_APPROVAL and actionable guidance to ha_control_sensitive.
+            let sensitive_cases: Vec<(str, str)> = [
+                ("s-lock", r#"return ha.call{service='lock.unlock', target={entity_id='lock.front_door'}}"#),
+                ("s-alarm", r#"return ha.call{service='alarm_control_panel.alarm_disarm', target={entity_id='alarm_control_panel.home'}}"#),
+                ("s-valve", r#"return ha.call{service='valve.open_valve', target={entity_id='valve.main_water'}}"#),
+                ("s-siren", r#"return ha.power{id='siren.hallway', power='on'}"#),
+                ("s-garage", r#"return ha.call{service='cover.open_cover', target={entity_id='cover.garage_door'}}"#),
+                ("s-gate", r#"return ha.call{service='cover.open_cover', target={entity_id='cover.front_gate'}}"#),
+                ("s-unk-cov", r#"return ha.call{service='cover.open_cover', target={entity_id='cover.never_seen'}}"#),
+                ("s-mixed-grp", r#"return ha.call{service='cover.close_cover', target={entity_id='cover.all_covers'}}"#),
+                ("s-area-gar", r#"return ha.call{service='homeassistant.turn_on', target={area_id='garage'}}"#),
+                ("s-scene-gar", r#"return ha.call{service='scene.turn_on', target={entity_id='scene.open_garage'}}"#),
+                ("s-ha-lock", r#"return ha.call{service='homeassistant.turn_on', target={entity_id='lock.front_door'}}"#),
+                ("s-data-lock", r#"return ha.call{service='scene.apply', data={entities={['lock.front_door']={state='unlocked'}}}}"#),
+                ("s-data-cov", r#"return ha.call{service='scene.apply', data={note='cover.garage_door'}}"#),
+                ("s-ent-pin", r#"return ha.power{id='switch.water_main', power='off'}"#),
+                ("s-cov-pin", r#"return ha.call{service='cover.close_cover', target={entity_id='cover.pinned_shutter'}}"#),
+                ("s-script-pin", r#"return ha.call{service='script.unlock_house'}"#),
+                ("s-conflict", r#"return ha.call{service='lock.unlock', target={entity_id='lock.conflict_lock'}}"#),
+                ("s-targetless-lock", r#"return ha.call{service='lock.unlock'}"#),
+                ("s-targetless-cov", r#"return ha.call{service='cover.open_cover'}"#),
+                // F4: area selector matching a group pinned in sensitive_entities (even with routine members) MUST be rejected!
+                ("s-area-pinned-grp", r#"return ha.call{service='cover.close_cover', target={area_id='pinned_area'}}"#),
+                // Sensitive services: zwave_js.* on routine sibling sensor (even in routine_entities!),
+                // zha.*, deconz.configure, esphome.*, and targetless knx/modbus/remote/rfxtrx calls MUST be rejected on ha_control.
+                ("s-svc-zwave-rout", r#"return ha.call{service='zwave_js.set_value', target={entity_id='sensor.front_lock_battery'}, data={command_class=98, property='targetMode', value=0}}"#),
+                ("s-svc-zwave-cc", r#"return ha.call{service='zwave_js.invoke_cc_api', target={entity_id='sensor.back_lock_battery'}, data={command_class=98, method_name='set'}}"#),
+                ("s-svc-zwave-mc", r#"return ha.call{service='zwave_js.multicast_set_value', target={entity_id='sensor.front_lock_battery'}, data={command_class=98, value=0}}"#),
+                ("s-svc-zwave-cfg", r#"return ha.call{service='zwave_js.set_config_parameter', target={entity_id='sensor.front_lock_battery'}, data={parameter=4, value=0}}"#),
+                ("s-svc-esphome", r#"return ha.call{service='esphome.open_garage'}"#),
+                ("s-svc-zha-notgt", r#"return ha.call{service='zha.issue_zigbee_cluster_command', data={ieee='00:11:22:33:44:55:66:77', endpoint_id=1, cluster_id=257, command=1, command_type='server'}}"#),
+                ("s-svc-zha-attr", r#"return ha.call{service='zha.set_zigbee_cluster_attribute', data={ieee='00:11:22:33:44:55:66:77', endpoint_id=1, cluster_id=257, attribute=0, value=0}}"#),
+                ("s-svc-deconz", r#"return ha.call{service='deconz.configure', data={field='/lights/1/state', data={on=false}}}"#),
+                ("s-svc-remote", r#"return ha.call{service='remote.send_command', target={entity_id='sensor.front_lock_battery'}, data={command='open'}}"#),
+                ("s-svc-knx", r#"return ha.call{service='knx.send', data={address='1/0/1', payload=1}}"#),
+                ("s-svc-modbus-r", r#"return ha.call{service='modbus.write_register', data={address=1, value=1}}"#),
+                ("s-svc-modbus-c", r#"return ha.call{service='modbus.write_coil', data={address=1, state=true}}"#),
+                ("s-svc-rfxtrx", r#"return ha.call{service='rfxtrx.send', data={event='0710010041010150'}}"#),
+            ]
+            for i in 0..sensitive_cases.len() {
+                let (op_id, code) = sensitive_cases[i]
+                let r = execute_ha_control(
+                    ControlExecRequest {
+                        principal: "cred:test",
+                        site: "home",
+                        operation_id: op_id.clone(),
+                        code: code.clone(),
+                        data_dir: "/data",
+                        sip_seed: [7u8; 16],
+                        allow_sensitive: false,
+                    },
+                    clone_site_mirror(m),
+                    j_shared,
+                )
+                assert !r.ok
+                let err = r.error ?? fail std.NotFound {}
+                assert err.code == "SENSITIVE_TARGET_REQUIRES_APPROVAL"
+                assert err.message.contains("ha_control_sensitive")
+            }
+
+            // 3. Exclusion ALWAYS beats routine_entities (on BOTH ha_control and ha_control_sensitive).
+            for allow_s in [false, true] {
+                let r_ex = execute_ha_control(
+                    ControlExecRequest {
+                        principal: "cred:test",
+                        site: "home",
+                        operation_id: if allow_s { "ex-sens" } else { "ex-rout" },
+                        code: r#"return ha.call{service='lock.unlock', target={entity_id='lock.excluded_lock'}}"#,
+                        data_dir: "/data",
+                        sip_seed: [8u8; 16],
+                        allow_sensitive: allow_s,
+                    },
+                    clone_site_mirror(m),
+                    j_shared,
+                )
+                assert !r_ex.ok
+                let err = r_ex.error ?? fail std.NotFound {}
+                // Must NOT leak sensitive status of excluded entity; returns standard not-found plan error.
+                assert err.code == "CONTROL_PLAN_ERROR"
+                assert !err.message.contains("ha_control_sensitive")
+            }
+
+            // 4. Routine cover batching (open_cover / close_cover / set_cover_position on shutters, blinds,
+            //    missing device_class, routine-demoted gate, and all-routine cover group) passes planning & validation
+            //    (reaches step dispatch where empty token yields CONTROL_STEP_FAILED rather than plan/policy rejection).
+            let r_cov_batch = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "cov-batch-1",
+                    code: r#"
+                        ha.call{service='cover.close_cover', target={entity_id='cover.all_blinds'}}
+                        ha.call{service='cover.set_cover_position', data={position=50}, target={entity_id={'cover.living_shutter','cover.toy_gate'}}}
+                        return ha.call{service='cover.open_cover', target={entity_id='cover.office_plain'}}
+                    "#,
+                    data_dir: "/data",
+                    sip_seed: [9u8; 16],
+                    allow_sensitive: false,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            // Passed planning & validation -> dispatched -> failed only because mock SiteConfig has empty HA token.
+            assert !r_cov_batch.ok && (r_cov_batch.error ?? fail std.NotFound {}).code == "CONTROL_STEP_FAILED"
+
+            // 5. cover.toggle on routine cover group (>1 member) MUST be rejected by 1-entity cap!
+            let r_cov_tog = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "cov-tog-1",
+                    code: r#"return ha.call{service='cover.toggle', target={entity_id='cover.all_blinds'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [10u8; 16],
+                    allow_sensitive: false,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_cov_tog.ok && (r_cov_tog.error ?? fail std.NotFound {}).code == "CONTROL_PLAN_ERROR"
+
+            // 6. Two cover.toggle calls in one ha_control MUST be rejected by 1-call cap!
+            let r_cov_tog2 = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "cov-tog-2",
+                    code: r#"
+                        ha.call{service='cover.toggle', target={entity_id='cover.living_shutter'}}
+                        return ha.call{service='cover.toggle', target={entity_id='cover.bedroom_blind'}}
+                    "#,
+                    data_dir: "/data",
+                    sip_seed: [11u8; 16],
+                    allow_sensitive: false,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_cov_tog2.ok && (r_cov_tog2.error ?? fail std.NotFound {}).code == "CONTROL_POLICY_ERROR"
+
+            // 7. routine_entities demotes lock.playroom to ha_control, while keeping lock's 1-call cap!
+            let r_lock_rout = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "lock-rout-1",
+                    code: r#"return ha.call{service='lock.unlock', target={entity_id='lock.playroom'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [12u8; 16],
+                    allow_sensitive: false,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_lock_rout.ok && (r_lock_rout.error ?? fail std.NotFound {}).code == "CONTROL_STEP_FAILED"
+
+            // 8. ha_control_sensitive allows single garage door / single lock (reaches dispatch),
+            //    but REJECTS batching (>1 call) and multi-entity groups (mixed cover.all_covers -> 2 entities)!
+            let r_sens_ok = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "sens-ok-1",
+                    code: r#"return ha.call{service='cover.open_cover', target={entity_id='cover.garage_door'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [13u8; 16],
+                    allow_sensitive: true,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_sens_ok.ok && (r_sens_ok.error ?? fail std.NotFound {}).code == "CONTROL_STEP_FAILED"
+
+            // Same operation_id across routine vs sensitive tier MUST detect OPERATION_ID_CONFLICT (no cross-tier replay!).
+            let r_cross_tier = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "lock-rout-1",
+                    code: r#"return ha.call{service='lock.unlock', target={entity_id='lock.playroom'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [14u8; 16],
+                    allow_sensitive: true,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_cross_tier.ok && (r_cross_tier.error ?? fail std.NotFound {}).code == "OPERATION_ID_CONFLICT"
+
+            let r_sens_batch = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "sens-batch-1",
+                    code: r#"
+                        ha.call{service='cover.open_cover', target={entity_id='cover.garage_door'}}
+                        return ha.call{service='cover.open_cover', target={entity_id='cover.front_gate'}}
+                    "#,
+                    data_dir: "/data",
+                    sip_seed: [15u8; 16],
+                    allow_sensitive: true,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_sens_batch.ok && (r_sens_batch.error ?? fail std.NotFound {}).code == "LUA_LIMIT_EXCEEDED"
+
+            let r_sens_grp = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "sens-grp-1",
+                    code: r#"return ha.call{service='cover.close_cover', target={entity_id='cover.all_covers'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [16u8; 16],
+                    allow_sensitive: true,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_sens_grp.ok && (r_sens_grp.error ?? fail std.NotFound {}).code == "CONTROL_PLAN_ERROR"
+
+            // F3: scene.* containing 2+ sensitive members MUST be rejected by ha_control_sensitive's 1-entity cap,
+            // while a scene with 1 sensitive member (scene.open_garage) passes planning on ha_control_sensitive!
+            let r_sens_scn2 = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "sens-scn-2",
+                    code: r#"return ha.call{service='scene.turn_on', target={entity_id='scene.unlock_two'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [18u8; 16],
+                    allow_sensitive: true,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_sens_scn2.ok && (r_sens_scn2.error ?? fail std.NotFound {}).code == "CONTROL_PLAN_ERROR"
+
+            let r_sens_scn1 = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "sens-scn-1",
+                    code: r#"return ha.call{service='scene.turn_on', target={entity_id='scene.open_garage'}}"#,
+                    data_dir: "/data",
+                    sip_seed: [19u8; 16],
+                    allow_sensitive: true,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_sens_scn1.ok && (r_sens_scn1.error ?? fail std.NotFound {}).code == "CONTROL_STEP_FAILED"
+
+            // 9. Unready mirror MUST fail closed for covers, cover groups, and scenes even with ZERO exclusions!
+            let m_unready = SiteMirror {
+                config: SiteConfig {
+                    name: "home",
+                    url: "http://192.0.2.10:8123",
+                    token: "",
+                    policy: .Control,
+                    exclusions: SiteExclusionRules {},
+                    sensitivity: default_sensitivity_rules(),
+                },
+            }
+            // mirror_status is "standby" (not ready)
+            for (op_id, code) in [
+                ("unr-cov", r#"return ha.call{service='cover.close_cover', target={entity_id='cover.living_shutter'}}"#),
+                ("unr-grp", r#"return ha.call{service='cover.close_cover', target={entity_id='cover.all_blinds'}}"#),
+                ("unr-scn", r#"return ha.call{service='scene.turn_on', target={entity_id='scene.routine_evening'}}"#),
+                ("unr-area", r#"return ha.call{service='light.turn_on', target={area_id='living'}}"#),
+            ] {
+                let ru = execute_ha_control(
+                    ControlExecRequest {
+                        principal: "cred:test",
+                        site: "home",
+                        operation_id: op_id.clone(),
+                        code: code.clone(),
+                        data_dir: "/data",
+                        sip_seed: [17u8; 16],
+                        allow_sensitive: false,
+                    },
+                    clone_site_mirror(m_unready),
+                    j_shared,
+                )
+                assert !ru.ok && (ru.error ?? fail std.NotFound {}).code == "CONTROL_PLAN_ERROR"
+            }
+
+            // 10. validate_control_plan server-side defense-in-depth rejects sensitive step on routine tool and >1 batch on sensitive tool.
+            let sens_step = [
+                PlannedControlCall { domain: "lock", service: "unlock", entity_ids: ["lock.front_door"], non_idempotent: true, sensitive: true },
+            ]
+            assert validate_control_plan(sens_step, false) is .Err(_)
+            assert validate_control_plan(sens_step, true) is .Ok(())
+            let sens_batch_plan = [
+                PlannedControlCall { domain: "light", service: "turn_on", entity_ids: ["light.a"] },
+                PlannedControlCall { domain: "light", service: "turn_on", entity_ids: ["light.b"] },
+            ]
+            assert validate_control_plan(sens_batch_plan, false) is .Ok(())
+            assert validate_control_plan(sens_batch_plan, true) is .Err(_)
+
+            // 11. sensitive_services on ha_control_sensitive: allowed with <=1 target, rejected with >=2 targets,
+            //     excluded target still returns CONTROL_PLAN_ERROR (exclusions win first), and global clear vs per-site union work end-to-end.
+            for (op_id, code) in [
+                ("ssvc-zwave-1", r#"return ha.call{service='zwave_js.set_value', target={entity_id='sensor.front_lock_battery'}, data={command_class=98, property='targetMode', value=0}}"#),
+                ("ssvc-zwave-cfg", r#"return ha.call{service='zwave_js.set_config_parameter', target={entity_id='sensor.front_lock_battery'}, data={parameter=4, value=0}}"#),
+                ("ssvc-esp-1", r#"return ha.call{service='esphome.open_garage'}"#),
+                ("ssvc-zha-0", r#"return ha.call{service='zha.issue_zigbee_cluster_command', data={ieee='00:11:22:33:44:55:66:77', endpoint_id=1, cluster_id=257, command=1}}"#),
+                ("ssvc-zha-attr", r#"return ha.call{service='zha.set_zigbee_cluster_attribute', data={ieee='00:11:22:33:44:55:66:77', endpoint_id=1, cluster_id=257, attribute=0, value=0}}"#),
+                ("ssvc-deconz", r#"return ha.call{service='deconz.configure', data={field='/lights/1/state', data={on=false}}}"#),
+            ] {
+                let r_ss = execute_ha_control(
+                    ControlExecRequest {
+                        principal: "cred:test",
+                        site: "home",
+                        operation_id: op_id.clone(),
+                        code: code.clone(),
+                        data_dir: "/data",
+                        sip_seed: [20u8; 16],
+                        allow_sensitive: true,
+                    },
+                    clone_site_mirror(m),
+                    j_shared,
+                )
+                assert !r_ss.ok && (r_ss.error ?? fail std.NotFound {}).code == "CONTROL_STEP_FAILED"
+            }
+            // Sensitive service targeting 2 routine sensors MUST be rejected on ha_control_sensitive (1-entity cap).
+            let r_ss_two = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "ssvc-zwave-two",
+                    code: r#"return ha.call{service='zwave_js.set_value', target={entity_id={'sensor.front_lock_battery','sensor.back_lock_battery'}}, data={command_class=98, value=0}}"#,
+                    data_dir: "/data",
+                    sip_seed: [21u8; 16],
+                    allow_sensitive: true,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_ss_two.ok && (r_ss_two.error ?? fail std.NotFound {}).code == "CONTROL_PLAN_ERROR"
+
+            // Excluded entity on sensitive service MUST return standard not-found CONTROL_PLAN_ERROR (no sensitive leak).
+            let r_ss_excl = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "home",
+                    operation_id: "ssvc-excl-1",
+                    code: r#"return ha.call{service='zwave_js.set_value', target={entity_id='lock.excluded_lock'}, data={command_class=98, value=0}}"#,
+                    data_dir: "/data",
+                    sip_seed: [22u8; 16],
+                    allow_sensitive: false,
+                },
+                clone_site_mirror(m),
+                j_shared,
+            )
+            assert !r_ss_excl.ok
+            let err_ss_excl = r_ss_excl.error ?? fail std.NotFound {}
+            assert err_ss_excl.code == "CONTROL_PLAN_ERROR" && !err_ss_excl.message.contains("ha_control_sensitive")
+
+            // Global clear (sensitive_services: []) allows esphome.open_garage on ha_control;
+            // per-site additive union keeps global sensitive_services active when site adds custom service.
+            let loaded_clear_union = parse_sites_json(r#"{
+                "version": 1,
+                "sensitive_services": [],
+                "sites": [
+                    {"name": "cleared", "url": "http://192.0.2.10:8123", "policy": "control"},
+                    {"name": "site_added", "url": "http://192.0.2.20:8123", "policy": "control", "sensitive_services": ["custom.danger"]}
+                ]
+            }"#)?
+            let m_cleared = SiteMirror { config: clone_site_config(loaded_clear_union.sites[0]) }
+            m_cleared.registry.mirror_status = "ready"
+            let r_cleared = execute_ha_control(
+                ControlExecRequest {
+                    principal: "cred:test",
+                    site: "cleared",
+                    operation_id: "ssvc-cleared-1",
+                    code: r#"return ha.call{service='esphome.open_garage'}"#,
+                    data_dir: "/data",
+                    sip_seed: [23u8; 16],
+                    allow_sensitive: false,
+                },
+                clone_site_mirror(m_cleared),
+                j_shared,
+            )
+            assert !r_cleared.ok && (r_cleared.error ?? fail std.NotFound {}).code == "CONTROL_STEP_FAILED"
+
+            let loaded_union = parse_sites_json(r#"{
+                "version": 1,
+                "sites": [
+                    {"name": "union_site", "url": "http://192.0.2.30:8123", "policy": "control", "sensitive_services": ["custom.danger"]}
+                ]
+            }"#)?
+            let m_union = SiteMirror { config: clone_site_config(loaded_union.sites[0]) }
+            m_union.registry.mirror_status = "ready"
+            for (op_id, code) in [
+                ("ssvc-union-global", r#"return ha.call{service='esphome.open_garage'}"#),
+                ("ssvc-union-local", r#"return ha.call{service='custom.danger'}"#),
+            ] {
+                let r_u = execute_ha_control(
+                    ControlExecRequest {
+                        principal: "cred:test",
+                        site: "union_site",
+                        operation_id: op_id.clone(),
+                        code: code.clone(),
+                        data_dir: "/data",
+                        sip_seed: [24u8; 16],
+                        allow_sensitive: false,
+                    },
+                    clone_site_mirror(m_union),
+                    j_shared,
+                )
+                assert !r_u.ok && (r_u.error ?? fail std.NotFound {}).code == "SENSITIVE_TARGET_REQUIRES_APPROVAL"
+            }
+        }
     }
 }

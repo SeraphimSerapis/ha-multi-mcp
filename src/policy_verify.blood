@@ -1,18 +1,26 @@
 namespace hamulti
 
-// Exhaustive formal verification of auth + route + mode + site policy + exclusion +
-// service-denylist precedence via Blood's `pkg/verify` (`Proof.Proved`), covering ALL
-// combinations (no omitted pairs) plus positive-access reachability checks.
+// Exhaustive formal verification via Blood's `pkg/verify` (`Proof.Proved`):
+// 1. `PolicyModel`: ALL 1,728 combinations of ServerMode x Route x Token x SitePolicy x
+//    ActionKind (Read, Control, ControlSensitive, Edit) x Excluded x ServiceDenied x RiskTier.
+// 2. `RiskCapModel`: ALL 17,280 combinations of sensitive_services, override precedence,
+//    device_class / unready-mirror classification, service idempotency
+//    (`cover.open_cover`/`close_cover`/`set_cover_position` vs `toggle` vs other), target domain
+//    kind (cover-only, other non-idempotent, idempotent), tool tier (`ha_control` vs
+//    `ha_control_sensitive`), and batch/target caps.
+// 3. `AggregateRiskModel`: ALL 27 RiskTier triples proving monotone step-risk aggregation.
 
 @derive(Copy, std.Eq, std.Hash, std.Show)
 priv struct PolicyState {
-    mode: u8        // 0 = ReadOnly, 1 = ReadWrite
-    route_kind: u8  // 1 = /mcp/ro, 2 = /mcp/rw, 3 = /mcp
-    token_kind: u8  // 0 = RO token, 1 = RW token
-    site_pol: u8    // 0 = ReadOnly, 1 = Control, 2 = FullEdit
-    action: u8      // 0 = Read, 1 = Control, 2 = Edit
+    is_init: bool
+    mode: u8         // 0 = ReadOnly, 1 = ReadWrite
+    route_kind: u8   // 1 = /mcp/ro, 2 = /mcp/rw, 3 = /mcp
+    token_kind: u8   // 0 = RO token, 1 = RW token
+    site_pol: u8     // 0 = ReadOnly, 1 = Control, 2 = FullEdit
+    action: u8       // 0 = Read, 1 = Control, 2 = ControlSensitive, 3 = Edit
     excluded: bool
     svc_denied: bool
+    risk_code: u8    // 0 = Routine, 1 = Sensitive, 2 = Unverified
     has_profile: bool
     profile_code: u8 // 0 = Ro, 1 = RwOnly, 2 = Full
     tool_ok: bool
@@ -28,6 +36,7 @@ priv struct PolicyAction {
     action: u8
     excluded: bool
     svc_denied: bool
+    risk_code: u8
 }
 
 priv fn mode_from(v: u8) -> ServerMode {
@@ -43,13 +52,21 @@ priv fn site_pol_from(v: u8) -> SitePolicy {
 priv fn action_from(v: u8) -> ActionKind {
     if v == 0u8 { return .Read }
     if v == 1u8 { return .Control }
+    if v == 2u8 { return .ControlSensitive }
     .Edit
 }
 
 priv fn tool_for_action(v: u8) -> str {
     if v == 0u8 { return "ha_read" }
     if v == 1u8 { return "ha_control" }
+    if v == 2u8 { return "ha_control_sensitive" }
     "ha_edit"
+}
+
+priv fn risk_from(v: u8) -> RiskTier {
+    if v == 0u8 { return .Routine }
+    if v == 1u8 { return .Sensitive }
+    .Unverified
 }
 
 priv fn profile_code_of(p: AuthProfile) -> u8 {
@@ -66,32 +83,37 @@ priv struct PolicyModel {}
 impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
     fn init(_m: PolicyModel, mut out: Vec<PolicyState>) {
         out.push(PolicyState {
+            is_init: true,
             mode: 0u8,
-            route_kind: 1u8,
+            route_kind: 0u8,
             token_kind: 0u8,
             site_pol: 0u8,
             action: 0u8,
             excluded: false,
             svc_denied: false,
-            has_profile: true,
-            profile_code: 0u8,
-            tool_ok: true,
-            decision: .Allow,
+            risk_code: 0u8,
+            has_profile: false,
+            profile_code: 255u8,
+            tool_ok: false,
+            decision: .Deny,
         })
     }
 
-    fn actions(_m: PolicyModel, _s: PolicyState, mut out: Vec<PolicyAction>) {
+    fn actions(_m: PolicyModel, s: PolicyState, mut out: Vec<PolicyAction>) {
+        if !s.is_init { return }
         // Complete Cartesian product:
-        // 2 modes x 3 routes x 2 tokens x 3 site_policies x 3 actions x 2 excluded x 2 svc_denied = 432 states.
+        // 2 modes x 3 routes x 2 tokens x 3 site_policies x 4 actions x 2 excluded x 2 svc_denied x 3 risk_tiers = 1,728 states.
         for m in 0..2u8 {
             for r in 1..4u8 {
                 for tk in 0..2u8 {
                     for sp in 0..3u8 {
-                        for a in 0..3u8 {
-                            out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: false, svc_denied: false })
-                            out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: true, svc_denied: false })
-                            out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: false, svc_denied: true })
-                            out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: true, svc_denied: true })
+                        for a in 0..4u8 {
+                            for rc in 0..3u8 {
+                                out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: false, svc_denied: false, risk_code: rc })
+                                out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: true, svc_denied: false, risk_code: rc })
+                                out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: false, svc_denied: true, risk_code: rc })
+                                out.push(PolicyAction { mode: m, route_kind: r, token_kind: tk, site_pol: sp, action: a, excluded: true, svc_denied: true, risk_code: rc })
+                            }
                         }
                     }
                 }
@@ -111,6 +133,7 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
         let prof_opt = authorize_request(cfg, a.route_kind.to_u32(), bearer)
         match prof_opt {
             .None => .Some(PolicyState {
+                is_init: false,
                 mode: a.mode,
                 route_kind: a.route_kind,
                 token_kind: a.token_kind,
@@ -118,6 +141,7 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
                 action: a.action,
                 excluded: a.excluded,
                 svc_denied: a.svc_denied,
+                risk_code: a.risk_code,
                 has_profile: false,
                 profile_code: 255u8,
                 tool_ok: false,
@@ -128,7 +152,6 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
                 let dec: AccessDecision = if !tool_ok {
                     .Deny
                 } else {
-                    // Calls the exact production `decide_access` including `svc_denied`.
                     decide_access(AccessQuery {
                         mode,
                         profile: prof,
@@ -136,9 +159,11 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
                         action: action_from(a.action),
                         entity_excluded: a.excluded,
                         svc_denied: a.svc_denied,
+                        target_risk: risk_from(a.risk_code),
                     })
                 }
                 .Some(PolicyState {
+                    is_init: false,
                     mode: a.mode,
                     route_kind: a.route_kind,
                     token_kind: a.token_kind,
@@ -146,6 +171,7 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
                     action: a.action,
                     excluded: a.excluded,
                     svc_denied: a.svc_denied,
+                    risk_code: a.risk_code,
                     has_profile: true,
                     profile_code: profile_code_of(prof),
                     tool_ok,
@@ -156,7 +182,9 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
     }
 
     fn check(_m: PolicyModel, s: PolicyState, mut broken: Vec<verify.FailureId>) {
-        let is_write = s.action == 1u8 || s.action == 2u8
+        if s.is_init { return }
+        let is_write = s.action == 1u8 || s.action == 2u8 || s.action == 3u8
+        let is_ctrl = s.action == 1u8 || s.action == 2u8
         // Invariant 1: ServerMode.ReadOnly never allows any write or /mcp/rw auth.
         if s.mode == 0u8 && s.route_kind == 2u8 && s.has_profile {
             broken.push(verify.FailureId.invariant("ro_mode_blocks_rw_route", .Custom("/mcp/rw authorized under ReadOnly mode")))
@@ -164,7 +192,7 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
         if s.mode == 0u8 && is_write && s.decision == .Allow {
             broken.push(verify.FailureId.invariant("ro_mode_ceiling", .Custom("write allowed under ReadOnly server mode")))
         }
-        // Invariant 2: RO bearer token or /mcp/ro route never allows any write.
+        // Invariant 2: RO bearer token or /mcp/ro route never allows any write (including ha_control_sensitive).
         if (s.token_kind == 0u8 || s.route_kind == 1u8) && is_write && s.decision == .Allow {
             broken.push(verify.FailureId.invariant("ro_token_or_route_ceiling", .Custom("write allowed with RO token or /mcp/ro route")))
         }
@@ -172,50 +200,284 @@ impl verify.Model<PolicyState, PolicyAction> for PolicyModel {
         if s.route_kind == 2u8 && s.action == 0u8 && s.decision == .Allow {
             broken.push(verify.FailureId.invariant("rw_route_no_read", .Custom("read allowed on /mcp/rw route")))
         }
-        // Invariant 4: SitePolicy.ReadOnly never allows any write.
+        // Invariant 4: SitePolicy.ReadOnly never allows any write (including ha_control_sensitive).
         if s.site_pol == 0u8 && is_write && s.decision == .Allow {
             broken.push(verify.FailureId.invariant("site_ro_ceiling", .Custom("write allowed on ReadOnly site")))
         }
         // Invariant 5: SitePolicy.Control never allows Edit.
-        if s.site_pol == 1u8 && s.action == 2u8 && s.decision == .Allow {
+        if s.site_pol == 1u8 && s.action == 3u8 && s.decision == .Allow {
             broken.push(verify.FailureId.invariant("control_no_edit", .Custom("edit allowed on Control site")))
         }
         // Invariant 6: Excluded entities are never accessible for any action.
         if s.excluded && s.decision == .Allow {
             broken.push(verify.FailureId.invariant("excluded_entity_hidden", .Custom("excluded entity allowed")))
         }
-        // Invariant 7: Denied services are never allowed for Control.
-        if s.action == 1u8 && s.svc_denied && s.decision == .Allow {
+        // Invariant 7: Denied services are never allowed for ha_control or ha_control_sensitive.
+        if is_ctrl && s.svc_denied && s.decision == .Allow {
             broken.push(verify.FailureId.invariant("denied_service_blocked", .Custom("denied service allowed")))
+        }
+        // Invariant 8: Routine ha_control NEVER allows Sensitive or Unverified targets.
+        if s.action == 1u8 && s.risk_code != 0u8 && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("ha_control_blocks_sensitive_and_unverified", .Custom("ha_control allowed non-routine target")))
+        }
+        // Invariant 9: ha_control_sensitive NEVER allows Unverified targets.
+        if s.action == 2u8 && s.risk_code == 2u8 && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("ha_control_sensitive_blocks_unverified", .Custom("ha_control_sensitive allowed unverified target")))
         }
     }
 }
 
 impl verify.Named<PolicyAction> for PolicyModel {
     fn action_name(_m: PolicyModel, a: PolicyAction) -> str {
-        "m${a.mode}_r${a.route_kind}_t${a.token_kind}_sp${a.site_pol}_a${a.action}"
+        "m${a.mode}_r${a.route_kind}_t${a.token_kind}_sp${a.site_pol}_a${a.action}_rc${a.risk_code}"
     }
 }
 
-test "verify: full auth + route + policy + exclusion + service precedence exhaustively proved (432/432 states)" {
+// Exhaustive model of sensitive_services + risk-tier override precedence + cover idempotency + sensitive 1-call/1-entity caps.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct RiskCapState {
+    is_init: bool
+    excluded: bool
+    svc_denied: bool
+    service_is_sensitive: bool
+    allow_sensitive: bool
+    explicit_sensitive: bool
+    explicit_routine: bool
+    domain_sensitive: bool
+    dc_case: u8       // 0=no_dc_rule, 1=unready_mirror, 2=state_unknown, 3=dc_sensitive, 4=dc_routine
+    svc_kind: u8      // 0=toggle, 1=cover_idempotent(open/close/set_pos), 2=other
+    target_kind: u8   // 0=cover_only, 1=other_non_idempotent_domain, 2=idempotent_domain(light/switch)
+    batch_shape: u8   // 0=(1 call, 1 target), 1=(1 call, 2 targets), 2=(2 calls, 1 target)
+    risk: RiskTier
+    decision: AccessDecision
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct RiskCapAction {
+    excluded: bool
+    svc_denied: bool
+    service_is_sensitive: bool
+    allow_sensitive: bool
+    explicit_sensitive: bool
+    explicit_routine: bool
+    domain_sensitive: bool
+    dc_case: u8
+    svc_kind: u8
+    target_kind: u8
+    batch_shape: u8
+}
+
+@derive(Copy)
+priv struct RiskCapModel {}
+
+impl verify.Model<RiskCapState, RiskCapAction> for RiskCapModel {
+    fn init(_m: RiskCapModel, mut out: Vec<RiskCapState>) {
+        out.push(RiskCapState {
+            is_init: true,
+            excluded: false,
+            svc_denied: false,
+            service_is_sensitive: false,
+            allow_sensitive: false,
+            explicit_sensitive: false,
+            explicit_routine: false,
+            domain_sensitive: false,
+            dc_case: 0u8,
+            svc_kind: 0u8,
+            target_kind: 0u8,
+            batch_shape: 0u8,
+            risk: .Routine,
+            decision: .Deny,
+        })
+    }
+
+    fn actions(_m: RiskCapModel, s: RiskCapState, mut out: Vec<RiskCapAction>) {
+        if !s.is_init { return }
+        // Complete Cartesian product:
+        // 2 excluded x 2 svc_denied x 2 service_is_sensitive x 2 tools x 2 exp_sens x 2 exp_rout x 2 dom_sens x 5 dc_cases x 3 svc_kinds x 3 target_kinds x 3 batch_shapes = 17,280 states.
+        for ex in 0..2u8 {
+            for sd in 0..2u8 {
+                for ss in 0..2u8 {
+                    for asens in 0..2u8 {
+                        for es in 0..2u8 {
+                            for er in 0..2u8 {
+                                for ds in 0..2u8 {
+                                    for dc in 0..5u8 {
+                                        for sk in 0..3u8 {
+                                            for tk in 0..3u8 {
+                                                for bs in 0..3u8 {
+                                                    out.push(RiskCapAction {
+                                                        excluded: ex == 1u8,
+                                                        svc_denied: sd == 1u8,
+                                                        service_is_sensitive: ss == 1u8,
+                                                        allow_sensitive: asens == 1u8,
+                                                        explicit_sensitive: es == 1u8,
+                                                        explicit_routine: er == 1u8,
+                                                        domain_sensitive: ds == 1u8,
+                                                        dc_case: dc,
+                                                        svc_kind: sk,
+                                                        target_kind: tk,
+                                                        batch_shape: bs,
+                                                    })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(_m: RiskCapModel, _s: RiskCapState, a: RiskCapAction) -> Option<RiskCapState> {
+        let entity_risk = classify_risk_tier(EntityRiskInput {
+            explicit_sensitive: a.explicit_sensitive,
+            explicit_routine: a.explicit_routine,
+            domain_sensitive: a.domain_sensitive,
+            domain_has_sensitive_dc: a.dc_case > 0u8,
+            mirror_ready: a.dc_case != 1u8,
+            state_known: a.dc_case != 2u8,
+            dc_sensitive: a.dc_case == 3u8,
+        })
+        let risk = classify_step_risk(a.service_is_sensitive, entity_risk)
+        let action_kind: ActionKind = if a.allow_sensitive { .ControlSensitive } else { .Control }
+        let base_dec = decide_access(AccessQuery {
+            mode: .ReadWrite,
+            profile: .RwOnly,
+            site_policy: .Control,
+            action: action_kind,
+            entity_excluded: a.excluded,
+            svc_denied: a.svc_denied,
+            target_risk: risk,
+        })
+        let calls: u64 = if a.batch_shape == 2u8 { 2u64 } else { 1u64 }
+        let targets: u64 = if a.batch_shape == 1u8 { 2u64 } else { 1u64 }
+        let final_dec: AccessDecision = if base_dec == .Deny {
+            .Deny
+        } else {
+            check_control_caps(ControlCapQuery {
+                allow_sensitive: a.allow_sensitive,
+                target_risk: risk,
+                is_toggle: a.svc_kind == 0u8,
+                is_idempotent_cover_svc: a.svc_kind == 1u8,
+                target_is_non_idempotent_domain: a.target_kind != 2u8,
+                target_is_cover_only: a.target_kind == 0u8,
+                call_count: calls,
+                target_count: targets,
+            })
+        }
+        .Some(RiskCapState {
+            is_init: false,
+            excluded: a.excluded,
+            svc_denied: a.svc_denied,
+            service_is_sensitive: a.service_is_sensitive,
+            allow_sensitive: a.allow_sensitive,
+            explicit_sensitive: a.explicit_sensitive,
+            explicit_routine: a.explicit_routine,
+            domain_sensitive: a.domain_sensitive,
+            dc_case: a.dc_case,
+            svc_kind: a.svc_kind,
+            target_kind: a.target_kind,
+            batch_shape: a.batch_shape,
+            risk,
+            decision: final_dec,
+        })
+    }
+
+    fn check(_m: RiskCapModel, s: RiskCapState, mut broken: Vec<verify.FailureId>) {
+        if s.is_init { return }
+        // Invariant R1: Exclusions and denied services ALWAYS deny on both tools, even with routine_entities.
+        if (s.excluded || s.svc_denied) && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("exclusion_and_denylist_win_always", .Custom("excluded or denied allowed")))
+        }
+        // Invariant R2: sensitive_services ALWAYS denies on ha_control (even if targets are routine or in routine_entities,
+        // and even on cover batching services), NEVER classifies Routine, and caps ha_control_sensitive to 1 call / 1 entity.
+        if s.service_is_sensitive {
+            if s.risk == .Routine {
+                broken.push(verify.FailureId.invariant("sensitive_service_never_routine", .Custom("sensitive service classified Routine")))
+            }
+            if !s.allow_sensitive && s.decision == .Allow {
+                broken.push(verify.FailureId.invariant("sensitive_service_blocked_on_ha_control", .Custom("sensitive service allowed on ha_control")))
+            }
+            if s.allow_sensitive && s.batch_shape != 0u8 && s.decision == .Allow {
+                broken.push(verify.FailureId.invariant("sensitive_service_capped_on_sensitive_tool", .Custom("sensitive service allowed batch/multi-target on ha_control_sensitive")))
+            }
+        }
+        // Invariant R3: sensitive_entities ALWAYS beats routine_entities.
+        if s.explicit_sensitive && s.risk != .Sensitive {
+            broken.push(verify.FailureId.invariant("sensitive_entity_beats_routine", .Custom("explicit_sensitive did not classify Sensitive")))
+        }
+        // Invariant R4: routine_entities overrides domain/device_class only when neither service nor entity is sensitive.
+        if !s.service_is_sensitive && !s.explicit_sensitive && s.explicit_routine && s.risk != .Routine {
+            broken.push(verify.FailureId.invariant("routine_entity_overrides_domain_dc", .Custom("explicit_routine did not classify Routine")))
+        }
+        // Invariant R5: Unready mirror on device_class-mapped domain (without entity override/domain_sens) is Unverified and ALWAYS denied.
+        if !s.explicit_sensitive && !s.explicit_routine && !s.domain_sensitive && s.dc_case == 1u8 {
+            if s.risk != .Unverified || s.decision == .Allow {
+                broken.push(verify.FailureId.invariant("unready_mirror_fails_closed", .Custom("unready mirror allowed")))
+            }
+        }
+        // Invariant R6: Unknown live state or sensitive device_class on ready mirror (without routine override) is Sensitive and denied on ha_control.
+        if !s.explicit_routine && (s.dc_case == 2u8 || s.dc_case == 3u8) {
+            if s.risk != .Sensitive || (!s.allow_sensitive && s.decision == .Allow) {
+                broken.push(verify.FailureId.invariant("sensitive_or_unknown_dc_blocked_on_routine", .Custom("sensitive/unknown dc allowed on ha_control")))
+            }
+        }
+        // Invariant R7: ha_control Allow implies target classified Routine (and service not sensitive).
+        if !s.allow_sensitive && s.decision == .Allow && (s.risk != .Routine || s.service_is_sensitive) {
+            broken.push(verify.FailureId.invariant("ha_control_allow_implies_routine", .Custom("ha_control allowed non-routine or sensitive service")))
+        }
+        // Invariant R8: ha_control_sensitive Allow implies 1 call AND 1 target (no batching).
+        if s.allow_sensitive && s.decision == .Allow && s.batch_shape != 0u8 {
+            broken.push(verify.FailureId.invariant("sensitive_tool_no_batching", .Custom("ha_control_sensitive allowed batch/multi-target")))
+        }
+        // Invariant R9: Any batch (>1 call or >1 target) requires routine ha_control + non-sensitive service + non-toggle;
+        // on non-idempotent domains (target_kind != 2), ONLY routine idempotent cover services on cover-only targets may batch.
+        if s.batch_shape != 0u8 && s.decision == .Allow {
+            if s.allow_sensitive || s.service_is_sensitive || s.risk != .Routine || s.svc_kind == 0u8 {
+                broken.push(verify.FailureId.invariant("batch_allow_requires_routine_non_toggle", .Custom("batch allowed on sensitive/non-routine/toggle")))
+            }
+            if s.target_kind != 2u8 && (s.svc_kind != 1u8 || s.target_kind != 0u8) {
+                broken.push(verify.FailureId.invariant("batch_allow_only_routine_idempotent_cover", .Custom("non-idempotent domain batch allowed outside routine idempotent cover")))
+            }
+        }
+        // Invariant R10: *.toggle (svc_kind == 0) NEVER allows batching or multi-target.
+        if s.svc_kind == 0u8 && s.batch_shape != 0u8 && s.decision == .Allow {
+            broken.push(verify.FailureId.invariant("toggle_never_batched", .Custom("toggle allowed >1 call or >1 target")))
+        }
+    }
+}
+
+impl verify.Named<RiskCapAction> for RiskCapModel {
+    fn action_name(_m: RiskCapModel, a: RiskCapAction) -> str {
+        let ss: u8 = if a.service_is_sensitive { 1u8 } else { 0u8 }
+        "ss${ss}_dc${a.dc_case}_sk${a.svc_kind}_tk${a.target_kind}_bs${a.batch_shape}"
+    }
+}
+
+test "verify: full auth + route + policy + exclusion + service + risk-tier precedence exhaustively proved (1728/1728 states)" {
     let spec = verify.spec<PolicyModel, PolicyState, PolicyAction>(PolicyModel {})
     let explored = spec.try_explore(verify.ExploreOptions {
         name: "ha_multi_full_access_matrix",
-        max_states: .Some(1024u64),
-        max_depth: .Some(3u64),
+        max_states: .Some(2048u64),
+        max_depth: .Some(2u64),
         deadlock: false,
     })
     explored.verdict.assert_proved()
     assert explored.space.is_exhausted()
-    // All 432 distinct combinations reached (init state is one of the 432 combinations).
-    assert explored.space.states_len() == 432u64
+    // 1 init sentinel + all 1,728 distinct combinations reached.
+    assert explored.space.states_len() == 1729u64
 
     // Positive reachability guards (ensures an always-Deny bug cannot silently pass the proof).
     assert decide_access(AccessQuery { mode: .ReadOnly, profile: .Ro, site_policy: .ReadOnly, action: .Read }) == .Allow
-    assert decide_access(AccessQuery { mode: .ReadWrite, profile: .RwOnly, site_policy: .Control, action: .Control }) == .Allow
+    assert decide_access(AccessQuery { mode: .ReadWrite, profile: .RwOnly, site_policy: .Control, action: .Control, target_risk: .Routine }) == .Allow
+    assert decide_access(AccessQuery { mode: .ReadWrite, profile: .RwOnly, site_policy: .Control, action: .Control, target_risk: .Sensitive }) == .Deny
+    assert decide_access(AccessQuery { mode: .ReadWrite, profile: .RwOnly, site_policy: .Control, action: .ControlSensitive, target_risk: .Sensitive }) == .Allow
     assert decide_access(AccessQuery { mode: .ReadWrite, profile: .Full, site_policy: .FullEdit, action: .Edit }) == .Allow
 
-    // File-writing camera services must evaluate to Deny under Control even on FullEdit sites.
+    // File-writing camera services must evaluate to Deny under Control and ControlSensitive even on FullEdit sites.
     assert decide_access(AccessQuery {
         mode: .ReadWrite,
         profile: .Full,
@@ -227,7 +489,177 @@ test "verify: full auth + route + policy + exclusion + service precedence exhaus
         mode: .ReadWrite,
         profile: .Full,
         site_policy: .FullEdit,
-        action: .Control,
+        action: .ControlSensitive,
         svc_denied: is_control_service_denied("camera", "record"),
+        target_risk: .Sensitive,
+    }) == .Deny
+}
+
+// Exhaustive model of step-level risk aggregation across all 27 RiskTier triples (3^3).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct AggRiskState {
+    is_init: bool
+    r1: u8
+    r2: u8
+    r3: u8
+    agg: RiskTier
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct AggRiskAction {
+    r1: u8
+    r2: u8
+    r3: u8
+}
+
+@derive(Copy)
+priv struct AggregateRiskModel {}
+
+impl verify.Model<AggRiskState, AggRiskAction> for AggregateRiskModel {
+    fn init(_m: AggregateRiskModel, mut out: Vec<AggRiskState>) {
+        out.push(AggRiskState { is_init: true, r1: 0u8, r2: 0u8, r3: 0u8, agg: .Routine })
+    }
+
+    fn actions(_m: AggregateRiskModel, s: AggRiskState, mut out: Vec<AggRiskAction>) {
+        if !s.is_init { return }
+        for a in 0..3u8 {
+            for b in 0..3u8 {
+                for c in 0..3u8 {
+                    out.push(AggRiskAction { r1: a, r2: b, r3: c })
+                }
+            }
+        }
+    }
+
+    fn step(_m: AggregateRiskModel, _s: AggRiskState, a: AggRiskAction) -> Option<AggRiskState> {
+        let items: [RiskTier; 3] = [risk_from(a.r1), risk_from(a.r2), risk_from(a.r3)]
+        let agg = aggregate_step_risk(items)
+        .Some(AggRiskState { is_init: false, r1: a.r1, r2: a.r2, r3: a.r3, agg })
+    }
+
+    fn check(_m: AggregateRiskModel, s: AggRiskState, mut broken: Vec<verify.FailureId>) {
+        if s.is_init { return }
+        let any_unv = s.r1 == 2u8 || s.r2 == 2u8 || s.r3 == 2u8
+        let any_sens = s.r1 == 1u8 || s.r2 == 1u8 || s.r3 == 1u8
+        if any_unv && s.agg != .Unverified {
+            broken.push(verify.FailureId.invariant("agg_unverified_absorbs", .Custom("Unverified member did not produce Unverified step")))
+        }
+        if !any_unv && any_sens && s.agg != .Sensitive {
+            broken.push(verify.FailureId.invariant("agg_sensitive_absorbs_routine", .Custom("Sensitive member did not produce Sensitive step")))
+        }
+        if !any_unv && !any_sens && s.agg != .Routine {
+            broken.push(verify.FailureId.invariant("agg_all_routine", .Custom("All-Routine members did not produce Routine step")))
+        }
+    }
+}
+
+impl verify.Named<AggRiskAction> for AggregateRiskModel {
+    fn action_name(_m: AggregateRiskModel, a: AggRiskAction) -> str {
+        "r${a.r1}_${a.r2}_${a.r3}"
+    }
+}
+
+test "verify: sensitive_services, risk-tier override precedence, cover batching, idempotent domains, and sensitive 1-call/1-entity caps exhaustively proved (17280/17280 + 27/27 states)" {
+    let spec = verify.spec<RiskCapModel, RiskCapState, RiskCapAction>(RiskCapModel {})
+    let explored = spec.try_explore(verify.ExploreOptions {
+        name: "ha_multi_risk_and_cap_matrix",
+        max_states: .Some(20_000u64),
+        max_depth: .Some(2u64),
+        deadlock: false,
+    })
+    explored.verdict.assert_proved()
+    assert explored.space.is_exhausted()
+    // 1 init sentinel + all 17,280 distinct combinations reached.
+    assert explored.space.states_len() == 17281u64
+
+    let agg_spec = verify.spec<AggregateRiskModel, AggRiskState, AggRiskAction>(AggregateRiskModel {})
+    let agg_exp = agg_spec.try_explore(verify.ExploreOptions {
+        name: "ha_multi_aggregate_step_risk",
+        max_states: .Some(64u64),
+        max_depth: .Some(2u64),
+        deadlock: false,
+    })
+    agg_exp.verdict.assert_proved()
+    assert agg_exp.space.is_exhausted()
+    assert agg_exp.space.states_len() == 28u64
+
+    // Positive reachability: routine cover batching AND routine idempotent-domain (light/switch) batching are ALLOWED on ha_control.
+    assert check_control_caps(ControlCapQuery {
+        allow_sensitive: false,
+        target_risk: .Routine,
+        is_toggle: false,
+        is_idempotent_cover_svc: true,
+        target_is_non_idempotent_domain: true,
+        target_is_cover_only: true,
+        call_count: 4u64,
+        target_count: 6u64,
+    }) == .Allow
+    assert check_control_caps(ControlCapQuery {
+        allow_sensitive: false,
+        target_risk: .Routine,
+        is_toggle: false,
+        is_idempotent_cover_svc: false,
+        target_is_non_idempotent_domain: false,
+        target_is_cover_only: false,
+        call_count: 4u64,
+        target_count: 6u64,
+    }) == .Allow
+
+    // Positive reachability: single sensitive target is ALLOWED on ha_control_sensitive.
+    assert check_control_caps(ControlCapQuery {
+        allow_sensitive: true,
+        target_risk: .Sensitive,
+        is_toggle: false,
+        is_idempotent_cover_svc: true,
+        target_is_non_idempotent_domain: true,
+        target_is_cover_only: true,
+        call_count: 1u64,
+        target_count: 1u64,
+    }) == .Allow
+
+    // Negative check: cover.toggle multi-target is DENIED on ha_control.
+    assert check_control_caps(ControlCapQuery {
+        allow_sensitive: false,
+        target_risk: .Routine,
+        is_toggle: true,
+        is_idempotent_cover_svc: false,
+        target_is_non_idempotent_domain: true,
+        target_is_cover_only: true,
+        call_count: 1u64,
+        target_count: 2u64,
+    }) == .Deny
+
+    // Positive & negative checks for sensitive_services (even on routine cover batching services).
+    let svc_sens_risk = classify_step_risk(true, classify_risk_tier(EntityRiskInput { explicit_routine: true }))
+    assert svc_sens_risk == .Sensitive
+    assert check_control_caps(ControlCapQuery {
+        allow_sensitive: false,
+        target_risk: svc_sens_risk,
+        is_toggle: false,
+        is_idempotent_cover_svc: true,
+        target_is_non_idempotent_domain: true,
+        target_is_cover_only: true,
+        call_count: 1u64,
+        target_count: 1u64,
+    }) == .Deny
+    assert check_control_caps(ControlCapQuery {
+        allow_sensitive: true,
+        target_risk: svc_sens_risk,
+        is_toggle: false,
+        is_idempotent_cover_svc: true,
+        target_is_non_idempotent_domain: true,
+        target_is_cover_only: true,
+        call_count: 1u64,
+        target_count: 1u64,
+    }) == .Allow
+    assert check_control_caps(ControlCapQuery {
+        allow_sensitive: true,
+        target_risk: svc_sens_risk,
+        is_toggle: false,
+        is_idempotent_cover_svc: true,
+        target_is_non_idempotent_domain: true,
+        target_is_cover_only: true,
+        call_count: 1u64,
+        target_count: 2u64,
     }) == .Deny
 }

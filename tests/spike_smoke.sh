@@ -1,7 +1,7 @@
 #!/bin/sh
 # End-to-end hardened container smoke test for Slice 0.
 set -eu
-IMAGE=${1:-ha-multi-mcp:v0.1}
+IMAGE=${1:-ha-multi-mcp:v0.2}
 NAME="ha-multi-mcp-spike-$$"
 TMPDATA=$(mktemp -d)
 chmod 0777 "$TMPDATA"
@@ -119,7 +119,7 @@ def req(path, method="POST", body=None, headers=None):
 
 # Healthz
 st, dt, _, body = req("/healthz", "GET")
-assert st == 200 and '"status":"ok"' in body, (st, body)
+assert st == 200 and '"status":"ok"' in body and '"version":"0.2.0"' in body, (st, body)
 print(f"PASS /healthz: HTTP {st} in {dt:.2f} ms")
 
 # Unauthenticated -> 401 with WWW-Authenticate: Bearer
@@ -237,7 +237,7 @@ st3, dt3, _, body3 = req(
     {"Authorization": f"Bearer {rw_tok}", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-11-25"},
 )
 names_rw = [t["name"] for t in json.loads(body3)["result"]["tools"]]
-assert st3 == 200 and names_rw == ["ha_control", "ha_edit"], (st3, names_rw)
+assert st3 == 200 and names_rw == ["ha_control", "ha_control_sensitive", "ha_edit"], (st3, names_rw)
 print(f"PASS 2025-11-25 legacy handshake + /mcp/rw tools/list: {len(body3)} bytes in {dt3:.2f} ms")
 
 # Origin header rejected -> 403

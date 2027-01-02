@@ -1,6 +1,6 @@
 services:
   ha-multi-mcp:
-    image: ghcr.io/seraphimserapis/ha-multi-mcp:v0.1.0
+    image: ghcr.io/seraphimserapis/ha-multi-mcp:v0.2.0
     container_name: ha-multi-mcp
     restart: unless-stopped
     read_only: true

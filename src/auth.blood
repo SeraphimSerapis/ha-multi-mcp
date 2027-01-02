@@ -115,12 +115,12 @@ pub fn authorize_request(cfg: AuthConfig, route_kind: u32, bearer: str) -> Optio
         return .None
     }
     if route_kind == 2u32 {
-        // /mcp/rw requires RW bearer and exposes only mutating tools (ha_control, ha_edit).
+        // /mcp/rw requires RW bearer and exposes only mutating tools (ha_control, ha_control_sensitive, ha_edit).
         if is_rw { return .Some(.RwOnly) }
         return .None
     }
     if route_kind == 3u32 {
-        // /mcp direct path: RW bearer gets all 4 tools; RO bearer gets RO tools.
+        // /mcp direct path: RW bearer gets all 5 tools; RO bearer gets RO tools.
         if is_rw { return .Some(.Full) }
         return .Some(.Ro)
     }
@@ -153,8 +153,8 @@ pub fn principal_label_for_profile(profile: AuthProfile) -> str {
 pub fn tool_allowed_for_profile(profile: AuthProfile, tool_name: str) -> bool {
     match profile {
         .Ro => tool_name == "ha_sdk" || tool_name == "ha_read",
-        .RwOnly => tool_name == "ha_control" || tool_name == "ha_edit",
-        .Full => tool_name == "ha_sdk" || tool_name == "ha_read" || tool_name == "ha_control" || tool_name == "ha_edit",
+        .RwOnly => tool_name == "ha_control" || tool_name == "ha_control_sensitive" || tool_name == "ha_edit",
+        .Full => tool_name == "ha_sdk" || tool_name == "ha_read" || tool_name == "ha_control" || tool_name == "ha_control_sensitive" || tool_name == "ha_edit",
     }
 }
 
@@ -199,10 +199,14 @@ test "auth enforces mode ceiling, distinct tokens, route separation, and tool ma
     assert tool_allowed_for_profile(.Ro, "ha_sdk")
     assert tool_allowed_for_profile(.Ro, "ha_read")
     assert !tool_allowed_for_profile(.Ro, "ha_control")
+    assert !tool_allowed_for_profile(.Ro, "ha_control_sensitive")
     assert !tool_allowed_for_profile(.Ro, "ha_edit")
     assert !tool_allowed_for_profile(.RwOnly, "ha_read")
     assert tool_allowed_for_profile(.RwOnly, "ha_control")
+    assert tool_allowed_for_profile(.RwOnly, "ha_control_sensitive")
     assert tool_allowed_for_profile(.RwOnly, "ha_edit")
+    assert tool_allowed_for_profile(.Full, "ha_control")
+    assert tool_allowed_for_profile(.Full, "ha_control_sensitive")
     assert tool_allowed_for_profile(.Full, "ha_edit")
     assert principal_label_for_auth(rw_cfg, .RwOnly) == principal_label_for_auth(rw_cfg, .Full)
     assert principal_label_for_auth(rw_cfg, .RwOnly) != principal_label_for_auth(rw_cfg, .Ro)

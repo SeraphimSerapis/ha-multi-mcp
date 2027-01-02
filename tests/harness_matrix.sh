@@ -4,7 +4,7 @@
 # envelopes (not real client binaries), plus duplicate-header rejection, Host/Origin checks,
 # session expiry/DELETE, oversized body (413), unsupported methods (405), and /healthz latency under load.
 set -eu
-IMAGE=${1:-ha-multi-mcp:v0.1}
+IMAGE=${1:-ha-multi-mcp:v0.2}
 NAME="ha-multi-mcp-matrix-$$"
 TMPDATA=$(mktemp -d)
 chmod 0777 "$TMPDATA"
@@ -122,7 +122,8 @@ st, _, _, body = http_req(
     {"Authorization": f"Bearer {rw_tok}", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-11-25"},
 )
 names = [t["name"] for t in json.loads(body)["result"]["tools"]]
-assert st == 200 and names == ["ha_sdk", "ha_read", "ha_control", "ha_edit"] and len(body) < 4096, (st, names, len(body))
+catalog_bytes = len(body)
+assert st == 200 and names == ["ha_sdk", "ha_read", "ha_control", "ha_control_sensitive", "ha_edit"] and catalog_bytes < 4096, (st, names, catalog_bytes)
 st, _, _, body = http_req(
     "/mcp", "POST",
     {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ha_sdk", "arguments": {"query": "guide:automation"}}},
@@ -141,7 +142,7 @@ st, _, _, _ = http_req(
     {"Authorization": f"Bearer {rw_tok}", "Accept": "application/json, text/event-stream", "Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-11-25"},
 )
 assert st == 404, f"expected 404 after DELETE, got {st}"
-print(f"PASS Claude Code 2025-11-25 lifecycle + DELETE -> 404 (4-tool catalog {len(body)} bytes)")
+print(f"PASS Claude Code 2025-11-25 lifecycle + DELETE -> 404 (5-tool catalog {catalog_bytes} bytes)")
 
 print("=== 2. Antigravity harness (2026-07-28 stateless discover + first-call tools/call + header mismatch) ===")
 st, dt, _, body = http_req(

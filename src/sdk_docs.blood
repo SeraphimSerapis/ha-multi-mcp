@@ -74,7 +74,7 @@ priv fn all_sdk_entries() -> Vec<SdkEntry> {
             name: "ha.check_service",
             tool: "ha_read",
             signature: "ha.check_service{domain, service} -> {domain, service, denied, non_idempotent}",
-            summary: "Check whether a Home Assistant service is allowed and whether it is classified as non-idempotent.",
+            summary: "Check whether a Home Assistant service is allowed and service-level non-idempotency (cover.open_cover/close_cover/set_cover_position are routine-batchable; sensitive covers remain capped via ha_control_sensitive).",
             example: "return ha.check_service{domain='light', service='turn_on'}",
         },
         SdkEntry {
@@ -148,11 +148,18 @@ priv fn all_sdk_entries() -> Vec<SdkEntry> {
             example: "return ha.supervisor.addons.list{site='home'}",
         },
         SdkEntry {
-            name: "ha.power / ha.call",
+            name: "ha.power / ha.call (routine)",
             tool: "ha_control",
             signature: "ha.power{id, power='on'|'off', wait?} | ha.call{service, data?, target?, wait?, expect_state?, timeout_ms?}",
-            summary: "Journaled single-site device control (outer site + operation_id). Expands areas/floors/labels/devices and confirms via WS waiter.",
-            example: "return ha.power{id='input_boolean.bench_test_toggle', power='on', wait=true}",
+            summary: "Journaled single-site routine device control (outer site + operation_id). Batchable for idempotent services including cover.open_cover/close_cover/set_cover_position on verified-routine covers and all-routine cover groups. Rejects sensitive targets -> use ha_control_sensitive.",
+            example: "return ha.call{service='cover.close_cover', target={entity_id='cover.all_blinds'}}",
+        },
+        SdkEntry {
+            name: "ha.power / ha.call (sensitive)",
+            tool: "ha_control_sensitive",
+            signature: "ha.power{id, power='on'|'off', wait?} | ha.call{service, data?, target?, wait?, expect_state?, timeout_ms?}",
+            summary: "Approval-gated single-site sensitive device control (strict 1-call / 1-entity cap, no batching; destructiveHint=true, openWorldHint=true). Required for locks, alarms, valves, sirens, garage/gate covers, sensitive_services (zwave_js.*, zha.*, deconz.configure, esphome.*, knx.send, modbus.write_*, etc.), and site-configured sensitive_entities.",
+            example: "return ha.call{service='cover.open_cover', target={entity_id='cover.garage_door'}}",
         },
         SdkEntry {
             name: "ha.automations / ha.scripts / ha.scenes (edit)",
@@ -199,7 +206,7 @@ priv fn guide_text(topic: str) -> Option<str> {
             "DEBUGGING PLAYBOOK:\n1. Broken entities/entries: `ha.broken{site='<site>', group_by='integration'}` and `ha.integrations.list{site='<site>'}`.\n2. Automation did not fire: `ha.traces.list{site='<site>', domain='automation', item_id='...'}` -> `ha.traces.summary{site='<site>', domain='automation', item_id='...', run_id='...'}` -> `ha.traces.step{..., path='condition/0'}`.\n3. Logs & repairs: `ha.logs.get{site='<site>', level='ERROR', limit=50}`, `ha.repairs.list{site='<site>'}`, and `ha.logs.supervisor{site='<site>', service='core', lines=100}`.\n4. Pre-rename impact: `ha.references{site='<site>', entity_id='...'}`."
         ),
         "guide:control" => .Some(
-            "DEVICE CONTROL GUIDE:\n1. Requires site policy `control` or `full_edit`. Always pass outer `site` (any configured site name from `ha_sdk 'sites'`) and a unique `operation_id`.\n2. Under `control`, non-idempotent physical domains (`lock`, `cover`, `alarm_control_panel`, `valve`, `siren`, `script`, `scene`, `automation`, `button`, `input_button`, `notify`, `remote`, `vacuum`) and `toggle` are permitted unless excluded via `exclude_domains`/`exclude_entities`, and are capped to 1 call and 1 target entity per `ha_control` request.\n3. Prefer explicit `turn_on`/`turn_off` (`ha.power{id='...', power='on', wait=true}`) over `toggle`; idempotent calls can be batched up to 8 per request.\n4. Outcomes distinguish `confirmed`, `already_satisfied`, `accepted`, `timed_out`, `failed`, `outcome_unknown` (never auto-replayed), and `not_attempted`."
+            "DEVICE CONTROL GUIDE:\n1. Requires site policy `control` or `full_edit`. Always pass outer `site` (any configured site name from `ha_sdk 'sites'`) and a unique `operation_id`.\n2. Risk-tier tool split (v0.2.0): `ha_control` handles routine, non-sensitive targets (`destructiveHint: false`, so approval gateways deriving defaults from annotations will auto-approve routine calls; batchable up to 8 calls / 25 expanded targets for idempotent services). `ha_control_sensitive` (`destructiveHint: true`, `openWorldHint: true`, strict 1-call / 1-entity cap, no batching) is required for sensitive targets and services: default `sensitive_domains` (`alarm_control_panel`, `lock`, `valve`, `siren`), default `sensitive_services` (`zwave_js.*`, `zha.*`, `deconz.configure`, `esphome.*`, `remote.send_command`, `knx.send`, `modbus.write_register`, `modbus.write_coil`, `rfxtrx.send`), default `sensitive_device_classes` (`cover`: `garage`, `gate`), and any `sensitive_entities` (including relays, wrapped switches, scripts, or covers without `device_class`).\n3. Precedence & config inheritance: `exclude_entities`/`exclude_domains`/`denied_services` ALWAYS win first, then `sensitive_services`/`sensitive_entities`, then `routine_entities` (exact entity_ids only; never demotes `sensitive_services` or lifts exclusions, denials, or non-idempotent caps), then `sensitive_domains`/`sensitive_device_classes`. Root `sites.json` fields replace built-in defaults globally; per-site fields union additively (`global U site`) so site additions never drop global pins. Unready mirrors and unknown cover states fail closed.\n4. Cover batching: `cover.open_cover`, `cover.close_cover`, and `cover.set_cover_position` on verified-routine covers (`shutter`, `blind`, missing `device_class`) and all-routine cover groups are idempotent and batchable via `ha_control`. `*.toggle` (including `cover.toggle`), other cover services, mixed cover groups, and all sensitive targets/services stay capped to 1 call / 1 entity (the 1-entity cap counts HA entities, not raw bus fan-out inside a single targetless protocol call).\n5. Keep `ha_edit` (`destructiveHint: true`) approval-gated alongside `ha_control_sensitive` since `ha_edit` can author scripts/automations or modify entity `device_class`/IDs. Outcomes distinguish `confirmed`, `already_satisfied`, `accepted`, `timed_out`, `failed`, `outcome_unknown` (never auto-replayed), and `not_attempted`."
         ),
         "guide:supervisor" => .Some(
             "SUPERVISOR ADD-ON GUIDE:\n1. Read add-on list/info via `ha_read` (`ha.supervisor.addons.list{site='<site>'}`) and journal logs via `ha.logs.supervisor{site='<site>', service='...'}` (requires optional `ha_multi_bridge`).\n2. Manage add-ons via `ha_edit` (`ha.supervisor.addons.start|stop|restart|update|options`). Only allowlisted `/addons/*` and `/jobs/*` paths are permitted; host/core reboot and raw backups are blocked."
@@ -358,6 +365,12 @@ test "ha_sdk returns sites, guides, full index, fuzzy matches, and rejects unkno
     let r_guide = run_sdk_query("guide:automation", sites.view_of())
     assert r_guide.ok && r_guide.data.encode().contains("if_revision")
     assert !r_guide.data.encode().contains("berlin")
+
+    let r_ctrl_guide = run_sdk_query("guide:control", sites.view_of())
+    assert r_ctrl_guide.ok && r_ctrl_guide.data.encode().contains("ha_control_sensitive")
+
+    let r_sens = run_sdk_query("ha_control_sensitive", sites.view_of())
+    assert r_sens.ok && r_sens.data.encode().contains("ha_control_sensitive")
 
     let r_bad_guide = run_sdk_query("guide:nonexistent", sites.view_of())
     assert !r_bad_guide.ok && (r_bad_guide.error ?? fail std.NotFound {}).code == "UNKNOWN_GUIDE"

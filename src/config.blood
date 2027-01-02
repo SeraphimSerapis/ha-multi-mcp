@@ -21,6 +21,11 @@ pub struct SiteFileEntry {
     pub policy: str = "read_only"
     pub exclude_domains: Vec<str> = []
     pub exclude_entities: Vec<str> = []
+    pub sensitive_domains: Option<Vec<str>> = .None
+    pub sensitive_services: Option<Vec<str>> = .None
+    pub sensitive_device_classes: Option<std.json.Value> = .None
+    pub sensitive_entities: Option<Vec<str>> = .None
+    pub routine_entities: Option<Vec<str>> = .None
 }
 
 @derive(std.Json)
@@ -28,6 +33,11 @@ pub struct SitesFile {
     pub version: u64 = 1u64
     pub default_site: Option<str> = .None
     pub sites: Vec<SiteFileEntry> = []
+    pub sensitive_domains: Option<Vec<str>> = .None
+    pub sensitive_services: Option<Vec<str>> = .None
+    pub sensitive_device_classes: Option<std.json.Value> = .None
+    pub sensitive_entities: Option<Vec<str>> = .None
+    pub routine_entities: Option<Vec<str>> = .None
 }
 
 pub struct LoadedSites {
@@ -149,7 +159,13 @@ priv fn validate_strict_config_keys(raw: str) -> Result<(), str> {
         .Object { keys, values } => {
             for i in 0..keys.len() {
                 let k = keys.get(i)
-                if k != "version" && k != "default_site" && k != "sites" {
+                let root_allowed = match k {
+                    "version" | "default_site" | "sites"
+                    | "sensitive_domains" | "sensitive_services" | "sensitive_device_classes"
+                    | "sensitive_entities" | "routine_entities" => true,
+                    _ => false,
+                }
+                if !root_allowed {
                     return .Err("Unknown key '${k}' in sites.json root")
                 }
                 if k == "sites" {
@@ -161,7 +177,10 @@ priv fn validate_strict_config_keys(raw: str) -> Result<(), str> {
                                     for m in 0..skeys.len() {
                                         let sk = skeys.get(m)
                                         let allowed = match sk {
-                                            "name" | "url" | "token_env" | "policy" | "exclude_domains" | "exclude_entities" => true,
+                                            "name" | "url" | "token_env" | "policy"
+                                            | "exclude_domains" | "exclude_entities"
+                                            | "sensitive_domains" | "sensitive_services" | "sensitive_device_classes"
+                                            | "sensitive_entities" | "routine_entities" => true,
                                             _ => false,
                                         }
                                         if !allowed {
@@ -183,6 +202,75 @@ priv fn validate_strict_config_keys(raw: str) -> Result<(), str> {
     }
 }
 
+priv fn clone_dc_rules(rules: [SensitiveDeviceClassRule]) -> Vec<SensitiveDeviceClassRule> {
+    let out: Vec<SensitiveDeviceClassRule> = []
+    for i in 0..rules.len() {
+        out.push(SensitiveDeviceClassRule {
+            domain: rules[i].domain.clone(),
+            device_classes: rules[i].device_classes.clone(),
+        })
+    }
+    move out
+}
+
+priv fn clone_str_slice(src: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    move out
+}
+
+priv fn union_str_slices(base: [str], extra: [str]) -> Vec<str> {
+    let out = clone_str_slice(base)
+    for i in 0..extra.len() {
+        out.push(extra[i].clone())
+    }
+    move out
+}
+
+priv fn resolve_site_sensitivity(
+    e: SiteFileEntry,
+    global_sens_domains: [str],
+    global_sens_services: [str],
+    global_sens_dcs: [SensitiveDeviceClassRule],
+    global_sens_entities_raw: [str],
+    global_routine_entities_raw: [str],
+) -> Result<SiteSensitivityRules, str> {
+    // Per-site risk-tier fields are strictly additive unions with the resolved global rules
+    // (global ∪ site) so adding a site-specific entry never drops global safety pins.
+    let s_doms: Vec<str> = match e.sensitive_domains {
+        .Some(v) => union_str_slices(global_sens_domains, v.view_of()),
+        .None => clone_str_slice(global_sens_domains),
+    }
+    let s_svcs: Vec<str> = match e.sensitive_services {
+        .Some(v) => union_str_slices(global_sens_services, v.view_of()),
+        .None => clone_str_slice(global_sens_services),
+    }
+    let s_dcs: Vec<SensitiveDeviceClassRule> = match e.sensitive_device_classes {
+        .Some(v) => {
+            let site_dcs = validate_sensitive_device_classes(v)?
+            merge_sensitive_device_classes(global_sens_dcs, site_dcs.view_of())
+        }
+        .None => clone_dc_rules(global_sens_dcs),
+    }
+    let s_sens_ents: Vec<str> = match e.sensitive_entities {
+        .Some(v) => union_str_slices(global_sens_entities_raw, v.view_of()),
+        .None => clone_str_slice(global_sens_entities_raw),
+    }
+    let s_rout_ents: Vec<str> = match e.routine_entities {
+        .Some(v) => union_str_slices(global_routine_entities_raw, v.view_of()),
+        .None => clone_str_slice(global_routine_entities_raw),
+    }
+    validate_sensitivity_rules(
+        s_doms.view_of(),
+        s_svcs.view_of(),
+        s_dcs,
+        s_sens_ents.view_of(),
+        s_rout_ents.view_of(),
+    )
+}
+
 pub fn parse_sites_json(raw: str) -> LoadedSites needs { std.sys.Env } fails { std.sys.IoError } {
     if raw.len() > MAX_SITES_CONFIG_BYTES {
         fail std.sys.io(.Invalid, "sites config exceeds 128 KiB limit")
@@ -200,6 +288,42 @@ pub fn parse_sites_json(raw: str) -> LoadedSites needs { std.sys.Env } fails { s
     }
     if parsed.sites.len() > MAX_CONFIGURED_SITES {
         fail std.sys.io(.Invalid, "sites.json exceeds maximum configured site count")
+    }
+
+    // Resolve global risk-tier defaults (global replaces built-in when specified; 100% backward-compatible when omitted).
+    let global_sens_domains: Vec<str> = match parsed.sensitive_domains {
+        .Some(v) => match validate_domain_list("sensitive_domains", v.view_of()) {
+            .Ok(d) => move d,
+            .Err(msg) => fail std.sys.io(.Invalid, msg),
+        },
+        .None => default_sensitive_domains(),
+    }
+    let global_sens_services_raw: Vec<str> = match parsed.sensitive_services {
+        .Some(v) => {
+            match validate_service_pattern_list("sensitive_services", v.view_of()) {
+                .Ok(_) => (),
+                .Err(msg) => fail std.sys.io(.Invalid, msg),
+            }
+            move v
+        }
+        .None => default_sensitive_services(),
+    }
+    let global_sens_dcs: Vec<SensitiveDeviceClassRule> = match parsed.sensitive_device_classes {
+        .Some(v) => match validate_sensitive_device_classes(v) {
+            .Ok(d) => move d,
+            .Err(msg) => fail std.sys.io(.Invalid, msg),
+        },
+        .None => default_sensitive_device_classes(),
+    }
+    let global_sens_entities_raw: Vec<str> = parsed.sensitive_entities ?? []
+    match validate_entity_pattern_list("sensitive_entities", global_sens_entities_raw.view_of(), true) {
+        .Ok(_) => (),
+        .Err(msg) => fail std.sys.io(.Invalid, msg),
+    }
+    let global_routine_entities_raw: Vec<str> = parsed.routine_entities ?? []
+    match validate_entity_pattern_list("routine_entities", global_routine_entities_raw.view_of(), false) {
+        .Ok(_) => (),
+        .Err(msg) => fail std.sys.io(.Invalid, msg),
     }
 
     let sites: Vec<SiteConfig> = []
@@ -232,6 +356,17 @@ pub fn parse_sites_json(raw: str) -> LoadedSites needs { std.sys.Env } fails { s
             .Ok(r) => move r,
             .Err(msg) => fail std.sys.io(.Invalid, "Site '${name}': ${msg}"),
         }
+        let sensitivity = match resolve_site_sensitivity(
+            e,
+            global_sens_domains.view_of(),
+            global_sens_services_raw.view_of(),
+            global_sens_dcs.view_of(),
+            global_sens_entities_raw.view_of(),
+            global_routine_entities_raw.view_of(),
+        ) {
+            .Ok(r) => move r,
+            .Err(msg) => fail std.sys.io(.Invalid, "Site '${name}': ${msg}"),
+        }
         names.push(name.clone())
         sites.push(SiteConfig {
             name: move name,
@@ -239,6 +374,7 @@ pub fn parse_sites_json(raw: str) -> LoadedSites needs { std.sys.Env } fails { s
             token: move tok,
             policy: pol,
             exclusions: move exclusions,
+            sensitivity: move sensitivity,
         })
     }
 
@@ -260,6 +396,17 @@ pub fn parse_sites_json(raw: str) -> LoadedSites needs { std.sys.Env } fails { s
     LoadedSites { default_site: move def_site, sites: move sites, site_names: move names }
 }
 
+priv fn parse_csv_items(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !raw.trim().is_empty() {
+        for part in raw.split(",") {
+            let t = part.trim()
+            if !t.is_empty() { out.push(t.clone()) }
+        }
+    }
+    move out
+}
+
 priv fn fallback_env_sites() -> LoadedSites needs { std.sys.Env } fails { std.sys.IoError } {
     let raw_url = std.sys.Env.var("HA_URL") ?? "http://homeassistant.local:8123"
     let clean_url = match validate_site_url(raw_url) {
@@ -271,6 +418,26 @@ priv fn fallback_env_sites() -> LoadedSites needs { std.sys.Env } fails { std.sy
     let ex_dom = std.sys.Env.var("HA_EXCLUDE_DOMAINS") ?? ""
     let ex_ent = std.sys.Env.var("HA_EXCLUDE_ENTITIES") ?? ""
     let exclusions = parse_exclusion_rules(ex_dom, ex_ent)?
+    let sens_doms: Vec<str> = match std.sys.Env.var("HA_SENSITIVE_DOMAINS") {
+        .Some(v) => if v.trim().is_empty() { default_sensitive_domains() } else { parse_csv_items(v) },
+        .None => default_sensitive_domains(),
+    }
+    let sens_svcs: Vec<str> = match std.sys.Env.var("HA_SENSITIVE_SERVICES") {
+        .Some(v) => if v.trim().is_empty() { default_sensitive_services() } else { parse_csv_items(v) },
+        .None => default_sensitive_services(),
+    }
+    let sens_ents = parse_csv_items(std.sys.Env.var("HA_SENSITIVE_ENTITIES") ?? "")
+    let rout_ents = parse_csv_items(std.sys.Env.var("HA_ROUTINE_ENTITIES") ?? "")
+    let sensitivity = match validate_sensitivity_rules(
+        sens_doms.view_of(),
+        sens_svcs.view_of(),
+        default_sensitive_device_classes(),
+        sens_ents.view_of(),
+        rout_ents.view_of(),
+    ) {
+        .Ok(r) => move r,
+        .Err(msg) => fail std.sys.io(.Invalid, msg),
+    }
     let name = std.text.ascii_lower_str((std.sys.Env.var("HA_SITE_NAME") ?? "home").trim())
     if !is_valid_site_name(name) {
         fail std.sys.io(.Invalid, "Invalid HA_SITE_NAME '${name}'")
@@ -285,6 +452,7 @@ priv fn fallback_env_sites() -> LoadedSites needs { std.sys.Env } fails { std.sy
                 token: move tok,
                 policy: pol,
                 exclusions: move exclusions,
+                sensitivity: move sensitivity,
             },
         ],
         site_names: [move name],
@@ -328,6 +496,7 @@ pub fn clone_site_config(c: SiteConfig) -> SiteConfig {
             excluded_entities: c.exclusions.excluded_entities.clone(),
             excluded_prefixes: c.exclusions.excluded_prefixes.clone(),
         },
+        sensitivity: clone_sensitivity_rules(c.sensitivity),
     }
 }
 
@@ -380,5 +549,177 @@ test "sites.json supports N sites, rejects inline secrets, unknown keys, HA_MULT
         let empty_doms: Vec<str> = []
         let bad_ents: Vec<str> = ["sensor.*_pin"]
         assert validate_exclusion_lists(empty_doms.view_of(), bad_ents.view_of()) is .Err(_)
+    }
+}
+
+test "sites.json risk-tier defaults, global replace, per-site additive union, and validation" {
+    provide { std.sys.Host } {
+        // 1. Legacy sites.json omitting all risk-tier fields MUST inherit built-in defaults (100% backward-compatible).
+        let legacy_json = r#"{
+            "version": 1,
+            "default_site": "home",
+            "sites": [
+                {"name": "home", "url": "http://192.0.2.10:8123", "policy": "control"}
+            ]
+        }"#
+        let legacy = parse_sites_json(legacy_json)?
+        let hs = legacy.sites[0].sensitivity
+        assert is_sensitive_domain(hs, "alarm_control_panel")
+        assert is_sensitive_domain(hs, "lock")
+        assert is_sensitive_domain(hs, "valve")
+        assert is_sensitive_domain(hs, "siren")
+        assert is_sensitive_service(hs, "zwave_js", "set_value")
+        assert is_sensitive_service(hs, "zwave_js", "invoke_cc_api")
+        assert is_sensitive_service(hs, "zwave_js", "multicast_set_value")
+        assert is_sensitive_service(hs, "zwave_js", "set_config_parameter")
+        assert is_sensitive_service(hs, "zha", "issue_zigbee_cluster_command")
+        assert is_sensitive_service(hs, "zha", "set_zigbee_cluster_attribute")
+        assert is_sensitive_service(hs, "deconz", "configure")
+        assert is_sensitive_service(hs, "esphome", "open_garage")
+        assert is_sensitive_service(hs, "remote", "send_command")
+        assert is_sensitive_service(hs, "knx", "send")
+        assert is_sensitive_service(hs, "modbus", "write_register")
+        assert is_sensitive_service(hs, "modbus", "write_coil")
+        assert is_sensitive_service(hs, "rfxtrx", "send")
+        assert is_device_class_sensitive(hs, "cover", .Some("garage"))
+        assert is_device_class_sensitive(hs, "cover", .Some("gate"))
+        assert !is_device_class_sensitive(hs, "cover", .Some("shutter"))
+
+        // 2. Global fields REPLACE built-in defaults; per-site fields UNION additively with resolved global (global ∪ site).
+        let tiered_json = r#"{
+            "version": 1,
+            "default_site": "home",
+            "sensitive_domains": ["lock", "alarm_control_panel"],
+            "sensitive_services": ["zwave_js.set_value", "esphome.*"],
+            "sensitive_device_classes": {"cover": ["garage", "gate"]},
+            "sensitive_entities": ["switch.water_main", "switch.boiler_*"],
+            "routine_entities": ["cover.toy_gate"],
+            "sites": [
+                {"name": "home", "url": "http://192.0.2.10:8123", "policy": "control"},
+                {
+                    "name": "cabin",
+                    "url": "http://192.0.2.20:8123",
+                    "policy": "control",
+                    "sensitive_domains": ["lock", "siren"],
+                    "sensitive_services": ["knx.send", "esphome.*", "zigbee2mqtt.raw_cmd"],
+                    "sensitive_device_classes": {"cover": ["gate", "door"], "switch": ["outlet"]},
+                    "sensitive_entities": ["script.unlock_all"],
+                    "routine_entities": ["lock.shed_padlock"]
+                },
+                {
+                    "name": "empty_site_lists",
+                    "url": "http://192.0.2.30:8123",
+                    "policy": "control",
+                    "sensitive_domains": [],
+                    "sensitive_services": [],
+                    "sensitive_device_classes": {},
+                    "sensitive_entities": [],
+                    "routine_entities": []
+                }
+            ]
+        }"#
+        let tiered = parse_sites_json(tiered_json)?
+        let home_s = tiered.sites[0].sensitivity
+        // Global replaced built-in defaults (siren/valve and knx.send dropped globally).
+        assert is_sensitive_domain(home_s, "lock")
+        assert is_sensitive_domain(home_s, "alarm_control_panel")
+        assert !is_sensitive_domain(home_s, "siren")
+        assert !is_sensitive_domain(home_s, "valve")
+        assert is_sensitive_service(home_s, "zwave_js", "set_value")
+        assert is_sensitive_service(home_s, "esphome", "open_gate")
+        assert !is_sensitive_service(home_s, "knx", "send")
+        assert is_device_class_sensitive(home_s, "cover", .Some("garage"))
+        assert !is_device_class_sensitive(home_s, "cover", .Some("door"))
+        assert matches_sensitive_entity(home_s, "switch.water_main")
+        assert matches_sensitive_entity(home_s, "switch.boiler_pump")
+        assert matches_routine_entity(home_s, "cover.toy_gate")
+
+        // Cabin unions global ∪ site across all 5 risk-tier fields (never drops global safety pins!).
+        let cabin_s = tiered.sites[1].sensitivity
+        assert is_sensitive_domain(cabin_s, "lock")
+        assert is_sensitive_domain(cabin_s, "alarm_control_panel")
+        assert is_sensitive_domain(cabin_s, "siren")
+        assert cabin_s.sensitive_domains.len() == 3u64
+        assert is_sensitive_service(cabin_s, "zwave_js", "set_value")
+        assert is_sensitive_service(cabin_s, "esphome", "open_garage")
+        assert is_sensitive_service(cabin_s, "knx", "send")
+        assert is_sensitive_service(cabin_s, "zigbee2mqtt", "raw_cmd")
+        assert cabin_s.sensitive_service_domains.len() == 1u64
+        assert cabin_s.sensitive_services.len() == 3u64
+        assert is_device_class_sensitive(cabin_s, "cover", .Some("garage"))
+        assert is_device_class_sensitive(cabin_s, "cover", .Some("gate"))
+        assert is_device_class_sensitive(cabin_s, "cover", .Some("door"))
+        assert is_device_class_sensitive(cabin_s, "switch", .Some("outlet"))
+        assert cabin_s.sensitive_device_classes.len() == 2u64
+        assert cabin_s.sensitive_device_classes[0].device_classes.len() == 3u64
+        assert matches_sensitive_entity(cabin_s, "switch.water_main")
+        assert matches_sensitive_entity(cabin_s, "switch.boiler_pump")
+        assert matches_sensitive_entity(cabin_s, "script.unlock_all")
+        assert matches_routine_entity(cabin_s, "cover.toy_gate")
+        assert matches_routine_entity(cabin_s, "lock.shed_padlock")
+
+        // Empty per-site lists/maps still preserve global safety pins (global ∪ ∅ = global).
+        let empty_s = tiered.sites[2].sensitivity
+        assert is_sensitive_domain(empty_s, "lock")
+        assert is_sensitive_domain(empty_s, "alarm_control_panel")
+        assert is_sensitive_service(empty_s, "zwave_js", "set_value")
+        assert is_sensitive_service(empty_s, "esphome", "relay")
+        assert is_device_class_sensitive(empty_s, "cover", .Some("garage"))
+        assert matches_sensitive_entity(empty_s, "switch.water_main")
+        assert matches_routine_entity(empty_s, "cover.toy_gate")
+
+        // 3. Global clear (explicit empty root lists/maps) clears built-in defaults globally, while site adds its own.
+        let cleared_json = r#"{
+            "version": 1,
+            "sensitive_domains": [],
+            "sensitive_services": [],
+            "sensitive_device_classes": {},
+            "sites": [
+                {"name": "open_site", "url": "http://192.0.2.10:8123", "policy": "control"},
+                {
+                    "name": "strict_site",
+                    "url": "http://192.0.2.20:8123",
+                    "policy": "control",
+                    "sensitive_domains": ["lock"],
+                    "sensitive_services": ["esphome.*"],
+                    "sensitive_device_classes": {"cover": ["garage"]}
+                }
+            ]
+        }"#
+        let cleared = parse_sites_json(cleared_json)?
+        let os = cleared.sites[0].sensitivity
+        assert !is_sensitive_domain(os, "lock")
+        assert !is_sensitive_service(os, "esphome", "open_garage")
+        assert !is_sensitive_service(os, "zwave_js", "set_value")
+        assert !domain_has_sensitive_device_classes(os, "cover")
+        let ss = cleared.sites[1].sensitivity
+        assert is_sensitive_domain(ss, "lock")
+        assert !is_sensitive_domain(ss, "siren")
+        assert is_sensitive_service(ss, "esphome", "open_garage")
+        assert !is_sensitive_service(ss, "zwave_js", "set_value")
+        assert is_device_class_sensitive(ss, "cover", .Some("garage"))
+        assert !is_device_class_sensitive(ss, "cover", .Some("gate"))
+
+        // 4. clone_site_mirror MUST preserve custom sensitivity rules (including sensitive_services).
+        let orig_mirror = SiteMirror { config: clone_site_config(tiered.sites[1]) }
+        let snap = clone_site_mirror(orig_mirror)
+        assert is_sensitive_domain(snap.config.sensitivity, "lock")
+        assert is_sensitive_domain(snap.config.sensitivity, "alarm_control_panel")
+        assert is_sensitive_service(snap.config.sensitivity, "zwave_js", "set_value")
+        assert is_sensitive_service(snap.config.sensitivity, "zigbee2mqtt", "raw_cmd")
+        assert matches_sensitive_entity(snap.config.sensitivity, "switch.water_main")
+        assert matches_sensitive_entity(snap.config.sensitivity, "script.unlock_all")
+        assert matches_routine_entity(snap.config.sensitivity, "lock.shed_padlock")
+
+        // 5. Invalid risk-tier keys/values MUST fail closed (at both root and site levels).
+        assert (try parse_sites_json(r#"{"version":1,"routine_entities":["cover.*"],"sites":[{"name":"home","url":"http://192.0.2.10:8123"}]}"#)).is_err()
+        assert (try parse_sites_json(r#"{"version":1,"sensitive_domains":["lock.*"],"sites":[{"name":"home","url":"http://192.0.2.10:8123"}]}"#)).is_err()
+        assert (try parse_sites_json(r#"{"version":1,"sensitive_services":["esphome"],"sites":[{"name":"home","url":"http://192.0.2.10:8123"}]}"#)).is_err()
+        assert (try parse_sites_json(r#"{"version":1,"sensitive_services":["*.send"],"sites":[{"name":"home","url":"http://192.0.2.10:8123"}]}"#)).is_err()
+        assert (try parse_sites_json(r#"{"version":1,"sensitive_services":["esphome.open_*"],"sites":[{"name":"home","url":"http://192.0.2.10:8123"}]}"#)).is_err()
+        assert (try parse_sites_json(r#"{"version":1,"sites":[{"name":"home","url":"http://192.0.2.10:8123","sensitive_services":["zwave_js.a.b"]}]}"#)).is_err()
+        assert (try parse_sites_json(r#"{"version":1,"sensitive_device_classes":{"cover":"garage"},"sites":[{"name":"home","url":"http://192.0.2.10:8123"}]}"#)).is_err()
+        assert (try parse_sites_json(r#"{"version":1,"sensitive_device_classes":{"cover.*":["garage"]},"sites":[{"name":"home","url":"http://192.0.2.10:8123"}]}"#)).is_err()
+        assert (try parse_sites_json(r#"{"version":1,"sensitive_entity":["lock.a"],"sites":[{"name":"home","url":"http://192.0.2.10:8123"}]}"#)).is_err()
     }
 }
