@@ -25,7 +25,8 @@ COPY src ./src
 RUN blood --frozen build --release -o /ha-multi-mcp && mkdir -p /empty-data
 
 FROM build AS tests
-RUN --network=none blood --frozen check && blood --frozen lint && blood --frozen test
+# Clear workspace cache inherited from the lower OverlayFS layer (cached builds hit EXDEV / errno 18 on rename)
+RUN --network=none rm -rf /root/.cache/blood/v1/ws && blood --frozen check && blood --frozen lint && blood --frozen test
 
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
 COPY --from=build /ha-multi-mcp /ha-multi-mcp
