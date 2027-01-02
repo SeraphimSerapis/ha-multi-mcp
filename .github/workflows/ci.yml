@@ -22,9 +22,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
+      - name: Check version parity & shell script syntax
+        run: |
+          set -euo pipefail
+          sh ./scripts/check_version_parity.sh
+          for script in \
+            install-blood.sh \
+            scripts/check_version_parity.sh \
+            scripts/check_all.sh \
+            benchmarks/run_live_ro.sh \
+            benchmarks/run_live_multi_ro.sh \
+            tests/spike_smoke.sh \
+            tests/harness_matrix.sh \
+            tests/e2e_mock_ha.sh; do
+            sh -n "$script"
+          done
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4
 
+      # Read-only cache-from so CI never races publish.yml writing ha-multi-mcp-amd64.
       - name: Blood check, lint & unit tests
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
         with:
@@ -34,7 +51,6 @@ jobs:
           push: false
           load: false
           cache-from: type=gha,scope=ha-multi-mcp-amd64
-          cache-to: type=gha,mode=max,scope=ha-multi-mcp-amd64
 
       - name: Build local runtime image for E2E
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7
@@ -53,19 +69,6 @@ jobs:
           ./tests/spike_smoke.sh ha-multi-mcp:ci
           ./tests/harness_matrix.sh ha-multi-mcp:ci
           ./tests/e2e_mock_ha.sh ha-multi-mcp:ci
-
-      - name: Check shell script syntax
-        run: |
-          set -euo pipefail
-          for script in \
-            install-blood.sh \
-            benchmarks/run_live_ro.sh \
-            benchmarks/run_live_multi_ro.sh \
-            tests/spike_smoke.sh \
-            tests/harness_matrix.sh \
-            tests/e2e_mock_ha.sh; do
-            sh -n "$script"
-          done
 
   python-bridge:
     name: Companion component (ruff, mypy, pytest)

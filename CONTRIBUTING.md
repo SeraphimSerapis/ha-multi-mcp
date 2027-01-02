@@ -11,28 +11,27 @@ Blood is pinned by exact version and SHA-256 checksum in `workspace.blood` and `
 
 ## Building and testing the Blood server
 
-Run the Blood type checker, linter (`0` warnings required), and unit tests (including the 1,728-combination access matrix + 17,280-combination risk-tier/`sensitive_services`/cap + 27-triple step-risk aggregation proofs in `src/policy_verify.blood`) with network access disabled:
+Run the full local gate (version parity, POSIX shell syntax, Blood type-check/lint/unit/formal proofs, runtime build + all 3 container E2E suites, and companion bridge tests when `.venv` is installed):
+
+```sh
+./scripts/check_all.sh
+```
+
+Or run individual stages:
 
 ```sh
 docker buildx build -f Dockerfile.build --target tests .
-```
-
-Build the local runtime image and run all 3 container end-to-end suites:
-
-```sh
 docker buildx build -f Dockerfile.build --target runtime --load -t ha-multi-mcp:v0.2 .
 ./tests/spike_smoke.sh ha-multi-mcp:v0.2
 ./tests/harness_matrix.sh ha-multi-mcp:v0.2
 ./tests/e2e_mock_ha.sh ha-multi-mcp:v0.2
 ```
 
-Validate POSIX shell syntax on every shell script (loop individually because `sh -n` parses only its first operand):
+## Releasing
 
-```sh
-for s in install-blood.sh benchmarks/run_live_ro.sh benchmarks/run_live_multi_ro.sh tests/spike_smoke.sh tests/harness_matrix.sh tests/e2e_mock_ha.sh; do
-  sh -n "$s"
-done
-```
+1. Bump the version consistently across `package.blood`, `src/version.blood`, and `docker-compose.yml`, then run `./scripts/check_all.sh vX.Y.Z`.
+2. Push to `main` and wait for `CI` and `Publish image` (which publishes `sha-<short>` and CalVer tags across `linux/amd64` and `linux/arm64`) to pass.
+3. Publish GitHub Release `vX.Y.Z`. `Publish image` verifies version parity and promotes the already-verified `sha-<short>` multi-arch OCI index directly to `:vX.Y.Z`, `:X.Y.Z`, and `:latest` without rebuilding.
 
 ## Developing and testing `ha_multi_bridge`
 

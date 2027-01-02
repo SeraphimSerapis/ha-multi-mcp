@@ -4,10 +4,11 @@ name: Publish image
 # Publishes ghcr.io/seraphimserapis/ha-multi-mcp for linux/amd64 and linux/arm64
 # using free native GitHub-hosted runners (ubuntu-latest + ubuntu-24.04-arm) with
 # per-architecture BuildKit GHA caches (no QEMU emulation).
-# - main pushes: CalVer YYYY.MDD.<run> (UTC, no leading zero on M) and sha-<short> tags.
-# - published non-prerelease v* releases (or workflow_dispatch release_tag): semver tags plus :latest.
-# Both architectures run Blood check/lint/unit tests and all 3 container E2E suites natively
-# before pushing their verified digest for multi-arch manifest merging.
+# - main pushes: builds, verifies, and publishes CalVer YYYY.MDD.<run> and sha-<short> tags.
+# - published v* releases (or workflow_dispatch release_tag): verifies version parity and
+#   promotes the already-verified multi-arch sha-<short> OCI index directly to :vX.Y.Z,
+#   :X.Y.Z, and :latest without rebuilding (falling back to a full build only if sha-<short>
+#   does not exist on GHCR yet).
 "on":
   push:
     branches: [main]
@@ -18,13 +19,14 @@ name: Publish image
       - "package.blood"
       - "package.lock"
       - "workspace.blood"
+      - "scripts/check_version_parity.sh"
       - ".github/workflows/publish.yml"
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional semver release tag (for example v0.1.0) to publish alongside CalVer"
+        description: "Optional semver release tag (for example v0.2.0) to promote/publish"
         required: false
         default: ""
         type: string
@@ -37,8 +39,88 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Validate version & check existing verified image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      promote_latest: ${{ steps.plan.outputs.promote_latest }}
+      source_digest: ${{ steps.plan.outputs.source_digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check version parity & decide build vs promote
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease || false }}
+          DISPATCH_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          release_tag=""
+          promote_latest="false"
+          if [ "$EVENT_NAME" = "release" ]; then
+            release_tag="$GITHUB_REF_NAME"
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              promote_latest="true"
+            fi
+          elif [ -n "$DISPATCH_TAG" ]; then
+            release_tag="$DISPATCH_TAG"
+            case "$DISPATCH_TAG" in
+              *-*) promote_latest="false" ;;
+              *) promote_latest="true" ;;
+            esac
+          fi
+
+          # Always enforce package.blood == src/version.blood == docker-compose.yml (and == release_tag when releasing)
+          sh ./scripts/check_version_parity.sh "$release_tag"
+
+          short_sha=$(git rev-parse --short=7 HEAD)
+          mode="build"
+          source_digest=""
+
+          if [ -n "$release_tag" ]; then
+            sha_ref="ghcr.io/seraphimserapis/ha-multi-mcp:sha-${short_sha}"
+            if raw=$(docker buildx imagetools inspect "$sha_ref" --raw 2>/dev/null); then
+              has_amd64=$(printf '%s' "$raw" | grep -c '"architecture"[[:space:]]*:[[:space:]]*"amd64"' || true)
+              has_arm64=$(printf '%s' "$raw" | grep -c '"architecture"[[:space:]]*:[[:space:]]*"arm64"' || true)
+              digest=$(docker buildx imagetools inspect "$sha_ref" --format '{{.Manifest.Digest}}' 2>/dev/null || true)
+              if [ "$has_amd64" -gt 0 ] && [ "$has_arm64" -gt 0 ] && [ -n "$digest" ]; then
+                echo "Found verified multi-arch image $sha_ref ($digest); promoting without rebuild."
+                mode="promote"
+                source_digest="$digest"
+              else
+                echo "Existing $sha_ref is not a complete amd64+arm64 index; falling back to full build."
+              fi
+            else
+              echo "No existing $sha_ref on GHCR; running full build."
+            fi
+          fi
+
+          {
+            echo "mode=$mode"
+            echo "release_tag=$release_tag"
+            echo "promote_latest=$promote_latest"
+            echo "source_digest=$source_digest"
+          } >> "$GITHUB_OUTPUT"
+
   build:
     name: Build, test & push digest (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'build'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -138,14 +220,19 @@ jobs:
           retention-days: 1
 
   merge:
-    name: Create multi-arch manifest
-    needs: build
+    name: Create or promote multi-arch manifest
+    needs: [prepare, build]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.mode == 'promote' || needs.build.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - name: Download architecture digests
+        if: needs.prepare.outputs.mode == 'build'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           path: /tmp/digests
@@ -163,6 +250,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract multi-arch tags
+        if: needs.prepare.outputs.mode == 'build'
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6
         with:
@@ -176,7 +264,27 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v') }}
 
+      - name: Promote verified multi-arch manifest
+        if: needs.prepare.outputs.mode == 'promote'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          PROMOTE_LATEST: ${{ needs.prepare.outputs.promote_latest }}
+          SOURCE_DIGEST: ${{ needs.prepare.outputs.source_digest }}
+        run: |
+          set -euo pipefail
+          args=(
+            -t "ghcr.io/seraphimserapis/ha-multi-mcp:${RELEASE_TAG}"
+            -t "ghcr.io/seraphimserapis/ha-multi-mcp:${RELEASE_TAG#v}"
+          )
+          if [ "$PROMOTE_LATEST" = "true" ]; then
+            args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:latest")
+          fi
+          args+=("ghcr.io/seraphimserapis/ha-multi-mcp@${SOURCE_DIGEST}")
+          docker buildx imagetools create "${args[@]}"
+          docker buildx imagetools inspect "ghcr.io/seraphimserapis/ha-multi-mcp:${RELEASE_TAG}"
+
       - name: Create and push multi-arch manifest
+        if: needs.prepare.outputs.mode == 'build'
         env:
           META_TAGS: ${{ steps.meta.outputs.tags }}
           DISPATCH_TAG: ${{ inputs.release_tag }}
@@ -187,17 +295,9 @@ jobs:
             [ -n "$tag" ] && args+=(-t "$tag")
           done <<< "$META_TAGS"
           if [ -n "$DISPATCH_TAG" ]; then
-            case "$DISPATCH_TAG" in
-              v[0-9]*.[0-9]*.[0-9]*)
-                args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:${DISPATCH_TAG}")
-                args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:${DISPATCH_TAG#v}")
-                args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:latest")
-                ;;
-              *)
-                echo "Invalid release_tag: $DISPATCH_TAG" >&2
-                exit 1
-                ;;
-            esac
+            args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:${DISPATCH_TAG}")
+            args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:${DISPATCH_TAG#v}")
+            args+=(-t "ghcr.io/seraphimserapis/ha-multi-mcp:latest")
           fi
           for f in /tmp/digests/*; do
             args+=("ghcr.io/seraphimserapis/ha-multi-mcp@sha256:$(basename "$f")")
